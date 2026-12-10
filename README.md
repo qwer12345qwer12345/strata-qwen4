@@ -10,6 +10,10 @@
 - [Issue #1：Codex 全量优化审计与测试](https://github.com/qwer12345qwer12345/strata-qwen4/issues/1)
 - [实施顺序、性能模型与验收方案](docs/optimization/VALIDATION_ROADMAP.md)
 
+## 专题研究（按技术类别交叉关联）
+
+- [专家有效命中率、显存极限节省与 PCIe Miss Offload](docs/optimization/EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md)：H01–H27，优先分析70%命中率与低PCIe利用率的实际关键路径；关联统一目录07/08/10/16等，不重复计数。
+
 ## 来源档案（仅用于追溯，不是分类入口）
 
 - [早期80项候选](docs/optimization/OPTIMIZATION_INVENTORY.md)
