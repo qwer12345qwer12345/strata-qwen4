@@ -26,3 +26,12 @@
 先收齐技术可能性，再逐源码、PR、直接提交、实际 dispatch 及真实量化验证。按机制建立 canonical ID，来源多对多映射。历史负面结果、近似计算、不同 GPU/引擎的研究方向保留；原生硬件指令不兼容、质量风险、许可证与证据缺失单列。未经授权不得修改生产代码、运行配置、合并或启动生产测试。
 
 正式审计产物写入 docs/optimization-audit/qwen4-35b-a3b-ud-q4-k-xl/。当前仓库是研究规划阶段，不是已经验证的优化引擎。
+
+## 源码快照与本机测试
+
+- Strata `v0.2.29` 源码快照（含一个仅针对 Qwen4 benchmark 几何的修正）：[`upstream/strata-v0.2.29/`](upstream/strata-v0.2.29/)
+- [源码版本与构建信息](upstream/strata-v0.2.29/UPSTREAM-SNAPSHOT.md)
+- [2026-12-09 微基准结果与原始输出](benchmarks/qwen4-v0.2.29/2026-12-09-microbench/README.md)
+- [2026-12-09 推理计时探针](benchmarks/qwen4-v0.2.29/2026-12-09-inference-profile/README.md)
+
+权重、tokenizer、drafter 文件及本机服务配置不纳入仓库。

@@ -110,3 +110,7 @@ graph TD
 
 审计交付路径 docs/optimization-audit/qwen4-35b-a3b-ud-q4-k-xl/：
 README.md、INVENTORY.md、INVENTORY.csv、MIGRATION_MATRIX.md、TENSOR_INVENTORY.csv、KERNEL_COVERAGE.md、MEMORY_BUDGET.md、UPSTREAM_DEDUP.md、HISTORICAL_EXPERIMENTS.md、DEPENDENCY_GRAPH.md、EXPERIMENT_PLAN.md、IMPLEMENTATION_ROADMAP.md、COVERAGE.md、AUDIT_STATE.md。所有计数从唯一 ID CSV 生成，记录原候选 ID 映射及重复来源。没有实际模型或硬件资料时明确 blocked，而非猜测。
+
+## 状态记录（2026-12-10）
+
+本路线图仍是优化候选与验证方法文档。仓库现另行保存 Strata `v0.2.29` 上游源码快照和一轮 Qwen4 本机微基准/计时探针结果；这不代表候选优化已经迁移到推理算法，也不代表本轮 synthetic kernel probe 已完成端到端质量或性能验收。详见根目录 README 的“源码快照与本机测试”。

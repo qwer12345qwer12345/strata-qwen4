@@ -1,0 +1,36 @@
+Sanitized excerpts from engine logs. Startup command lines and local filesystem paths are omitted.
+
+
+===== baseline =====
+strata generate: KV streaming: 16384 of 524288 cells per QSA layer in VRAM, the K/V in 5.16 GiB of pinned RAM
+strata serve: prompt 29 tokens = 0 reused + 29 read in 181 ms (160.6 tok/s), 64 generated in 537 ms (119.1 tok/s), drafts accepted 37 of 75, 1 checkpoints
+strata serve: decode expert cache hit rate: 70.8% (22404 hits / 31648 lookups); 992 more read by the GPU over PCIe or from another GPU (3.0% of all 32640 routed)
+strata serve: KV streaming: 98.64% of 17650 block reads hit VRAM, 1.0 MiB read from RAM
+strata serve: prompt 61 tokens = 0 reused + 61 read in 217 ms (281.3 tok/s), 768 generated in 3701 ms (207.5 tok/s), drafts accepted 490 of 808, 1 checkpoints
+strata serve: decode expert cache hit rate: 86.9% (300730 hits / 346253 lookups); 1267 more read by the GPU over PCIe or from another GPU (0.4% of all 347520 routed)
+strata serve: KV streaming: 99.83% of 1193740 block reads hit VRAM, 8.3 MiB read from RAM
+strata serve: suffix drafts: 2 windows, 1 of 8 drafts accepted
+strata serve: prompt 28036 tokens = 0 reused + 28036 read in 6410 ms (4374.0 tok/s), 512 generated in 3012 ms (170.0 tok/s), drafts accepted 280 of 519, 2 checkpoints
+strata serve: decode expert cache hit rate: 87.7% (210125 hits / 239659 lookups); 661 more read by the GPU over PCIe or from another GPU (0.3% of all 240320 routed)
+strata serve: KV streaming: 97.43% of 3876950 block reads hit VRAM, 401.9 MiB read from RAM
+strata serve: suffix drafts: 2 windows, 5 of 8 drafts accepted
+
+===== profile =====
+strata generate: KV streaming: 16384 of 524288 cells per QSA layer in VRAM, the K/V in 5.16 GiB of pinned RAM
+strata decode timing: 27 windows, avg T 3.74, 2.37 tokens/window, 15.89 ms/window = adapt wait 0.04 + verify 14.64 (GPU-reach wait 7.37 + per-layer host 6.42 [plan 0.07 actq 0.14 jobs 0.02 CPU 5.99] + stage 0.16) + commit/emit 0.12 + draft 1.09 + adapt join 0.00 + other 0.00; per layer-window: CPU experts 6.60 (8.54 entries), VRAM hits 20.17, PCIe 0.61; 33.6 swaps/window
+strata decode GPU stages (ms/window): GDN layers: hc-read0 0.02 q8+qkv/q-idx gemv 1.44 conv 0.10 ab 0.03 z 0.03 rec 0.35 out-proj 0.48 plan+bell 0.25 shared+quant 0.66 waitA 0.26 VRAM hits 1.47 waitB 2.28 PCIe grp 0.39 waitCPU 2.47 copy+combine 0.36 (gap) 0.03 head 0.86   hc0 norm 0.20   hc0 down 0.33   hc0 up 0.36   hc1 norm 0.03   hc1 down 0.32   hc1 up 0.34 router (proj+topk) 0.29 | QSA layers: hc-read0 0.01 q8+kv-idx 0.33 k/v+norm-rope 0.17 kv+idx append 0.04 q+q-idx 0.01 scores+topk 0.04 kv-resolve 0.12 attention 0.16 gate 0.03 out-proj 0.18 plan+bell 0.08 shared+quant 0.22 waitA 0.07 VRAM hits 0.49 waitB 0.68 PCIe grp 0.13 waitCPU 0.68 copy+combine 0.12 (gap) 0.01   hc0 norm 0.01   hc0 down 0.11   hc0 up 0.12   hc1 norm 0.01   hc1 down 0.11   hc1 up 0.11 router (proj+topk) 0.10 | total 17.51 ms/window over 39 windows
+strata serve: prompt 29 tokens = 0 reused + 29 read in 116 ms (249.8 tok/s), 64 generated in 429 ms (149.2 tok/s), drafts accepted 37 of 74, 1 checkpoints
+strata serve: decode expert cache hit rate: 70.2% (21783 hits / 31008 lookups); 1312 more read by the GPU over PCIe or from another GPU (4.1% of all 32320 routed)
+strata serve: KV streaming: 98.63% of 17460 block reads hit VRAM, 1.0 MiB read from RAM
+strata decode timing: 284 windows, avg T 3.81, 2.70 tokens/window, 14.39 ms/window = adapt wait 0.01 + verify 13.12 (GPU-reach wait 8.32 + per-layer host 3.90 [plan 0.05 actq 0.14 jobs 0.01 CPU 2.95] + stage 0.71) + commit/emit 0.14 + draft 1.13 + adapt join 0.00 + other 0.00; per layer-window: CPU experts 3.40 (4.01 entries), VRAM hits 26.33, PCIe 0.08; 20.0 swaps/window
+strata decode GPU stages (ms/window): GDN layers: hc-read0 0.02 q8+qkv/q-idx gemv 1.39 conv 0.10 ab 0.03 z 0.03 rec 0.34 out-proj 0.48 plan+bell 0.22 shared+quant 0.65 waitA 0.22 VRAM hits 1.76 waitB 0.49 PCIe grp 0.21 waitCPU 1.32 copy+combine 0.30 (gap) 0.03 head 0.85   hc0 norm 0.18   hc0 down 0.32   hc0 up 0.35   hc1 norm 0.03   hc1 down 0.32   hc1 up 0.34 router (proj+topk) 0.28 | QSA layers: hc-read0 0.01 q8+kv-idx 0.32 k/v+norm-rope 0.17 kv+idx append 0.04 q+q-idx 0.01 scores+topk 0.04 kv-resolve 0.11 attention 0.25 gate 0.03 out-proj 0.18 plan+bell 0.07 shared+quant 0.22 waitA 0.07 VRAM hits 0.59 waitB 0.14 PCIe grp 0.07 waitCPU 0.13 copy+combine 0.10 (gap) 0.01   hc0 norm 0.01   hc0 down 0.11   hc0 up 0.11   hc1 norm 0.01   hc1 down 0.11   hc1 up 0.11 router (proj+topk) 0.09 | total 13.38 ms/window over 292 windows
+strata serve: prompt 61 tokens = 0 reused + 61 read in 199 ms (306.0 tok/s), 768 generated in 4087 ms (187.9 tok/s), drafts accepted 484 of 798, 1 checkpoints
+strata serve: decode expert cache hit rate: 86.8% (299064 hits / 344648 lookups); 1592 more read by the GPU over PCIe or from another GPU (0.5% of all 346240 routed)
+strata serve: KV streaming: 99.83% of 1206470 block reads hit VRAM, 8.3 MiB read from RAM
+strata serve: suffix drafts: 3 windows, 3 of 13 drafts accepted
+strata decode timing: 226 windows, avg T 3.23, 2.27 tokens/window, 13.98 ms/window = adapt wait 0.01 + verify 12.67 (GPU-reach wait 8.82 + per-layer host 3.02 [plan 0.04 actq 0.12 jobs 0.01 CPU 2.38] + stage 0.42) + commit/emit 0.09 + draft 1.21 + adapt join 0.00 + other 0.00; per layer-window: CPU experts 2.81 (3.28 entries), VRAM hits 22.46, PCIe 0.04; 19.1 swaps/window
+strata decode GPU stages (ms/window): GDN layers: hc-read0 0.02 q8+qkv/q-idx gemv 1.28 conv 0.10 ab 0.03 z 0.03 rec 0.31 out-proj 0.46 plan+bell 0.21 shared+quant 0.62 waitA 0.20 VRAM hits 1.61 waitB 0.32 PCIe grp 0.20 waitCPU 0.95 copy+combine 0.29 (gap) 0.03 head 0.76   hc0 norm 0.16   hc0 down 0.30   hc0 up 0.34   hc1 norm 0.03   hc1 down 0.30   hc1 up 0.32 router (proj+topk) 0.26 | QSA layers: hc-read0 0.01 q8+kv-idx 0.29 k/v+norm-rope 0.17 kv+idx append 0.07 q+q-idx 0.01 scores+topk 0.41 kv-resolve 0.23 attention 0.35 gate 0.03 out-proj 0.18 plan+bell 0.07 shared+quant 0.21 waitA 0.06 VRAM hits 0.54 waitB 0.09 PCIe grp 0.06 waitCPU 0.12 copy+combine 0.09 (gap) 0.01   hc0 norm 0.01   hc0 down 0.10   hc0 up 0.11   hc1 norm 0.01   hc1 down 0.10   hc1 up 0.11 router (proj+topk) 0.09 | total 12.67 ms/window over 227 windows
+strata serve: prompt 28036 tokens = 0 reused + 28036 read in 6537 ms (4289.1 tok/s), 512 generated in 3160 ms (162.0 tok/s), drafts accepted 286 of 503, 2 checkpoints
+strata serve: decode expert cache hit rate: 87.3% (203023 hits / 232668 lookups); 612 more read by the GPU over PCIe or from another GPU (0.3% of all 233280 routed)
+strata serve: KV streaming: 97.36% of 3763880 block reads hit VRAM, 400.0 MiB read from RAM
+strata serve: suffix drafts: 5 windows, 8 of 19 drafts accepted

@@ -1,0 +1,12 @@
+loop   blocks   112: 834.5 GB/s
+unroll blocks   112: 864.0 GB/s
+loop   blocks   224: 857.5 GB/s
+unroll blocks   224: 864.3 GB/s
+loop   blocks   448: 798.2 GB/s
+unroll blocks   448: 855.2 GB/s
+loop   blocks   896: 848.2 GB/s
+unroll blocks   896: 868.7 GB/s
+loop   blocks  3584: 862.2 GB/s
+unroll blocks  3584: 986.6 GB/s
+loop   blocks 14336: 864.9 GB/s
+unroll blocks 14336: 987.2 GB/s

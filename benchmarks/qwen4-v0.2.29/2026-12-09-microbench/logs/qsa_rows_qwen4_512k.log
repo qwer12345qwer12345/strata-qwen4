@@ -1,0 +1,17 @@
+compiled geometry: query_heads=16 kv_heads=2 head_dim=256 indexer_heads=4 indexer_dim=128
+qsa_rows_bench on device 0 (NVIDIA GeForce RTX 3080, 8.6), 12 iterations: context 524288, capacity 524288 cells (max_blocks 131074), selection cap 2051, int8 pools over 524356 cells
+  selections: width 2051 a row; union of 2 rows 2555 cells (1.25x one row) union of 3 rows 2800 cells (1.37x one row) union of 4 rows 2991 cells (1.46x one row)
+-- a QSA layer's decode kernels at the verification window's shape (us a call, median of 3 runs)
+  scores  qsa_block_scores (multi)             T=1     90.6 T=2    159.1 T=3    227.4 T=4    262.5  | +57.3 us a row
+  topk    qsa_block_topk                       T=1    244.6 T=2    245.4 T=3    249.2 T=4    220.8  | +-7.9 us a row
+  attn    qsa_decode_attn_batch cap 2051       T=1     38.5 T=2     44.4 T=3     58.8 T=4     64.9  | +8.8 us a row
+  append  native_qsa_indexer_append_steps      T=1      2.0 T=2      2.1 T=3      2.3 T=4      2.1  | +0.0 us a row
+  layer   append + scores + topk + attn        T=1    399.1 T=2    468.8 T=3    545.2 T=4    545.3  | +48.7 us a row
+-- the drafter's dense window (32768 cells a row): the shape the hypothesis's ~240 us a query comes from
+  dense   qsa_decode_attn_batch cap 32768      T=1    420.2 T=2    615.4 T=3    718.8 T=4    880.2  | +153.3 us a row
+-- per row: 48.7 us a QSA layer -> x4 layers (stage 0) 0.19 ms, x8 layers (stage 1) 0.39 ms
+-- STRATA_QSA_ROWS: qsa_block_scores_rows against qsa_block_scores (multi), scores and ids bit for bit
+  parity: 8 cases, 0 differ -> bit-identical
+  scores  qsa_block_scores (multi, reference)  T=1     90.6 T=2    159.1 T=3    227.4 T=4    262.5  | +57.3 us a row
+  scores  qsa_block_scores_rows                T=1     84.4 T=2     88.0 T=3    139.4 T=4    170.9  | +28.8 us a row
+qsa_rows_bench: done

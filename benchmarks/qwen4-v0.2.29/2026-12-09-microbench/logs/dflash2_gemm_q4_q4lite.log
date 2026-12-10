@@ -1,0 +1,304 @@
+q4 gate+up 2048->6144 x2          variant  1: bitwise     29.2 us   485.6 GB/s
+q4 gate+up 2048->6144 x2          variant  2: bitwise     28.8 us   491.0 GB/s
+q4 gate+up 2048->6144 x2          variant 10: bitwise     27.1 us   522.0 GB/s
+q4 gate+up 2048->6144 x2          variant 11: bitwise     32.5 us   435.1 GB/s
+q4 gate+up 2048->6144 x2          variant 12: bitwise     33.2 us   426.5 GB/s
+q4 gate+up 2048->6144 x2          variant 13: bitwise     34.7 us   408.2 GB/s
+q4 gate+up 2048->6144 x2          variant 14: bitwise     35.7 us   396.9 GB/s
+q4 gate+up 2048->6144 x2          variant 15: bitwise     30.3 us   467.2 GB/s
+q4 gate+up 2048->6144 x2          variant 16: bitwise     36.7 us   386.0 GB/s
+q4 gate+up 2048->6144 x2          variant 17: bitwise     31.9 us   444.1 GB/s
+q4 gate+up 2048->6144 x2          variant 18: bitwise     37.1 us   381.1 GB/s
+q4 gate+up 2048->6144 x2          variant 19: bitwise     27.5 us   515.0 GB/s
+q4 gate+up 2048->6144 x2          variant 20: bitwise     35.0 us   405.0 GB/s
+q4 gate+up 2048->6144 x2          variant 21: bitwise     40.8 us   346.8 GB/s
+q4 gate+up 2048->6144 x2          variant 22: bitwise     37.0 us   382.5 GB/s
+q4 gate+up 2048->6144 x2          variant 23: bitwise     34.9 us   406.0 GB/s
+q4 gate+up 2048->6144 x2          variant 24: bitwise     28.9 us   489.0 GB/s
+q4 gate+up 2048->6144 x2          variant 25: bitwise     26.8 us   527.3 GB/s
+q4 gate+up 2048->6144 x2          variant 26: bitwise     27.8 us   509.9 GB/s
+q4 gate+up 2048->6144 x2          variant 27: bitwise     26.6 us   532.8 GB/s
+q4 gate+up 2048->6144 x2          variant 28: bitwise     34.2 us   413.5 GB/s
+q4 gate+up 2048->6144 x2          variant 29: bitwise     29.2 us   485.1 GB/s
+q4 gate+up 2048->6144 x2          variant 30: bitwise     29.4 us   481.3 GB/s
+q4 gate+up 2048->6144 x2          variant 31: bitwise     37.3 us   379.6 GB/s
+q4 gate+up 2048->6144 x2          variant 32: bitwise     38.1 us   371.4 GB/s
+q4 gate+up 2048->6144 x2          variant 33: bitwise     45.0 us   314.3 GB/s
+q4 gate+up 2048->6144 x2          variant 34: bitwise     32.5 us   436.0 GB/s
+q4 gate+up 2048->6144 x2          variant 35: bitwise     33.4 us   423.2 GB/s
+q4 gate+up 2048->6144 x2          variant 36: bitwise     28.2 us   501.6 GB/s
+q4 gate+up 2048->6144 x2          variant 37: bitwise     28.8 us   491.2 GB/s
+q4 gate+up 2048->6144 x2          variant 38: bitwise     31.8 us   444.9 GB/s
+q4 gate+up 2048->6144 x2          variant 39: bitwise     33.2 us   426.8 GB/s
+q4 gate+up 2048->6144 x2          variant 40: bitwise     25.7 us   550.8 GB/s
+q4 gate+up 2048->6144 x2          variant 41: bitwise     22.9 us   619.1 GB/s
+q4 gate+up 2048->6144 x2          variant 42: bitwise     27.8 us   509.4 GB/s
+q4 gate+up 2048->6144 x2          variant 43: bitwise     27.7 us   510.9 GB/s
+q4 gate+up 2048->6144 x2          variant 44: bitwise     33.5 us   422.0 GB/s
+q4 gate+up 2048->6144 x2          variant 45: bitwise     25.3 us   558.8 GB/s
+q4 down 6144->2048                variant  1: bitwise     25.8 us   274.5 GB/s
+q4 down 6144->2048                variant  2: bitwise     26.0 us   271.7 GB/s
+q4 down 6144->2048                variant 10: bitwise     18.5 us   382.5 GB/s
+q4 down 6144->2048                variant 11: bitwise     30.3 us   233.6 GB/s
+q4 down 6144->2048                variant 12: bitwise     28.0 us   252.9 GB/s
+q4 down 6144->2048                variant 13: bitwise     33.3 us   212.4 GB/s
+q4 down 6144->2048                variant 14: bitwise     27.1 us   261.1 GB/s
+q4 down 6144->2048                variant 15: bitwise     19.4 us   364.5 GB/s
+q4 down 6144->2048                variant 16: bitwise     25.9 us   272.9 GB/s
+q4 down 6144->2048                variant 17: bitwise     30.2 us   234.7 GB/s
+q4 down 6144->2048                variant 18: bitwise     26.9 us   263.6 GB/s
+q4 down 6144->2048                variant 19: bitwise     18.8 us   376.6 GB/s
+q4 down 6144->2048                variant 20: bitwise     21.3 us   331.9 GB/s
+q4 down 6144->2048                variant 21: bitwise     21.3 us   332.1 GB/s
+q4 down 6144->2048                variant 22: bitwise     30.5 us   232.2 GB/s
+q4 down 6144->2048                variant 23: bitwise     27.0 us   262.3 GB/s
+q4 down 6144->2048                variant 24: bitwise     18.2 us   388.7 GB/s
+q4 down 6144->2048                variant 25: bitwise     17.5 us   405.0 GB/s
+q4 down 6144->2048                variant 26: bitwise     24.0 us   294.6 GB/s
+q4 down 6144->2048                variant 27: bitwise     17.5 us   404.7 GB/s
+q4 down 6144->2048                variant 28: bitwise     17.6 us   401.6 GB/s
+q4 down 6144->2048                variant 29: bitwise     18.4 us   383.9 GB/s
+q4 down 6144->2048                variant 30: bitwise     19.8 us   358.3 GB/s
+q4 down 6144->2048                variant 31: bitwise     18.5 us   381.7 GB/s
+q4 down 6144->2048                variant 32: bitwise     19.5 us   363.3 GB/s
+q4 down 6144->2048                variant 33: bitwise     20.4 us   347.0 GB/s
+q4 down 6144->2048                variant 34: bitwise     25.1 us   281.7 GB/s
+q4 down 6144->2048                variant 35: bitwise     28.0 us   252.5 GB/s
+q4 down 6144->2048                variant 36: bitwise     24.0 us   295.4 GB/s
+q4 down 6144->2048                variant 37: bitwise     24.2 us   292.9 GB/s
+q4 down 6144->2048                variant 38: bitwise     18.1 us   390.0 GB/s
+q4 down 6144->2048                variant 39: bitwise     24.2 us   292.8 GB/s
+q4 down 6144->2048                variant 40: bitwise     14.4 us   490.2 GB/s
+q4 down 6144->2048                variant 41: bitwise     15.2 us   466.3 GB/s
+q4 down 6144->2048                variant 42: bitwise     22.1 us   319.9 GB/s
+q4 down 6144->2048                variant 43: bitwise     22.2 us   319.5 GB/s
+q4 down 6144->2048                variant 44: bitwise     24.1 us   294.1 GB/s
+q4 down 6144->2048                variant 45: bitwise     20.8 us   340.8 GB/s
+q4 qkv 2048->(2048,256,256)       variant  1: bitwise     10.1 us   293.0 GB/s
+q4 qkv 2048->(2048,256,256)       variant  2: bitwise      9.8 us   301.8 GB/s
+q4 qkv 2048->(2048,256,256)       variant 10: bitwise      8.5 us   348.3 GB/s
+q4 qkv 2048->(2048,256,256)       variant 11: bitwise      9.2 us   318.9 GB/s
+q4 qkv 2048->(2048,256,256)       variant 12: bitwise     11.1 us   266.2 GB/s
+q4 qkv 2048->(2048,256,256)       variant 13: bitwise     10.4 us   283.9 GB/s
+q4 qkv 2048->(2048,256,256)       variant 14: bitwise     12.7 us   232.1 GB/s
+q4 qkv 2048->(2048,256,256)       variant 15: bitwise     10.1 us   292.9 GB/s
+q4 qkv 2048->(2048,256,256)       variant 16: bitwise     11.8 us   249.8 GB/s
+q4 qkv 2048->(2048,256,256)       variant 17: bitwise      9.1 us   322.4 GB/s
+q4 qkv 2048->(2048,256,256)       variant 18: bitwise     11.8 us   250.1 GB/s
+q4 qkv 2048->(2048,256,256)       variant 19: bitwise      8.3 us   356.0 GB/s
+q4 qkv 2048->(2048,256,256)       variant 20: bitwise     10.2 us   289.5 GB/s
+q4 qkv 2048->(2048,256,256)       variant 21: bitwise     11.9 us   247.2 GB/s
+q4 qkv 2048->(2048,256,256)       variant 22: bitwise     12.8 us   231.2 GB/s
+q4 qkv 2048->(2048,256,256)       variant 23: bitwise     13.2 us   224.2 GB/s
+q4 qkv 2048->(2048,256,256)       variant 24: bitwise      9.3 us   315.6 GB/s
+q4 qkv 2048->(2048,256,256)       variant 25: bitwise      8.1 us   361.9 GB/s
+q4 qkv 2048->(2048,256,256)       variant 26: bitwise      8.2 us   359.8 GB/s
+q4 qkv 2048->(2048,256,256)       variant 27: bitwise      8.0 us   367.4 GB/s
+q4 qkv 2048->(2048,256,256)       variant 28: bitwise     10.5 us   279.8 GB/s
+q4 qkv 2048->(2048,256,256)       variant 29: bitwise      9.0 us   326.1 GB/s
+q4 qkv 2048->(2048,256,256)       variant 30: bitwise      9.8 us   301.2 GB/s
+q4 qkv 2048->(2048,256,256)       variant 31: bitwise     11.0 us   266.9 GB/s
+q4 qkv 2048->(2048,256,256)       variant 32: bitwise     10.9 us   269.8 GB/s
+q4 qkv 2048->(2048,256,256)       variant 33: bitwise     12.3 us   239.8 GB/s
+q4 qkv 2048->(2048,256,256)       variant 34: bitwise     11.9 us   248.3 GB/s
+q4 qkv 2048->(2048,256,256)       variant 35: bitwise     11.2 us   263.5 GB/s
+q4 qkv 2048->(2048,256,256)       variant 36: bitwise      8.2 us   358.9 GB/s
+q4 qkv 2048->(2048,256,256)       variant 37: bitwise      8.7 us   339.4 GB/s
+q4 qkv 2048->(2048,256,256)       variant 38: bitwise     10.6 us   278.5 GB/s
+q4 qkv 2048->(2048,256,256)       variant 39: bitwise     10.1 us   293.3 GB/s
+q4 qkv 2048->(2048,256,256)       variant 40: bitwise      8.9 us   332.9 GB/s
+q4 qkv 2048->(2048,256,256)       variant 41: bitwise      7.8 us   378.1 GB/s
+q4 qkv 2048->(2048,256,256)       variant 42: bitwise      8.0 us   368.3 GB/s
+q4 qkv 2048->(2048,256,256)       variant 43: bitwise      8.1 us   364.3 GB/s
+q4 qkv 2048->(2048,256,256)       variant 44: bitwise     10.0 us   295.1 GB/s
+q4 qkv 2048->(2048,256,256)       variant 45: bitwise      8.8 us   335.6 GB/s
+q4 o 2048->2048                   variant  1: bitwise      9.4 us   251.3 GB/s
+q4 o 2048->2048                   variant  2: bitwise      8.8 us   269.1 GB/s
+q4 o 2048->2048                   variant 10: bitwise      7.4 us   317.8 GB/s
+q4 o 2048->2048                   variant 11: bitwise      8.6 us   273.4 GB/s
+q4 o 2048->2048                   variant 12: bitwise      9.1 us   260.6 GB/s
+q4 o 2048->2048                   variant 13: bitwise      9.3 us   254.5 GB/s
+q4 o 2048->2048                   variant 14: bitwise      9.2 us   256.2 GB/s
+q4 o 2048->2048                   variant 15: bitwise      7.3 us   321.4 GB/s
+q4 o 2048->2048                   variant 16: bitwise     11.2 us   210.3 GB/s
+q4 o 2048->2048                   variant 17: bitwise      8.6 us   275.7 GB/s
+q4 o 2048->2048                   variant 18: bitwise     11.4 us   207.2 GB/s
+q4 o 2048->2048                   variant 19: bitwise      7.3 us   321.6 GB/s
+q4 o 2048->2048                   variant 20: bitwise      9.5 us   249.5 GB/s
+q4 o 2048->2048                   variant 21: bitwise      9.3 us   254.5 GB/s
+q4 o 2048->2048                   variant 22: bitwise      9.1 us   259.7 GB/s
+q4 o 2048->2048                   variant 23: bitwise      9.6 us   244.8 GB/s
+q4 o 2048->2048                   variant 24: bitwise      8.6 us   273.6 GB/s
+q4 o 2048->2048                   variant 25: bitwise      7.4 us   317.5 GB/s
+q4 o 2048->2048                   variant 26: bitwise      7.5 us   315.9 GB/s
+q4 o 2048->2048                   variant 27: bitwise      7.2 us   326.8 GB/s
+q4 o 2048->2048                   variant 28: bitwise      8.9 us   265.7 GB/s
+q4 o 2048->2048                   variant 29: bitwise      8.7 us   271.7 GB/s
+q4 o 2048->2048                   variant 30: bitwise      7.2 us   329.7 GB/s
+q4 o 2048->2048                   variant 31: bitwise      9.0 us   261.8 GB/s
+q4 o 2048->2048                   variant 32: bitwise      9.8 us   239.6 GB/s
+q4 o 2048->2048                   variant 33: bitwise     10.7 us   219.6 GB/s
+q4 o 2048->2048                   variant 34: bitwise      9.6 us   245.9 GB/s
+q4 o 2048->2048                   variant 35: bitwise      9.0 us   261.3 GB/s
+q4 o 2048->2048                   variant 36: bitwise      7.6 us   310.6 GB/s
+q4 o 2048->2048                   variant 37: bitwise      7.6 us   311.3 GB/s
+q4 o 2048->2048                   variant 38: bitwise      8.1 us   290.4 GB/s
+q4 o 2048->2048                   variant 39: bitwise      8.3 us   283.6 GB/s
+q4 o 2048->2048                   variant 40: bitwise      7.0 us   339.2 GB/s
+q4 o 2048->2048                   variant 41: bitwise      6.9 us   342.1 GB/s
+q4 o 2048->2048                   variant 42: bitwise      7.1 us   334.0 GB/s
+q4 o 2048->2048                   variant 43: bitwise      7.1 us   332.3 GB/s
+q4 o 2048->2048                   variant 44: bitwise      8.3 us   283.0 GB/s
+q4 o 2048->2048                   variant 45: bitwise      7.4 us   317.1 GB/s
+q4 fc 10240->2048                 variant  1: bitwise     41.7 us   282.9 GB/s
+q4 fc 10240->2048                 variant  2: bitwise     41.4 us   285.2 GB/s
+q4 fc 10240->2048                 variant 10: bitwise     27.6 us   427.8 GB/s
+q4 fc 10240->2048                 variant 11: bitwise     48.6 us   242.9 GB/s
+q4 fc 10240->2048                 variant 12: bitwise     43.4 us   272.0 GB/s
+q4 fc 10240->2048                 variant 13: bitwise     51.9 us   227.3 GB/s
+q4 fc 10240->2048                 variant 14: bitwise     42.8 us   275.5 GB/s
+q4 fc 10240->2048                 variant 15: bitwise     30.0 us   393.5 GB/s
+q4 fc 10240->2048                 variant 16: bitwise     49.5 us   238.5 GB/s
+q4 fc 10240->2048                 variant 17: bitwise     48.8 us   241.9 GB/s
+q4 fc 10240->2048                 variant 18: bitwise     49.1 us   240.4 GB/s
+q4 fc 10240->2048                 variant 19: bitwise     29.3 us   402.0 GB/s
+q4 fc 10240->2048                 variant 20: bitwise     39.4 us   299.3 GB/s
+q4 fc 10240->2048                 variant 21: bitwise     38.9 us   303.6 GB/s
+q4 fc 10240->2048                 variant 22: bitwise     49.9 us   236.2 GB/s
+q4 fc 10240->2048                 variant 23: bitwise     41.5 us   284.4 GB/s
+q4 fc 10240->2048                 variant 24: bitwise     28.5 us   414.2 GB/s
+q4 fc 10240->2048                 variant 25: bitwise     28.5 us   413.4 GB/s
+q4 fc 10240->2048                 variant 26: bitwise     38.0 us   310.8 GB/s
+q4 fc 10240->2048                 variant 27: bitwise     27.1 us   434.7 GB/s
+q4 fc 10240->2048                 variant 28: bitwise     25.6 us   460.4 GB/s
+q4 fc 10240->2048                 variant 29: bitwise     30.2 us   390.6 GB/s
+q4 fc 10240->2048                 variant 30: bitwise     30.8 us   383.3 GB/s
+q4 fc 10240->2048                 variant 31: bitwise     28.2 us   419.0 GB/s
+q4 fc 10240->2048                 variant 32: bitwise     29.9 us   395.0 GB/s
+q4 fc 10240->2048                 variant 33: bitwise     30.7 us   383.8 GB/s
+q4 fc 10240->2048                 variant 34: bitwise     38.3 us   308.3 GB/s
+q4 fc 10240->2048                 variant 35: bitwise     43.5 us   271.0 GB/s
+q4 fc 10240->2048                 variant 36: bitwise     37.7 us   313.1 GB/s
+q4 fc 10240->2048                 variant 37: bitwise     38.2 us   309.2 GB/s
+q4 fc 10240->2048                 variant 38: bitwise     27.3 us   431.3 GB/s
+q4 fc 10240->2048                 variant 39: bitwise     37.8 us   312.4 GB/s
+q4 fc 10240->2048                 variant 40: bitwise     21.5 us   549.8 GB/s
+q4 fc 10240->2048                 variant 41: bitwise     21.9 us   539.1 GB/s
+q4 fc 10240->2048                 variant 42: bitwise     34.4 us   343.2 GB/s
+q4 fc 10240->2048                 variant 43: bitwise     34.3 us   343.9 GB/s
+q4 fc 10240->2048                 variant 44: bitwise     37.4 us   315.1 GB/s
+q4 fc 10240->2048                 variant 45: bitwise     32.1 us   367.5 GB/s
+q4 kv 2048->256 x2                variant  1: bitwise      8.2 us    72.0 GB/s
+q4 kv 2048->256 x2                variant  2: bitwise      6.9 us    85.6 GB/s
+q4 kv 2048->256 x2                variant 10: bitwise      5.0 us   117.2 GB/s
+q4 kv 2048->256 x2                variant 11: bitwise      6.9 us    85.4 GB/s
+q4 kv 2048->256 x2                variant 12: bitwise      6.9 us    85.1 GB/s
+q4 kv 2048->256 x2                variant 13: bitwise      7.4 us    79.7 GB/s
+q4 kv 2048->256 x2                variant 14: bitwise      6.7 us    88.3 GB/s
+q4 kv 2048->256 x2                variant 15: bitwise      5.4 us   109.3 GB/s
+q4 kv 2048->256 x2                variant 16: bitwise      6.4 us    92.4 GB/s
+q4 kv 2048->256 x2                variant 17: bitwise      7.0 us    83.7 GB/s
+q4 kv 2048->256 x2                variant 18: bitwise      6.4 us    91.9 GB/s
+q4 kv 2048->256 x2                variant 19: bitwise      5.0 us   117.7 GB/s
+q4 kv 2048->256 x2                variant 20: bitwise      5.2 us   113.9 GB/s
+q4 kv 2048->256 x2                variant 21: bitwise      5.2 us   113.3 GB/s
+q4 kv 2048->256 x2                variant 22: bitwise      7.1 us    82.7 GB/s
+q4 kv 2048->256 x2                variant 23: bitwise      6.2 us    95.1 GB/s
+q4 kv 2048->256 x2                variant 24: bitwise      5.3 us   110.6 GB/s
+q4 kv 2048->256 x2                variant 25: bitwise      5.7 us   104.1 GB/s
+q4 kv 2048->256 x2                variant 26: bitwise      6.0 us    98.9 GB/s
+q4 kv 2048->256 x2                variant 27: bitwise      5.8 us   100.9 GB/s
+q4 kv 2048->256 x2                variant 28: bitwise      5.6 us   104.6 GB/s
+q4 kv 2048->256 x2                variant 29: bitwise      5.2 us   114.1 GB/s
+q4 kv 2048->256 x2                variant 30: bitwise      5.5 us   107.0 GB/s
+q4 kv 2048->256 x2                variant 31: bitwise      5.1 us   115.1 GB/s
+q4 kv 2048->256 x2                variant 32: bitwise      5.3 us   110.9 GB/s
+q4 kv 2048->256 x2                variant 33: bitwise      5.1 us   114.7 GB/s
+q4 kv 2048->256 x2                variant 34: bitwise      5.9 us   100.2 GB/s
+q4 kv 2048->256 x2                variant 35: bitwise      6.9 us    86.1 GB/s
+q4 kv 2048->256 x2                variant 36: bitwise      5.9 us    99.9 GB/s
+q4 kv 2048->256 x2                variant 37: bitwise      5.8 us   101.0 GB/s
+q4 kv 2048->256 x2                variant 38: bitwise      5.3 us   112.0 GB/s
+q4 kv 2048->256 x2                variant 39: bitwise      5.9 us   100.1 GB/s
+q4 kv 2048->256 x2                variant 40: bitwise      5.3 us   112.0 GB/s
+q4 kv 2048->256 x2                variant 41: bitwise      5.4 us   108.3 GB/s
+q4 kv 2048->256 x2                variant 42: bitwise      5.5 us   106.3 GB/s
+q4 kv 2048->256 x2                variant 43: bitwise      5.4 us   108.6 GB/s
+q4 kv 2048->256 x2                variant 44: bitwise      5.7 us   102.8 GB/s
+q4 kv 2048->256 x2                variant 45: bitwise      5.9 us   100.3 GB/s
+q4 akp 2048->512                  variant  1: bitwise      8.2 us    72.1 GB/s
+q4 akp 2048->512                  variant  2: bitwise      6.8 us    86.1 GB/s
+q4 akp 2048->512                  variant 10: bitwise      5.2 us   113.9 GB/s
+q4 akp 2048->512                  variant 11: bitwise      6.9 us    85.0 GB/s
+q4 akp 2048->512                  variant 12: bitwise      6.4 us    91.8 GB/s
+q4 akp 2048->512                  variant 13: bitwise      7.3 us    81.0 GB/s
+q4 akp 2048->512                  variant 14: bitwise      6.4 us    92.5 GB/s
+q4 akp 2048->512                  variant 15: bitwise      5.4 us   110.1 GB/s
+q4 akp 2048->512                  variant 16: bitwise      6.4 us    92.6 GB/s
+q4 akp 2048->512                  variant 17: bitwise      7.0 us    84.1 GB/s
+q4 akp 2048->512                  variant 18: bitwise      6.2 us    95.6 GB/s
+q4 akp 2048->512                  variant 19: bitwise      5.0 us   118.9 GB/s
+q4 akp 2048->512                  variant 20: bitwise      5.2 us   113.0 GB/s
+q4 akp 2048->512                  variant 21: bitwise      5.2 us   112.6 GB/s
+q4 akp 2048->512                  variant 22: bitwise      7.1 us    82.7 GB/s
+q4 akp 2048->512                  variant 23: bitwise      6.0 us    98.0 GB/s
+q4 akp 2048->512                  variant 24: bitwise      5.1 us   114.8 GB/s
+q4 akp 2048->512                  variant 25: bitwise      5.8 us   102.5 GB/s
+q4 akp 2048->512                  variant 26: bitwise      5.9 us    99.2 GB/s
+q4 akp 2048->512                  variant 27: bitwise      5.6 us   104.6 GB/s
+q4 akp 2048->512                  variant 28: bitwise      5.8 us   101.1 GB/s
+q4 akp 2048->512                  variant 29: bitwise      5.2 us   113.4 GB/s
+q4 akp 2048->512                  variant 30: bitwise      5.5 us   107.8 GB/s
+q4 akp 2048->512                  variant 31: bitwise      5.2 us   112.8 GB/s
+q4 akp 2048->512                  variant 32: bitwise      5.3 us   111.9 GB/s
+q4 akp 2048->512                  variant 33: bitwise      5.1 us   114.8 GB/s
+q4 akp 2048->512                  variant 34: bitwise      5.5 us   107.9 GB/s
+q4 akp 2048->512                  variant 35: bitwise      6.5 us    90.5 GB/s
+q4 akp 2048->512                  variant 36: bitwise      5.9 us    99.8 GB/s
+q4 akp 2048->512                  variant 37: bitwise      5.9 us   100.2 GB/s
+q4 akp 2048->512                  variant 38: bitwise      5.3 us   112.0 GB/s
+q4 akp 2048->512                  variant 39: bitwise      5.6 us   104.5 GB/s
+q4 akp 2048->512                  variant 40: bitwise      5.2 us   113.1 GB/s
+q4 akp 2048->512                  variant 41: bitwise      5.4 us   108.4 GB/s
+q4 akp 2048->512                  variant 42: bitwise      5.5 us   107.2 GB/s
+q4 akp 2048->512                  variant 43: bitwise      5.3 us   111.0 GB/s
+q4 akp 2048->512                  variant 44: bitwise      5.6 us   105.6 GB/s
+q4 akp 2048->512                  variant 45: bitwise      5.8 us   101.8 GB/s
+q4 sel 2048->256                  variant  1: bitwise      8.0 us    36.6 GB/s
+q4 sel 2048->256                  variant  2: bitwise      6.7 us    44.1 GB/s
+q4 sel 2048->256                  variant 10: bitwise      4.9 us    60.4 GB/s
+q4 sel 2048->256                  variant 11: bitwise      6.5 us    45.0 GB/s
+q4 sel 2048->256                  variant 12: bitwise      6.4 us    45.8 GB/s
+q4 sel 2048->256                  variant 13: bitwise      7.3 us    40.5 GB/s
+q4 sel 2048->256                  variant 14: bitwise      5.9 us    49.8 GB/s
+q4 sel 2048->256                  variant 15: bitwise      4.7 us    62.4 GB/s
+q4 sel 2048->256                  variant 16: bitwise      6.1 us    48.5 GB/s
+q4 sel 2048->256                  variant 17: bitwise      6.8 us    43.2 GB/s
+q4 sel 2048->256                  variant 18: bitwise      5.7 us    51.5 GB/s
+q4 sel 2048->256                  variant 19: bitwise      4.8 us    60.9 GB/s
+q4 sel 2048->256                  variant 20: bitwise      4.8 us    61.8 GB/s
+q4 sel 2048->256                  variant 21: bitwise      4.6 us    64.1 GB/s
+q4 sel 2048->256                  variant 22: bitwise      7.0 us    42.1 GB/s
+q4 sel 2048->256                  variant 23: bitwise      5.9 us    49.9 GB/s
+q4 sel 2048->256                  variant 24: bitwise      5.1 us    57.5 GB/s
+q4 sel 2048->256                  variant 25: bitwise      5.4 us    54.3 GB/s
+q4 sel 2048->256                  variant 26: bitwise      5.7 us    52.0 GB/s
+q4 sel 2048->256                  variant 27: bitwise      5.0 us    58.7 GB/s
+q4 sel 2048->256                  variant 28: bitwise      5.3 us    55.3 GB/s
+q4 sel 2048->256                  variant 29: bitwise      5.0 us    59.5 GB/s
+q4 sel 2048->256                  variant 30: bitwise      5.3 us    55.2 GB/s
+q4 sel 2048->256                  variant 31: bitwise      4.9 us    59.9 GB/s
+q4 sel 2048->256                  variant 32: bitwise      4.9 us    59.7 GB/s
+q4 sel 2048->256                  variant 33: bitwise      4.9 us    59.7 GB/s
+q4 sel 2048->256                  variant 34: bitwise      5.6 us    53.0 GB/s
+q4 sel 2048->256                  variant 35: bitwise      6.5 us    45.5 GB/s
+q4 sel 2048->256                  variant 36: bitwise      5.4 us    55.0 GB/s
+q4 sel 2048->256                  variant 37: bitwise      5.7 us    51.5 GB/s
+q4 sel 2048->256                  variant 38: bitwise      5.1 us    58.1 GB/s
+q4 sel 2048->256                  variant 39: bitwise      5.5 us    53.3 GB/s
+q4 sel 2048->256                  variant 40: bitwise      5.0 us    59.4 GB/s
+q4 sel 2048->256                  variant 41: bitwise      5.2 us    56.7 GB/s
+q4 sel 2048->256                  variant 42: bitwise      5.1 us    58.3 GB/s
+q4 sel 2048->256                  variant 43: bitwise      5.2 us    57.1 GB/s
+q4 sel 2048->256                  variant 44: bitwise      5.3 us    55.9 GB/s
+q4 sel 2048->256                  variant 45: bitwise      5.7 us    52.1 GB/s

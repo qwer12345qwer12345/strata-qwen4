@@ -1,0 +1,2 @@
+quant_bench: contract avx2, best isa avx2, DRAM set 64 MB, L2 set 256 KB, n=2048, median of 3
+  q4_K     avx2_q4_K_q8_K             avx2    DRAM  26.58 GB/s   L2  35.53 GB/s

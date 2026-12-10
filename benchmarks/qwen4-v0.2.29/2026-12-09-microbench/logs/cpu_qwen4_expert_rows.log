@@ -1,0 +1,17 @@
+pool_rows_bench: rows on the quant layer, n_embd 2048, n_ff 512, 32 experts, 5 rounds, one thread
+  q4_K/q5_K        bits: not checked on this ISA (see native_arithmetic_parity)
+    nt  1  gate/up      45504 ns/expert  down      32081 ns/expert  (median of 5)
+    nt  2  gate/up      90553 ns/expert  down      56795 ns/expert  (median of 5)
+    nt  4  gate/up     160133 ns/expert  down     105549 ns/expert  (median of 5)
+    nt  6  gate/up     228491 ns/expert  down     156075 ns/expert  (median of 5)
+  q4_K/q6_K        bits: not checked on this ISA (see native_arithmetic_parity)
+    nt  1  gate/up      47052 ns/expert  down      33403 ns/expert  (median of 5)
+    nt  2  gate/up      91547 ns/expert  down      55806 ns/expert  (median of 5)
+    nt  4  gate/up     161611 ns/expert  down     100467 ns/expert  (median of 5)
+    nt  6  gate/up     228600 ns/expert  down     146212 ns/expert  (median of 5)
+  q5_K/q6_K        bits: not checked on this ISA (see native_arithmetic_parity)
+    nt  1  gate/up      60615 ns/expert  down      33476 ns/expert  (median of 5)
+    nt  2  gate/up     106506 ns/expert  down      53668 ns/expert  (median of 5)
+    nt  4  gate/up     202479 ns/expert  down      99379 ns/expert  (median of 5)
+    nt  6  gate/up     298968 ns/expert  down     145579 ns/expert  (median of 5)
+pool_rows_bench: all rows identical

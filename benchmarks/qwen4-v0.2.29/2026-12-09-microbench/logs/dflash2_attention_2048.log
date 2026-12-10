@@ -1,0 +1,4 @@
+variant 0: 52.2 us per call, K/V 322.6 GB/s   (checksum 11.507711) reference
+variant 1: 50.5 us per call, K/V 333.4 GB/s   (checksum 6.464834) (part skipped)
+variant 2: 51.4 us per call, K/V 327.2 GB/s   (checksum 0.000000) (part skipped)
+variant 3: 49.9 us per call, K/V 337.7 GB/s   (checksum 0.000000) (part skipped)

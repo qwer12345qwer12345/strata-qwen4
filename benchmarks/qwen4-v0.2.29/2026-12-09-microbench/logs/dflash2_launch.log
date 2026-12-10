@@ -1,0 +1,12 @@
+graph of 32 chained kernels,    1 blocks: 0.88 us per kernel
+single launch from idle, 32 kernels,    1 blocks: events 0.030 ms, wall 0.034 ms
+stream of 32 chained kernels,    1 blocks: 1.51 us per kernel
+graph of 32 chained kernels,   64 blocks: 0.95 us per kernel
+single launch from idle, 32 kernels,   64 blocks: events 0.032 ms, wall 0.036 ms
+stream of 32 chained kernels,   64 blocks: 1.55 us per kernel
+graph of 32 chained kernels,  256 blocks: 1.07 us per kernel
+single launch from idle, 32 kernels,  256 blocks: events 0.035 ms, wall 0.040 ms
+stream of 32 chained kernels,  256 blocks: 1.74 us per kernel
+graph of 32 chained kernels, 1024 blocks: 1.78 us per kernel
+single launch from idle, 32 kernels, 1024 blocks: events 0.059 ms, wall 0.063 ms
+stream of 32 chained kernels, 1024 blocks: 2.42 us per kernel

@@ -1,0 +1,18 @@
+diff --git a/engine/src/kernels/qsa_rows_bench.cpp b/engine/src/kernels/qsa_rows_bench.cpp
+index 234f32d..77a5454 100644
+--- a/engine/src/kernels/qsa_rows_bench.cpp
++++ b/engine/src/kernels/qsa_rows_bench.cpp
+@@ -2,2 +2 @@
+-// layer's decode kernels at a long context, row by row.  GPU, synthetic data at the real geometry (24 query heads x
+-// 256, 2 KV heads, indexer 4 x 128, blocks of 4 cells, top-k 2048), INT8 pools, no model.
++// layer's decode kernels at a long context, row by row. GPU, synthetic data at the compiled geometry, INT8 pools, no model.
+@@ -92 +91,6 @@ struct Timer {
+-constexpr int NH = 24, HD = 256, NKV = 2, IQ = 4, ID = 128;
++// Follow the engine geometry: q4_lite has 16 query heads, Flash-Next has 24.
++constexpr int NH = (int) strata::core::kCompiledGeometry.n_head;
++constexpr int HD = (int) strata::core::kCompiledGeometry.head_dim;
++constexpr int NKV = (int) strata::core::kCompiledGeometry.n_head_kv;
++constexpr int IQ = (int) strata::core::kCompiledGeometry.idx_q_heads;
++constexpr int ID = (int) strata::core::kCompiledGeometry.idx_key_dim;
+@@ -131,0 +136 @@ int main(int argc, char** argv) {
++    std::printf("compiled geometry: query_heads=%d kv_heads=%d head_dim=%d indexer_heads=%d indexer_dim=%d\n", NH, NKV, HD, IQ, ID);
