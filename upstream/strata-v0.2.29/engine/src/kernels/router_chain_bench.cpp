@@ -1,8 +1,9 @@
 // src/kernels/router_chain_bench.cpp - what the FFN-side router chain of one layer costs in a captured graph:
-// the router GEMV (bf16 [512][2560], T rows), the top-10, the doorbell publish; 48 layers' worth with distinct
-// weights (cold), as one graph, per-layer microseconds.  Bench only (no parity: the kernels are the engine's own).
+// the router GEMV (bf16 [n_expert][n_embd], T rows), the top-n_expert_used, the doorbell publish; n_layers' worth with
+// distinct weights (cold), as one graph, per-layer microseconds.  Bench only (no parity: the kernels are the engine's own).
 //
 //     build/router_chain_bench [T=2] [reps=20]
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -26,8 +27,11 @@ namespace K = strata::kernels;
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const int T = argc > 1 ? std::atoi(argv[1]) : 2;
+    const int Tk = T > 6 ? T : 6;   // the GEMV shape sweep below batches up to 6 tokens; the buffers must hold that many rows
     const int reps = argc > 2 ? std::atoi(argv[2]) : 20;
-    const int L = 48, N = 2560, NE = 512, KK = 10;
+    // the compiled geometry (q4_lite: 40 layers, 2048 in, 256 experts, top-8); was Flash-Next's 48/2560/512/10
+    const int L = (int) strata::core::kCompiledGeometry.n_layers, N = (int) strata::core::kCompiledGeometry.n_embd,
+              NE = (int) strata::core::kCompiledGeometry.n_expert, KK = (int) strata::core::kCompiledGeometry.n_expert_used;
     std::mt19937 rng(3);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<uint16_t> w((size_t) NE * N);
@@ -37,7 +41,7 @@ int main(int argc, char** argv) {
         std::memcpy(&u, &f, 4);
         x = (uint16_t) ((u + 0x7fff + ((u >> 16) & 1)) >> 16);
     }
-    std::vector<float> xh((size_t) T * N);
+    std::vector<float> xh((size_t) Tk * N);
     for (auto& x : xh) x = nd(rng);
     std::vector<uint16_t*> dw(L);
     for (int l = 0; l < L; ++l) {
@@ -48,7 +52,7 @@ int main(int argc, char** argv) {
     int32_t *dids, *dids_o, *dres;
     CK(cudaMalloc((void**) &dx, xh.size() * 4));
     CK(cudaMemcpy(dx, xh.data(), xh.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMalloc((void**) &dlog, (size_t) T * NE * 4));
+    CK(cudaMalloc((void**) &dlog, (size_t) Tk * NE * 4));
     CK(cudaMalloc((void**) &dwt, (size_t) T * KK * 4));
     CK(cudaMalloc((void**) &dids, (size_t) T * KK * 4));
     CK(cudaMalloc((void**) &dids_o, (size_t) T * KK * 4));
@@ -68,7 +72,8 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     {   // outputs of the router GEMV for several shapes and token counts as FNV hashes: compare across STRATA_MMVF_PF=0/1
-        const int shapes[][2] = {{2560, 512}, {2560, 256}, {2560, 64}, {1280, 513}, {640, 100}, {4096, 50}, {2048, 7}, {256, 33}, {8192, 90}};
+        // the first shape is the production router GEMV (n_in = n_embd, n_out = n_expert); the rest are fixed parity vectors
+        const int shapes[][2] = {{(int) N, (int) NE}, {2560, 512}, {2560, 256}, {2560, 64}, {1280, 513}, {640, 100}, {4096, 50}, {2048, 7}, {256, 33}, {8192, 90}};
         for (const auto& sh : shapes) {
             const int ni = sh[0], no = sh[1];
             std::vector<uint16_t> wh((size_t) no * ni);
@@ -103,9 +108,11 @@ int main(int argc, char** argv) {
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
-    {   // the BF16 GEMV by shape and token count, 48 distinct weight copies in one graph: us per call (STRATA_MMVF_PF=0 / 1 to compare)
-        const int outs[] = {512, 256, 128, 64, 48, 8, 1};
-        const int ins[] = {2560, 2560, 2560, 2560, 2560, 2560, 2560};
+    {   // the BF16 GEMV by shape and token count, L distinct weight copies in one graph: us per call (STRATA_MMVF_PF=0 / 1 to compare)
+        // output sizes up to n_expert (was Flash-Next's 512 = its n_expert); the input is always n_embd -- the router GEMV's
+        // production shape. The literals 2560/512 exceeded the compiled buffers (dx = Tk x N, dlog = Tk x NE) on a q4_lite build.
+        const int outs[] = {(int) NE, (int) NE / 2, 64, 48, 32, 8, 1};
+        const int ins[] = {(int) N, (int) N, (int) N, (int) N, (int) N, (int) N, (int) N};
         for (int si = 0; si < 7; ++si) {
             const int no = outs[si], ni = ins[si];
             std::vector<uint16_t*> dws(L);
