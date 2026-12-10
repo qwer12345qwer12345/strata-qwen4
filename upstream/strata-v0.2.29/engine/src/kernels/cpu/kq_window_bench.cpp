@@ -1,6 +1,6 @@
 // src/kernels/cpu/kq_window_bench.cpp - round 0216: the CPU pool's share of a decode window, replayed without a GPU.
 //
-// kq_cpu_bench times one format pair; a decode window is 48 layers back to back, each layer a different format pair, ~12 missed experts a layer
+// kq_cpu_bench times one format pair; a decode window is L layers back to back (L from --layers native_experts.txt; q4_lite: 40), each layer a different format pair, ~12 missed experts a layer
 // of 1-4 token rows each, split over the pool's threads with a join between gate/up and down.  This runs that shape on the engine's own entry points
 // (native_gu_rows + native_down_rows) over DRAM-sized expert memory: for every layer the pair is that layer's (native_experts.txt of the pack), the
 // number of distinct missed experts and each one's token rows are drawn to match what the engine logs (STRATA_DECODE_TIMING: "CPU experts X (Y entries)"),
@@ -14,6 +14,7 @@
 //
 // It is a replay with synthetic routing calibrated on observed means, not an engine run: it says what the kernels do to the pool's time, not what a
 // request's tokens/s do.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
@@ -42,7 +43,7 @@ namespace cpu = strata::kernels::cpu;
 
 namespace {
 
-constexpr int64_t kH = 2560, kFF = 640;
+constexpr int64_t kH = strata::core::kCompiledGeometry.n_embd, kFF = strata::core::kCompiledGeometry.n_ff;   // was Flash-Next's 2560/640
 constexpr int kMaxT = 8;
 
 struct Pair {
@@ -257,7 +258,11 @@ int main(int argc, char** argv) {
     std::atomic<int> cur_w{0};
     std::vector<double> ms;
     std::atomic<long long> pf_lines{0}, pf_cut{0};
-    constexpr int kGuChunk = 160, kDnChunk = 640;   // rows per task: gate/up 640 rows in 4, down 2560 rows in 4
+    // rows per task: quarter the phase's per-expert rows (gate/up n_ff, down n_embd -- the compiled geometry's
+    // 512/2048 -> 128/512; was Flash-Next's fixed 640/4 = 160 and 2560/4 = 640). The engine pool's real granularity
+    // differs: phase_tasks() splits the WHOLE phase's row space into tasks_ (or 3 x (experts + host)) equal tasks
+    // that may span experts (hy4flash_gguf/cpu/pool.cpp); this replay approximates it with per-expert quartering.
+    constexpr int kGuChunk = (int) kFF / 4, kDnChunk = (int) kH / 4;
     if (pf || idle_us > 0)
         std::printf("  idle %.0f us/layer, prefetch %s, %s rows, predicted %.2f/layer (%.2f routed)\n", idle_us, pf ? "on" : "off",
                     fixed ? "static" : "claimed", (double) n_pred / ((double) windows * L), (double) n_hit / ((double) windows * L));
