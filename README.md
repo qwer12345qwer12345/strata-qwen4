@@ -9,6 +9,9 @@
 - [历史 PR、失败实验与来源索引](docs/optimization/SOURCE_INDEX.md)
 - [实施顺序、性能模型与验收方案](docs/optimization/VALIDATION_ROADMAP.md)
 
+- [Gyro 非 PR 直接提交与历史 patch stack](docs/optimization/GYRO_DIRECT_COMMITS.md)
+- [Basalt、Speedy、NInfer 全链路优化候选](docs/optimization/CROSS_ENGINE_INVENTORY.md)
+
 ## 目标
 
 - Unsloth UD-Q4_K_XL GGUF，实际模型 revision 与 tensor 类型须核实；不能等同 Q4_K_M。
