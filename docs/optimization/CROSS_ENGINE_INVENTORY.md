@@ -129,3 +129,60 @@
 - 外部方案即使目标不是 SM86 或不是 GGUF，也登记机制；只有硬件指令、量化格式或模型语义真正不兼容才判 D，算法可借鉴则 C/F。所有需改权重/路由/采样/verify 的单列。
 - 尤其注意 Speedy 新增代码的许可限制：研究思想与公开测试方法，不复制受限源码；若需复用获得许可或按允许范围独立实现，记录来源及许可证。Basalt/NInfer/各 fork 也逐文件检查 THIRD_PARTY_LICENSES/NOTICE。
 - 参考 [Gyro 非 PR 审计](GYRO_DIRECT_COMMITS.md)、[既有清单](OPTIMIZATION_INVENTORY.md)、[验证路线](VALIDATION_ROADMAP.md)。最终交付逐来源覆盖报告、真实 target tensor inventory、dedup、canonical CSV、未确认/不可访问/不适用理由。先整理全部可能性，不开始实现，不跑生产测试。
+
+
+## 5. 二次挖掘：Speedy 的直接上游补丁、服务端优化及 64GB 预算
+
+来源：[SPEEDY.md](https://github.com/DevDock-AI/Speedy/blob/main/SPEEDY.md)、[SPEEDY_DEFAULTS.md](https://github.com/DevDock-AI/Speedy/blob/main/docs/SPEEDY_DEFAULTS.md)。以下为文档层证据，源码和当前是否启用仍待 Codex。PR 数字均为 Niko1221/Strata 上游 PR，不是用户 fork PR。
+
+| ID | 机制 | 迁移约束 |
+|---|---|---|
+| SP35 | #4039 group scratch 与 HC region 合并：减少每 token prefill 临时字节 | D；结合真实 MMQ workspace count/offset/bounds_ints，避免 OOB，扩大自动 chunk 的收益独立计 |
+| SP36 | #4283 routed prompt streaming / depth；复制事件与 wait dedupe 互斥 | D；流式 expert 分组、跨 stream overlap、事件生命周期；大体积混合量化更值得查 |
+| SP37 | #4119 two-pass QSA select、#4567 QSA decode 32-cell chunk | D；集成分支待 A/B；后者近似，验证 target geometry/排序/attention |
+| SP38 | #3919 depth-based KV ring | D；缓存访问分布、动态驻留容量、长 context correctness |
+| SP39 | #2968 resident-arena staging ring / ARENA_PIN_GIB | D；bounded pinned buffer/host alias/PCIe；检查与 inclusive host、VMM 冲突 |
+| SP40 | #3307 draft 内存借给长 prompt（MTP_ROOM_MIN） | D；针对 prefill 暂时让出 drafter/scratch，归还时状态一致 |
+| SP41 | #3310 PREFILL_KEEP / #3309 WARM_PROMPT | D；工作区缓存、启动暖机和预填复用；冷启动成本单列 |
+| SP42 | #4226 持久化 disk conversation cache | D；和 Gyro V2/V3、delta core、shutdown persistence 对比，恢复与原子写 |
+| SP43 | J13 pin-by-need 按真实 slot_stride 包含 guard | D；比用 payload 估计更准确，适配不同 blob sizes；与 R02/G03 去重 |
+| SP44 | 64GB RAM budget 分级，按系统实际 free RAM cap | D；Speedy 文档对旧 UD-Q4_K_XL 的 64GB 条件有实测，保留可复测方向；47GiB/40GiB 等均非新目标默认，先测 PLE/locked/RSS/峰值；低于64GB 不套策略 |
+| SP45 | VERIFY_DEFER_CPU：轻量 CPU expert contribution 延后一个层次 | D；Speedy 文档明确其会改变 decode 输出；必须列 L2/L3，不能作为默认无损 DAG 调度 |
+| SP46 | GDN_TC、two-pass select、routed stream PP、stream_min 与 tuned single-GPU presets | D；核对上游与目标是否已实现，拆分单项；其中 route prior 属独立有损 |
+| SP47 | 加载期 LoRA merge、fused Qwen4 split、head/embed 与3D MoE LoRA | D；仅用户需要适配器时，加载开销/内存、数学语义与 adapter identity；不更改本任务原权重 |
+| SP48 | Code Mode MCP / tool schema、减少工具调用往返 | D；任务级优化，评估 tool success、token count、wall time；不计模型 kernel tok/s |
+| SP49 | Reasoning budget/nudge、answer-room reserve、tool-result thinking cap | D；改变生成策略，独立用户可选策略，固定质量任务对照，不能默认替换模型行为 |
+| SP50 | Agent repeated-call/edit-cycle breaker、tool name constraints、intent retry | D；减少无效循环和重试，严格服务协议；可能改变输出，单独 Agent 功能实验 |
+| SP51 | Tuned MTP setup、默认配置 vs explicit request | D；目标模型专属 drafter，明确客户端参数优先；审计默认行为、防止 benchmark 被采样/预算变化污染 |
+
+## 6. 二次挖掘：NInfer-3090 已公开的 SM86 具体 kernel 技术
+
+来源：[Don-Chad/ninfer-3090 v0.10.0 release notes](https://github.com/Don-Chad/ninfer-3090/blob/master/RELEASE_NOTES_0.10.0.md)、[performance.md](https://github.com/Don-Chad/ninfer-3090/blob/master/docs/performance.md)、[releases](https://github.com/Don-Chad/ninfer-3090/releases)。这些旧测试多为 Qwen3.8-27B groupwise-int dense 和 Qwen3.6 MoE，不能把旧 W4G64/W5 的数字或布局直接搬到 UD-Q4_K_XL；尤其 routed expert 很可能只有少量 NT reuse。以下是实质技术机制，不是泛泛列举 CUDA 术语。
+
+| ID | 机制 | 适配/验证要求 |
+|---|---|---|
+| N34 | Small-T Tensor Core 1–32 column：填补 GEMV 与大 prefill GEMM 之间的 verify/cohort 空档 | D；Qwen4 dense 与 routed experts 分开，按真实 NT 分布定制 1/2/3/4/6/8 等；groupwise→GGUF K quant 重写 |
+| N35 | 每个 Op/shape/T 独立 schedule table、显式支持域和窄 tile dispatch | D；候选 same-shape cold microbench、非法宽度 fallback，防止未覆盖列或 OOB；实际 public Op trace 防 switch fallthrough 双跑 |
+| N36 | Q5 GEMV 每 lane 更宽 packed weight consume（2→8）、Q4 SwiGLU 类似 | D；对实际 K-quant block layout/scale 重新编排；测 DRAM transactions、instruction count 和 occupancy |
+| N37 | half2 / magic-bias nibble dequant，scale hoist、byte_perm | D；按 signed/unsigned codes、scale/min、精确性和 high bits 重新推导；禁止沿用 groupwise 的常数 |
+| N38 | Q4 small-T shared row padding 消除 bank conflict | D；实际 SM86 shared 地址模式、padding bytes 和 occupancy；不套旧行宽 |
+| N39 | 对 MMA 的 k 维排列同时调整 activation/weight fragment，连续 load | D；可用同一 permutation 保持数学等价，校验 K block 内 scale 与 reduction order，是否需 repack |
+| N40 | Q5 high-bit plane 与 Q4 unpack 共用路径 | D；Q5_K 和 Q5_1 的 layout 并非旧 Q5，重新实现、bitwise/数值检查 |
+| N41 | 多 output row tile 共用 activation slab / warp fragment | D；减少重复 B loads，按照 target T 与 row shape 选择 tile；避免 register/shared/occupancy 下降 |
+| N42 | GDN/attention input projection grouped small-T，split-K direct width-specific | D；目标 q/k/v/z 等实际 shape，比较 group/fused/independent，检查 workspace |
+| N43 | W8 pair medium tile SM86 专用实例 | D；真实 W8 dense 及 Q8_0 layout 条件，不能等同 groupwise W8 |
+| N44 | Branch-free Batcher/bitonic top8 sort 与 merge | D；直接相关 256 experts/top8，保留 tie-break、NaN/精度和归一化，比较现有 Q4_OPT |
+| N45 | Remove slow fused GDN conv projection / choose independent route | D；融合不一定快，按 T/shape 冷态和端到端选路 |
+| N46 | A8 INT8 TC prefill：覆盖 MLP、attention、GDN；widen token tile | D；真实 quant 及 activation precision，减少每 tile 重读权重；近似 activation 需 L2 |
+| N47 | cuBLAS INT8 prefill、row-scale materialization + channel equalization | D；原方案有 perplexity 变化、workspace 增大；目标默认关闭，若重编码权重必须单列 L2/L3，不计无损 |
+| N48 | Load-time transcode，真正缩小 arena、避免保留原副本 | D；若改变原权重（embedding/head/MTP expert requant）只作有损备选；exact layout pack 与其区别 |
+| N49 | FP16 GDN state、Q4/Q6 head/embed、低比特 draft experts | D；内存换质量的独立实验，校验长 context/state replay；主线保留原 XL |
+| N50 | Hardware-fit context cost model：用实测 prefill/attention/PCIe/D2D 拟合 keep/demote/evict | D；极值得研究于目标卡，基于目标 12GB/实际 context 训练与 held-out 测试，不能用 5090/3090 拟合常数 |
+| N51 | Overlay eviction rank / vision encode window startup guard | D；统一 draft/head/embedding/vision 等账本；避免资源变小后借用失败，异常恢复 |
+| N52 | Reject 深 cp.async ring、L2 hint、单独 magic-bias、过度 split-K workspace | R；旧实验发现 occupancy 和 traffic 主导，只有新 shape/trace 证据才复测 |
+| N53 | Reject routed MoE INT8 TC port、8-warp gather occupancy fold | R；旧 top8/256 单次读专家 memory-bound，kernel 局部加速没有端到端收益；目标按 NT reuse/critical path 重评 |
+| N54 | NCU 实测 pipe、L1/DRAM、occupancy、stall counters vs 理论 roofline | D；不得把计算 floor 当实测饱和；采用 target kernel counters，避免受错误瓶颈判断驱动 |
+| N55 | Real prompts vs synthetic repeated corpus、prefill PPL 不覆盖 verify-only 近似 | D；评估 verification error、长输出、真实 Agent；拒绝重复导致的虚高接受率 |
+| N56 | Bounded draft vocab/head full vs shortlist、draft window sweep | D/R；频率头过窄可能减少 acceptance，full head 也可能增加 latency；目标专属 MTP/DFlash2 独立测 |
+
+必须跟进源码定位：bench/ops/q4_q5_attn_input_schedule_bench.cu、bench/ops/q4_linear_swiglu_schedule_bench.cu、q5_small_t_mma.cuh、ops/common/small_t_layout.cuh、src/ops/linear/q4/q4_small_t_mma_i8.cuh、src/ops/linear_swiglu/q4cublas/w4_cublas_prefill.h、src/artifact/transcode.*、ninfer_context_cost_bench、sparse_moe_select_top8_warp、tools/bench/run_chat_decode.py。原路径/命名随版本变化，固定 SHA 并追踪调用链。还要扫描当前主线 Qwen4 dense decode/GDN 的直接提交、Don-Chad 及 ashalliants 分叉的独有提交、相关 PR #88–101 及后续；不能只查本 release 的赢家。
