@@ -1,27 +1,24 @@
 # Strata Qwen4 GGUF 优化研究
 
-本仓库用于承接 Gyro-M Looped 生产优化及历史实验，面向 Unsloth Qwen4-35B-A3B UD-Q4_K_XL 的独立优化研究。当前为规划阶段，尚未导入推理源码或执行目标模型测试。
+目标：Unsloth Qwen4-35B-A3B UD-Q4_K_XL，Strata 原生 GGUF（候选 geometry q4_lite），RTX 3080 12GB SM86、Core Ultra 7 270K Plus、64GB RAM、Linux headless。实机与模型 revision/quant metadata 待核实。优先单用户、Agent/代码、256K context，MTP/DFlash2/无 draft 公平比较。
 
-## 入口
+## 唯一技术目录（按优化机制，不按来源）
 
-- [Issue #1：Codex 全量优化审计与测试任务](https://github.com/qwer12345qwer12345/strata-qwen4/issues/1)
-- [优化候选清单（CPU、GPU、调度、缓存及架构）](docs/optimization/OPTIMIZATION_INVENTORY.md)
-- [历史 PR、失败实验与来源索引](docs/optimization/SOURCE_INDEX.md)
+- [统一优化技术总目录](docs/optimization/UNIFIED_OPTIMIZATION_CATALOG.md)：21 个技术类别、95 个初步技术族，原238条记录全部归属，新增20条上游 PR 线索；后续以 canonical ID 去重与拆分，不将记录数当成独立优化数量。
+- [技术—来源映射 CSV](docs/optimization/TECHNOLOGY_SOURCE_MAP.csv)：258条来源记录可排序、筛选、对账，保留原始候选编号。
+- [上游全历史 PR / 直接提交审计规范](docs/optimization/UPSTREAM_PR_AUDIT.md)：2026-12-10 查询4,425个实际 PR（最高编号9165），全部纳入范围；当前只做部分检索与重点 PR 详情核对，未完成全量 diff 审计。
+- [Issue #1：Codex 全量优化审计与测试](https://github.com/qwer12345qwer12345/strata-qwen4/issues/1)
 - [实施顺序、性能模型与验收方案](docs/optimization/VALIDATION_ROADMAP.md)
 
-- [Gyro 非 PR 直接提交与历史 patch stack](docs/optimization/GYRO_DIRECT_COMMITS.md)
-- [Basalt、Speedy、NInfer 全链路优化候选](docs/optimization/CROSS_ENGINE_INVENTORY.md)
+## 来源档案（仅用于追溯，不是分类入口）
 
-## 目标
-
-- Unsloth UD-Q4_K_XL GGUF，实际模型 revision 与 tensor 类型须核实；不能等同 Q4_K_M。
-- Strata 原生 GGUF 引擎，候选 geometry q4_lite；非 .strata 专用引擎。
-- 计划硬件：RTX 3080 12GB SM86、Core Ultra 7 270K Plus、64GB RAM、Linux headless，实机核验。
-- 单用户、Agent/代码生成、256K 长上下文为主；512K/1M 仅评估。
-- 无 draft、Qwen4 MTP、Qwen4 DFlash2 公平比较；优先无损，近似优化单独隔离。
+- [早期80项候选](docs/optimization/OPTIMIZATION_INVENTORY.md)
+- [历史 PR 与失败证据](docs/optimization/SOURCE_INDEX.md)
+- [Gyro 直接提交及历史 patch stack](docs/optimization/GYRO_DIRECT_COMMITS.md)
+- [Basalt、Speedy、NInfer 原始来源记录](docs/optimization/CROSS_ENGINE_INVENTORY.md)
 
 ## 原则
 
-所有文档是截至本次讨论的技术候选及审计入口，不是完整源码审计或目标机实测结果。旧模型收益不可直接外推。先确认实际模型张量和调用路径，建立可重复基线，再逐项验证、组合和回归。原 Strata 仓库及生产配置不在本任务修改范围内。
+先收齐技术可能性，再逐源码、PR、直接提交、实际 dispatch 及真实量化验证。按机制建立 canonical ID，来源多对多映射。历史负面结果、近似计算、不同 GPU/引擎的研究方向保留；原生硬件指令不兼容、质量风险、许可证与证据缺失单列。未经授权不得修改生产代码、运行配置、合并或启动生产测试。
 
-Codex 审计结果写入 docs/optimization-audit/qwen4-35b-a3b-ud-q4-k-xl/，保留本目录的原始候选和来源记录。
+正式审计产物写入 docs/optimization-audit/qwen4-35b-a3b-ud-q4-k-xl/。当前仓库是研究规划阶段，不是已经验证的优化引擎。
