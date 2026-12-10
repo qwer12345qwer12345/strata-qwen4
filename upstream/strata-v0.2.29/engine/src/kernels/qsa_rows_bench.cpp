@@ -6,7 +6,10 @@
 // ones verify.cpp launches for a window of T rows at the usual long-context options (--max-context 262144, --kv int8):
 //
 //   scores   qsa_block_scores   (block_scores_multi_kernel: every pooled key read ONCE for the T queries)
-//   topk     qsa_block_topk     (one CTA per query; max_blocks 65538 -> block_topk_wide_kernel)
+//   topk     qsa_block_topk_long (multi-CTA per query when the build defines STRATA_EXPERIMENTAL_SM60 and
+//            STRATA_TOPK_MULTI=1; otherwise it falls through to qsa_block_topk, one CTA per query; max_blocks
+//            65538 -> block_topk_wide_kernel. A build without the macro ALWAYS falls through -- the header line
+//            below reports which case this build is.)
 //   attn     qsa_decode_attn_batch over each row's own selection, cap 2051 (33 chunks x 2 KV heads x T blocks)
 //   append   native_qsa_indexer_append_steps for the T raw indexer keys (one CTA, the steps in sequence)
 //   dense    qsa_decode_attn_batch over a 32768-cell window per row: the drafter's shape, which the hypothesis's
@@ -141,11 +144,16 @@ int main(int argc, char** argv) {
     const int64_t cells = (ctx + MAXT + 64 + PS - 1) / PS * PS;                     // the pools' rows: resident cells
     const int64_t pages = cells / PS, prows = pages * NKV * PS;
     const int64_t dense_win = 32768, dense_cap = dense_win;                       // the drafter's --mtp-window
+    const int64_t mt_ints = k::qsa_topk_multi_scratch_ints(MAXT);   // 0 = this build has no multi-CTA path at all
     std::printf("qsa_rows_bench on device %d (%s, %d.%d), %d iterations: context %lld, capacity %lld cells (max_blocks "
-                "%lld), selection cap %lld, int8 pools over %lld cells%s\n",
+                "%lld), selection cap %lld, int8 pools over %lld cells%s%s\n",
                 device, prop.name, prop.major, prop.minor, iters, (long long) ctx, (long long) max_cells,
                 (long long) max_blocks, (long long) cap, (long long) cells,
-                std::getenv("STRATA_QSA_ROWS") ? ", STRATA_QSA_ROWS set" : "");
+                std::getenv("STRATA_QSA_ROWS") ? ", STRATA_QSA_ROWS set" : "",
+                mt_ints > 0
+                    ? (std::getenv("STRATA_TOPK_MULTI") ? ", multi-CTA compiled, STRATA_TOPK_MULTI set"
+                                                        : ", multi-CTA compiled, STRATA_TOPK_MULTI unset -> plain qsa_block_topk")
+                    : ", no multi-CTA in this build (STRATA_EXPERIMENTAL_SM60 off): qsa_block_topk_long falls through to qsa_block_topk, STRATA_TOPK_MULTI inert");
     std::mt19937 rng(20261012u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -224,9 +232,17 @@ int main(int argc, char** argv) {
     const k::QsaIndexerBuffers ib{tail, dead, pooled, block_pos};
     const k::RopeScaling scaling;
 
+    // Audit W6c: the top-k goes through qsa_block_topk_long so STRATA_TOPK_MULTI=1 measures the multi-CTA kernels
+    // the engine's batch decode calls; with the switch off it falls through to the same qsa_block_topk. On a build
+    // without STRATA_EXPERIMENTAL_SM60 it ALWAYS falls through (mt_ints == 0, mt_scratch stays null): setting the
+    // environment variable alone enables nothing there -- the header line reports which case this build is.
+    int32_t* mt_scratch = nullptr;
+    if (mt_ints > 0) mt_scratch = dalloc<int32_t>((size_t) mt_ints);
+    auto topk_call = [&](int nq) { k::qsa_block_topk_long(scores, steps, nq, max_blocks, cap, s, ids, st, -1, mt_scratch); };
+
     // ---- the selections once (the attention's inputs), and how much the rows' selections overlap
     k::qsa_block_scores(pooled, dead, q_idx, steps, MAXT, max_blocks, s, scores, st);
-    k::qsa_block_topk(scores, steps, MAXT, max_blocks, cap, s, ids, st);
+    topk_call(MAXT);
     ck(cudaDeviceSynchronize(), "selection");
     {
         const std::vector<int32_t> hid = download(ids, (size_t) (MAXT * cap));
@@ -244,7 +260,7 @@ int main(int argc, char** argv) {
     Table t_scores, t_topk, t_attn, t_append, t_layer, t_dense;
     for (int T = 1; T <= MAXT; ++T) {
         t_scores.us[T] = tm.us([&] { k::qsa_block_scores(pooled, dead, q_idx, steps, T, max_blocks, s, scores, st); }, iters);
-        t_topk.us[T] = tm.us([&] { k::qsa_block_topk(scores, steps, T, max_blocks, cap, s, ids, st); }, iters);
+        t_topk.us[T] = tm.us([&] { topk_call(T); }, iters);
         t_attn.us[T] = tm.us([&] { k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, T, st); }, iters);
         // the append writes the tail / pooled / block_pos the scores read; its own cells (ctx .. ctx + T - 1) land in
         // the tail (ctx % 4 == 0) and, at T == 4, complete block ctx / 4: the same state every call
@@ -256,7 +272,7 @@ int main(int argc, char** argv) {
             k::native_qsa_indexer_append_steps(raw, steps + k::kStepPos, (int) k::kStepCount, T, 0, gamma, 1e-6f, ib, s,
                                                max_cells, scaling, st);
             k::qsa_block_scores(pooled, dead, q_idx, steps, T, max_blocks, s, scores, st);
-            k::qsa_block_topk(scores, steps, T, max_blocks, cap, s, ids, st);
+            topk_call(T);
             k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, T, st);
         }, iters);
         if (dense)
@@ -266,7 +282,7 @@ int main(int argc, char** argv) {
     }
     std::puts("-- a QSA layer's decode kernels at the verification window's shape (us a call, median of 3 runs)");
     t_scores.print("scores  qsa_block_scores (multi)");
-    t_topk.print("topk    qsa_block_topk");
+    t_topk.print("topk    qsa_block_topk_long");
     t_attn.print("attn    qsa_decode_attn_batch cap 2051");
     t_append.print("append  native_qsa_indexer_append_steps");
     t_layer.print("layer   append + scores + topk + attn");
@@ -298,6 +314,8 @@ int main(int argc, char** argv) {
                 ++cases; ++failed;
                 continue;
             }
+            // Intentional reference path: both sides run the plain qsa_block_topk so this comparison isolates the two
+            // scores kernels (qsa_block_scores vs qsa_block_scores_rows), not the top-k's multi-CTA behaviour.
             k::qsa_block_topk(scores, steps, T, max_blocks, cap, s, ids, st);
             k::qsa_block_topk(scores_b, steps, T, max_blocks, cap, s, ids_b, st);
             ck(cudaDeviceSynchronize(), "rows sync");
@@ -351,7 +369,7 @@ int main(int argc, char** argv) {
     for (void* p : {(void*) k8, (void*) v8, (void*) k8s, (void*) v8s, (void*) table, (void*) pooled, (void*) dead,
                     (void*) tail, (void*) block_pos, (void*) gamma, (void*) q_idx, (void*) raw, (void*) q, (void*) steps,
                     (void*) steps_d, (void*) ids_d, (void*) scores, (void*) ids, (void*) scratch, (void*) attn,
-                    (void*) scratch_d, (void*) attn_d})
+                    (void*) scratch_d, (void*) attn_d, (void*) mt_scratch})
         ck(cudaFree(p), "free");
     std::printf("qsa_rows_bench: %s\n", ok ? "done" : "FAIL");
     return ok ? 0 : 1;
