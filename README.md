@@ -4,15 +4,15 @@
 
 ## 唯一技术目录（按优化机制，不按来源）
 
-- [统一优化技术总目录](docs/optimization/UNIFIED_OPTIMIZATION_CATALOG.md)：21 个技术类别、95 个初步技术族，原238条记录全部归属，新增20条上游 PR 线索；后续以 canonical ID 去重与拆分，不将记录数当成独立优化数量。
-- [技术—来源映射 CSV](docs/optimization/TECHNOLOGY_SOURCE_MAP.csv)：258条来源记录可排序、筛选、对账，保留原始候选编号。
+- [统一优化技术总目录](docs/optimization/UNIFIED_OPTIMIZATION_CATALOG.md)：21 个技术类别、99 个初步技术族，原238条记录、20条上游 PR 线索及27条专家驻留/显存/PCIe 专题线索全部归属；后续以 canonical ID 去重与拆分，不将记录数当成独立优化数量。
+- [技术—来源映射 CSV](docs/optimization/TECHNOLOGY_SOURCE_MAP.csv)：285条来源记录可排序、筛选、对账，保留原始候选编号。
 - [上游全历史 PR / 直接提交审计规范](docs/optimization/UPSTREAM_PR_AUDIT.md)：2026-12-10 查询4,425个实际 PR（最高编号9165），全部纳入范围；当前只做部分检索与重点 PR 详情核对，未完成全量 diff 审计。
 - [Issue #1：Codex 全量优化审计与测试](https://github.com/qwer12345qwer12345/strata-qwen4/issues/1)
 - [实施顺序、性能模型与验收方案](docs/optimization/VALIDATION_ROADMAP.md)
 
-## 专题研究（按技术类别交叉关联）
+## 专题来源档案（已整合至统一技术总目录）
 
-- [专家有效命中率、显存极限节省与 PCIe Miss Offload](docs/optimization/EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md)：H01–H27，优先分析70%命中率与低PCIe利用率的实际关键路径；关联统一目录07/08/10/16等，不重复计数。
+- [专家有效命中率、显存极限节省与 PCIe Miss Offload](docs/optimization/EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md)：H01–H27，优先分析70%命中率与低PCIe利用率的实际关键路径；全部归入统一目录现有及新增技术族；按来源记录计数，不重复计为独立优化。
 
 ## 来源档案（仅用于追溯，不是分类入口）
 
