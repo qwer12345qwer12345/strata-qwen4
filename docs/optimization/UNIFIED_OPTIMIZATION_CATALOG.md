@@ -2,33 +2,33 @@
 
 目标：Unsloth Qwen4-35B-A3B UD-Q4_K_XL GGUF / Strata 原生 q4_lite 候选 / RTX 3080 12GB SM86 / 64GB RAM。保留全部技术可能性；先审计、再去重、后验证，不授权生产修改。分类按**技术机制和执行阶段**，不再按 Gyro/Basalt/Speedy/NInfer/上游来源。历史原文仅作来源档案。
 
-本版机械核对既有 238 条来源记录，每条恰有一个主归属（含复合记录，后续需拆分），并登记 20 条上游 PR 新线索。技术族不是已证独立优化数量；同族可能有多种实现，最终以代码 diff、数学语义与实际调用链判定是否同一技术。PR 标题/作者自述不是本机实测。跨类影响、近似风险允许次级标签，默认无损不等于已验证 bitwise。来源编号链接指向原档案；不把来源记录删除。详见 [上游全历史审计规范](UPSTREAM_PR_AUDIT.md)。
+本版机械核对既有 238 条来源记录，每条恰有一个主归属（含复合记录，后续需拆分），并登记 20 条上游 PR 新线索和 H01–H27 共 27 条专家驻留/显存/PCIe 专题来源记录（合计 285 条来源记录）。技术族由 95 个扩展到 99 个。技术族不是已证独立优化数量；同族可能有多种实现，最终以代码 diff、数学语义与实际调用链判定是否同一技术。PR 标题/作者自述不是本机实测。跨类影响、近似风险允许次级标签，默认无损不等于已验证 bitwise。来源编号链接指向原档案；不把来源记录删除。详见 [上游全历史审计规范](UPSTREAM_PR_AUDIT.md)。
 
 ## 分类索引
 
-| 类别 | 技术族 | 历史来源记录 | 上游新增线索 |
-|---|---:|---:|---:|
-| 01 模型架构、Geometry 与权重加载 | 5 | 10 | 0 |
-| 02 CPU 量化算子、SIMD 与专家计算 | 7 | 13 | 1 |
-| 03 CPU 线程池、调度与预取 | 6 | 11 | 0 |
-| 04 GPU 专家 GEMV/GEMM、量化内核与 SM86 | 9 | 27 | 1 |
-| 05 Dense 投影、归一化与输出头 | 2 | 5 | 2 |
-| 06 MoE Router 与设备侧任务计划 | 2 | 3 | 1 |
-| 07 专家驻留、缓存策略与动态热度 | 6 | 18 | 0 |
-| 08 PCIe、异构分配、staging 与传输流水 | 6 | 13 | 0 |
-| 09 Attention、QSA、RoPE 与长上下文计算 | 4 | 7 | 2 |
-| 10 KV Cache、分页、驻留与上下文成本模型 | 5 | 10 | 2 |
-| 11 GDN、SSM、HC、Loop 状态及算子融合 | 4 | 10 | 1 |
-| 12 PLE、Embedding Table 与 SSD I/O | 3 | 5 | 0 |
-| 13 投机解码、MTP、DFlash2、Lookup | 6 | 14 | 2 |
-| 14 Prefill、Chunk、Scratch 与计算流水 | 5 | 13 | 1 |
-| 15 CUDA Graph、持久化执行、并发与服务调度 | 3 | 7 | 2 |
-| 16 动态 RAM/VRAM、VMM、内存协议与资源租借 | 5 | 21 | 1 |
-| 17 会话、Prefix、Checkpoint 与持久化恢复 | 4 | 15 | 2 |
-| 18 服务端、采样、Agent、工具与有效任务吞吐 | 4 | 9 | 0 |
-| 19 系统、工程、诊断、编译与验证 | 4 | 13 | 2 |
-| 20 多 GPU 与跨后端通用技术 | 1 | 5 | 0 |
-| 21 改变数值或语义的独立实验 | 4 | 9 | 0 |
+| 类别 | 技术族 | 历史来源记录 | 上游新增线索 | 专题来源记录 H |
+|---|---:|---:|---:|---:|
+| 01 模型架构、Geometry 与权重加载 | 6 | 10 | 0 | 2 |
+| 02 CPU 量化算子、SIMD 与专家计算 | 7 | 13 | 1 | 0 |
+| 03 CPU 线程池、调度与预取 | 6 | 11 | 0 | 0 |
+| 04 GPU 专家 GEMV/GEMM、量化内核与 SM86 | 9 | 27 | 1 | 0 |
+| 05 Dense 投影、归一化与输出头 | 2 | 5 | 2 | 1 |
+| 06 MoE Router 与设备侧任务计划 | 2 | 3 | 1 | 0 |
+| 07 专家驻留、缓存策略与动态热度 | 7 | 18 | 0 | 6 |
+| 08 PCIe、异构分配、staging 与传输流水 | 8 | 13 | 0 | 8 |
+| 09 Attention、QSA、RoPE 与长上下文计算 | 4 | 7 | 2 | 0 |
+| 10 KV Cache、分页、驻留与上下文成本模型 | 5 | 10 | 2 | 1 |
+| 11 GDN、SSM、HC、Loop 状态及算子融合 | 4 | 10 | 1 | 0 |
+| 12 PLE、Embedding Table 与 SSD I/O | 3 | 5 | 0 | 0 |
+| 13 投机解码、MTP、DFlash2、Lookup | 6 | 14 | 2 | 1 |
+| 14 Prefill、Chunk、Scratch 与计算流水 | 5 | 13 | 1 | 0 |
+| 15 CUDA Graph、持久化执行、并发与服务调度 | 3 | 7 | 2 | 0 |
+| 16 动态 RAM/VRAM、VMM、内存协议与资源租借 | 5 | 21 | 1 | 4 |
+| 17 会话、Prefix、Checkpoint 与持久化恢复 | 4 | 15 | 2 | 0 |
+| 18 服务端、采样、Agent、工具与有效任务吞吐 | 4 | 9 | 0 | 0 |
+| 19 系统、工程、诊断、编译与验证 | 4 | 13 | 2 | 1 |
+| 20 多 GPU 与跨后端通用技术 | 1 | 5 | 0 | 0 |
+| 21 改变数值或语义的独立实验 | 4 | 9 | 0 | 3 |
 
 ## 01. 模型架构、Geometry 与权重加载
 
@@ -55,9 +55,15 @@
 - **[G05](OPTIMIZATION_INVENTORY.md) 预打包、cache blocking、权重布局转换** — 对实际 K-quant/IQ 等类型逐项评估，不能套 TQ LUT；量化语义不变，计入额外 RAM、加载和带宽；C/P2
 - **[N48](CROSS_ENGINE_INVENTORY.md) Load-time transcode，真正缩小 arena、避免保留原副本** — D；若改变原权重（embedding/head/MTP expert requant）只作有损备选；exact layout pack 与其区别
 
+- **[H07](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 原生 packed 权重直接计算、避免 decode/prepack 双副本** — 比较 packed direct vs compute layout；保持量化 code/scale/min 和逻辑权重，避免为省空间导致额外 dequant 或带宽退化（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T01-05 LoRA 加载合并与 adapter identity（可选功能）
 
 - **[SP47](CROSS_ENGINE_INVENTORY.md) 加载期 LoRA merge、fused Qwen4 split、head/embed 与3D MoE LoRA** — D；仅用户需要适配器时，加载开销/内存、数学语义与 adapter identity；不更改本任务原权重
+
+### T01-06 原权重无损压缩、紧凑编码与随机访问解码
+
+- **[H08](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Lossless entropy/bit packing、重复块去重、零块/稀疏编码（仅可行性）** — 已量化 GGUF code 往往难以进一步无损压缩；先实测每层压缩率/索引/随机访问成本；只对有真实结构冗余且可高效 GPU 解码者推进，不能预设收益；稀疏零值不等于硬件支持的2:4（专题研究候选，未实测；与已有机制去重，不预设收益。）
 
 ## 02. CPU 量化算子、SIMD 与专家计算
 
@@ -206,6 +212,8 @@
 - **[U10](OPTIMIZATION_INVENTORY.md) GPU dense output head / router batch GEMV / projection fusion** — 真实 shape/quant，融合与上游实现去重，保持 logits/topK parity；B/C/P2
 - **[J13](GYRO_DIRECT_COMMITS.md) Loop output projection layout on Ampere** — Loop output projection layout on Ampere；检查转置/pack、HC/LoRA/mixer 与 Qwen4 真实 shape，不能照搬旧 adapter。
 
+- **[H05](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Dense arena、Q8/HC/dense packed 副本消除、allocation granule** — 上游 #9040/#9141；检查实际 Qwen4 GGUF 路径与原权重字节、256B 对齐；对比 allocator reserved/used/actual free，目标显存节省实测；保持同 expert placement 验数值（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T05-02 Dense L2 prefetch、next step visit
 
 - **[U08](OPTIMIZATION_INVENTORY.md) Dense L2 prefetch（生产实验）** — 旧 2MiB/6MiB 竞争导致轻微变慢；实测 L2、DRAM 和当前 expert kernel 干扰；F/P3
@@ -243,6 +251,8 @@
 - **[SP13](CROSS_ENGINE_INVENTORY.md) Byte/cost-aware slot pricing（J13）** — D；查实现定义；与 R02/R09 去重
 - **[SP43](CROSS_ENGINE_INVENTORY.md) J13 pin-by-need 按真实 slot_stride 包含 guard** — D；比用 payload 估计更准确，适配不同 blob sizes；与 R02/G03 去重
 
+- **[H06](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 精确 expert byte layout、按 layer/quant size class、取消无用 padding** — 计入 stride/alignment、VMM page size、offset table；压缩 padding 不得降低 coalescing 或破坏 graph 地址，按真正物理 commit 而非逻辑字节记账（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T07-02 CPU-cost profile、prefill heat init、learned warm-start
 
 - **[R02](OPTIMIZATION_INVENTORY.md) CPU-cost weighted expert profile（生产）** — 用实际 quant、NT、bytes、GPU/CPU cost 排序；与频次/byte-weighted profile 对照；B/P1
@@ -250,6 +260,8 @@
 - **[B05](CROSS_ENGINE_INVENTORY.md) 内置 expert ranking、prefill routing count 初始化 decode adaptation** — D；按目标模型 routing 及 NT/byte/cost，冷暖 A/B
 - **[B06](CROSS_ENGINE_INVENTORY.md) learned expert profile 保存/恢复、周期与 shutdown flush** — D；模型 revision/quant/hardware 绑定，原主题偏差及冷启动退化
 - **[N14](CROSS_ENGINE_INVENTORY.md) LFRU expert cache、warm-start route profile** — D（3090 README 对 Infernix 归属说明）；与 Gyro adaptive fetch/EMA 比较，统计 distinct/byte/cost
+
+- **[H15](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 全局 byte/cost-aware expert allocation** — 在相同 VRAM 比较各层固定 quota 和全局可变容量，权重按 future hit、CPU critical-path saved/byte；hot/cold 预测用历史、不偷看未来（专题研究候选，未实测；与已有机制去重，不预设收益。）
 
 ### T07-03 Adaptive fetch、inclusive immutable host mirror
 
@@ -264,14 +276,23 @@
 - **[SP08](CROSS_ENGINE_INVENTORY.md) PIN_BY_NEED、EXPDEC、EXCHANGE_ROTATE、ATTN_DAILY** — D；实际符号、语义、依赖、是否上游已有逐项验证
 - **[SP28](CROSS_ENGINE_INVENTORY.md) SLRU/arena placement/rerank-adapt-every1/head alias** — R；旧收益不足或退化，保留作为替换策略负证据
 
+- **[H16](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 热专家 profile + workload phase / recency EMA** — code/Agent/prose/prefill/decode 分布漂移；初始静态 profile→prefill route counts→online adaptation，anchor/cooldown 防 churn；离线 oracle 仅作差距（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T07-05 Direct admission、refill budget、replacement joint model
 
 - **[R09](OPTIMIZATION_INVENTORY.md) Direct admission vs extra refill budget（#23）** — 已发生 H2D 不重复计预算；额外 refill 用测得 slack 限额；统计 H2D/D2H 和 critical path；B/P1
 - **[B24](CROSS_ENGINE_INVENTORY.md) Cache replacement 与 memory planner joint optimization、per-layer bytes/NT/latency cost** — H；与原 R02/R04/R09/R12 去重，实测关键路径
 
+- **[H17](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Window-aware expert pin/admission / co-activation** — 同窗路由合并、按 distinct experts/NT 而非 routed count，优先高成本 CPU job、跨窗口复用，不能调整 router 真正选择（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T07-06 Final physical layer visit、slot ownership
 
 - **[R06](OPTIMIZATION_INVENTORY.md) Final physical visit gate / slot lifecycle（生产 #22）** — Loop 与非 Loop 分别验证，禁止 in-flight slot 提前回收；graph fence/readback；B/P0–P1
+
+### T07-07 路由 Trace 离线 Replay、容量—命中率曲线与理论上界
+
+- **[H02](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 离线路由 Replay、缓存策略与未来已知 Oracle 上界** — 离线 replay 同一真实路由序列，按显存容量计算 static frequency、byte-aware/cost-aware static、layer quota、global cache、LRU/LFU/SLRU/LFRU、EMA/dampener 与未来知道的 upper bound（离线 oracle，不是生产可达值）。训练/验证 prompt 分离，避免 profile 数据泄漏。对混合大小用带字节容量约束的排序/优化；等大 slot 的 Belady 只作相应简化 oracle。（专题研究候选，未实测；与已有机制去重，不预设收益。）
+- **[H03](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 显存容量—命中率—CPU关键路径边际收益曲线** — 报告 0/128/256/512/768/1024/1536/2048MiB 额外缓存预算下的边际收益：routed hits、distinct jobs、CPU work-weighted hit、GPU executed share、预测关键路径；用实际 blob 计算新增 slots，不凭文件量化名称估计。某层热度高不代表每次 miss 最贵。找 knee，比较额外容量的收益 vs 相同容量重新分配。 （专题研究候选，未实测；与已有机制去重，不预设收益。）
 
 ## 08. PCIe、异构分配、staging 与传输流水
 
@@ -281,6 +302,8 @@ CPU/GPU/PCIe/SSD 重叠建模，测实际 H2D/D2H 与关键路径。
 
 - **[B01](CROSS_ENGINE_INVENTORY.md) VRAM/RAM/SSD 多层 expert placement、peer GPU** — D；单卡先做 host tier；SSD 作容量兜底，不默认认为快
 - **[N15](CROSS_ENGINE_INVENTORY.md) Sparse offloaded MoE：route/dispatch/staging/CPU worker/miss service** — D（同上）；追踪 canonical arithmetic、CPU/GPU miss、队列、真实量化
+
+- **[H18](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) PCIe streamed non-resident GPU execution** — 不永久占 cache：从 host pinned immutable expert 源 async H2D 到有限 staging slots→GPU kernel→释放；与 CPU miss 竞争；分开统计 GPU execution 与 resident hit（专题研究候选，未实测；与已有机制去重，不预设收益。）
 
 ### T08-02 Physically bounded PCIe calibration、hot probe、auto share
 
@@ -293,20 +316,36 @@ CPU/GPU/PCIe/SSD 重叠建模，测实际 H2D/D2H 与关键路径。
 - **[R12](OPTIMIZATION_INVENTORY.md) NT-aware asymmetric cold placement（#27）** — 多 token expert 的 CPU vs PCIe/GPU lane 成本不同；按层/格式/bytes/NT 动态分配；比较 wait-for-CPU/GPU；B/P1
 - **[B07](CROSS_ENGINE_INVENTORY.md) 按专家成本估算 CPU vs staged GPU，single-window RAM staging** — D；不同 quant 与 NT；原 Ampere 实验输出变化，先 L2/LX 隔离，PPL/KLD 未通过完整验证
 
+- **[H04](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 按专家/NT/量化实测 lane 成本与暴露关键路径** — 对每窗估算 CPU lane 与 PCIe/GPU lane 的暴露时间，对不可隐藏的 host/transfer/compute 单列。按专家 (layer, expert, quant, NT) 实测 CPU cost；成本权重是实际关键路径节省而非总工作量。根据 cache admission 和 future reuse 计入搬运成本及 churn。（专题研究候选，未实测；与已有机制去重，不预设收益。）
+- **[H19](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Dynamic lane selection by NT/quant/bytes/critical-path slack** — 以预计 CPU queue finish vs H2D + GPU queue/kernel finish 比较，单次专家整块决策，支持 direct admission 不重复 H2D；基于实测持续带宽/时延，动态避免饿死 GPU（专题研究候选，未实测；与已有机制去重，不预设收益。）
+- **[H24](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) CPU 作为剩余尾部专家 lane** — 按 CPU critical path/NT 选择剩余工作，不能一律走 GPU；与 Ready DAG、affinity、AVX-VNNI 配合，避免 PCIe/GPU lane 饱和或串行同步（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T08-04 Lookahead、bounded prefetch、staging stride/host alias
 
 - **[R13](OPTIMIZATION_INVENTORY.md) GPU lookahead / staging slot / completion fence（#27）** — 预测未来 expert，异步预取，保护 staging ownership；旧 128 slot/160MiB 不直接继承，按字节预算；B/P2
 - **[R14](OPTIMIZATION_INVENTORY.md) Bounded online prefetch hit gate/cancel（#27）** — 实时命中、带宽与误预测成本；与 admission 去重复，避免挤出热专家；B/P2
 - **[B08](CROSS_ENGINE_INVENTORY.md) Mixed layer blob staging stride、host alias refresh** — D；最大 blob padding vs size class，placement 变化后的 source address lifetime
 
+- **[H20](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Expert lookahead、async copy、double/triple-buffer、cross-stream graph** — 利用可预测 future route/next window（实际可用信息）、预取命中门槛和取消、fence、slot ownership；不得为预测更改路由；错误预取额外字节计入成本（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T08-05 Pinned/mapped host、async DMA、resident staging ring
 
 - **[R16](OPTIMIZATION_INVENTORY.md) Pinned/mapped host、double buffer、async DMA/streams** — 查上游实现及实际 pinned RAM 成本；独立 transfer 与 current compute overlap、取消和异常释放；B/E/P2
 - **[SP39](CROSS_ENGINE_INVENTORY.md) #2968 resident-arena staging ring / ARENA_PIN_GIB** — D；bounded pinned buffer/host alias/PCIe；检查与 inclusive host、VMM 冲突
 
+- **[H21](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Host-mapped zero-copy vs staged DMA** — 只在小/低复用权重、适合访存方式研究；GPU 多次零拷贝读取可能极慢，比较真实事务与延迟，不因无需分配就判快（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T08-06 Captured cross-stream copy + compute replay
 
 - **[B09](CROSS_ENGINE_INVENTORY.md) Captured cross-stream replay：copy + grouped experts** — D；CUDA Graph、copy/compute overlap、fence、正确性与误预测成本
+
+### T08-07 专家矩阵/分片传输与计算流水
+
+- **[H22](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Grouped/sliced expert transfer、仅传本次需要的矩阵/片段** — 若 kernel 可流水 tile 或分段 staging，检查 GU/down 依赖、对齐、每次 DMA overhead；完整专家通常全权重需参与，不能凭空减少字节；CPU/GPU 分矩阵/分行只在通信/中间结果成本低于节省时研究（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
+### T08-08 永久驻留与临时 GPU Miss Staging 的联合预算
+
+- **[H23](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Resident hot expert + transient GPU miss slot 协同** — 固定总显存，扫描 staging reserve 0/64/128/256/512MiB 或适配 blob 规格；cache 容量降低可能抵消 streaming，找联合最优；admission 预算与 streaming 预算分离（专题研究候选，未实测；与已有机制去重，不预设收益。）
 
 ## 09. Attention、QSA、RoPE 与长上下文计算
 
@@ -346,6 +385,8 @@ KV 容量与专家缓存联合分配；不同格式及位置编码需质量门�
 - **[B04](CROSS_ENGINE_INVENTORY.md) 弹性 KV：按真实长度增长、从 expert cache 让出显存** — D；和 R10/R11/A04 对照，VMM/graph/slot lifetime
 - **[N04](CROSS_ENGINE_INVENTORY.md) Paged KV、shared pool 不静态切 lane、prefix reuse** — D；目标 attention layout/quant，和 elastic expert cache 资源协调
 - **[SP01](CROSS_ENGINE_INVENTORY.md) INT8 KV + 部分 GPU resident + pinned RAM 流式访问** — D；旧 20480 cells/层只是参考，实测目标 attention/长上下文
+
+- **[H09](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) KV elastic growth、按实际 context/slot 分页、free VRAM first** — #9156/#8326/#9037；保留相同 KV 精度，按需增长与借还；256K 峰值及 OOM/fence，不能以牺牲长上下文能力换短测（专题研究候选，未实测；与已有机制去重，不预设收益。）
 
 ### T10-02 KV prefetch、block reuse、depth-based ring
 
@@ -446,6 +487,8 @@ KV 容量与专家缓存联合分配；不同格式及位置编码需质量门�
 - **[D05](OPTIMIZATION_INVENTORY.md) Drafter VRAM / expert cache 联合分配** — MTP/DFlash2 成本按实际 load，比较同容量/同总显存两种公平基线，按窗口回报选择；B/P1
 - **[N19](CROSS_ENGINE_INVENTORY.md) Drafter expert resident budget、host/disk draft experts** — D（all）；Qwen4 MTP/DFlash2 实际 drafter 结构决定，别套 DSpark
 
+- **[H10](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Draft footprint/overlay、MTP vs DFlash2 vs lookup、按需借用** — 比较每种 draft 占用和 accept/verify/CPU work；lookup 不完全替代 neural，关闭或卸载可能降低整体速度；真实 graph/workspace（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T13-05 Draft full vs shortlist、width sweep
 
 - **[N56](CROSS_ENGINE_INVENTORY.md) Bounded draft vocab/head full vs shortlist、draft window sweep** — D/R；频率头过窄可能减少 acceptance，full head 也可能增加 latency；目标专属 MTP/DFlash2 独立测
@@ -532,6 +575,8 @@ TTFT、long prefill、GPU/CPU share、workspace 与 decode 竞争。
 - **[J05](GYRO_DIRECT_COMMITS.md) Transactional resize / live slot guards** — shrink/grow、in-flight fence、失败回滚；R11
 - **[N16](CROSS_ENGINE_INVENTORY.md) RAM/VRAM ledger、elastic VMM KV、VRAM monitor** — D（同上）；资源 lease/动态扩容/失败恢复，避免固定预算过度预留
 
+- **[H13](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) CUDA VMM elastic cache 与 host mirror、统一 RAM/VRAM ledger** — RAM64GB、locked/pinned/PLE/session、page cache 分开；避免双副本重复统计、不能把所有 RAM 当可用；transactional resize、graph ownership、失败回滚（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T16-02 Host RAM blocks、MEMORY/ACK/CAPACITY、server memory policy
 
 - **[J06](GYRO_DIRECT_COMMITS.md) Host RAM block management** — RAM resident blocks 与 pinned cap、分段归还、碎片与 reclaim；单独审计
@@ -556,9 +601,14 @@ TTFT、long prefill、GPU/CPU share、workspace 与 decode 竞争。
 - **[N11](CROSS_ENGINE_INVENTORY.md) Vision overlay residency** — D；idle 不占塔权重，lease/reclaim/OOM correctness
 - **[N51](CROSS_ENGINE_INVENTORY.md) Overlay eviction rank / vision encode window startup guard** — D；统一 draft/head/embedding/vision 等账本；避免资源变小后借用失败，异常恢复
 
+- **[H12](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Vision overlay、embedding/PLE/dense cold components placement、headless reserve** — 根据执行路径移出非热数据；每 token 频繁访问的 head/dense/PLE 可能因 PCIe 或 CPU 反而更慢；测读字节与延迟（专题研究候选，未实测；与已有机制去重，不预设收益。）
+- **[H14](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 并行队列/多会话的静态预留按实际占用缩减** — 单用户主场景释放未用 slot/KV/graph pool，保持服务扩展能力；明确不同 max slots 配置，不能将并发降级冒充无损性能提升（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T16-05 Runtime allocation、scratch/buffer pool、fragmentation
 
 - **[M06](OPTIMIZATION_INVENTORY.md) Runtime allocation/scratch reuse、buffer pool、fragmentation** — trace allocation 和 graph 资源，长期压力与异常 rollback；RSS、locked、page cache 分开；B/P1–P2
+
+- **[H11](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) Graph/scratch/workspace lifetime reuse、prefill chunk 自适应、CUDA stack cap** — #9021/#9092、#4039/#4283；禁止在途复用，按阶段重用物理页；测 TTFT、decode、register/local memory、峰值，保持 default-off（专题研究候选，未实测；与已有机制去重，不预设收益。）
 
 ### 本轮新发现的上游候选（PR 自述，待源码与目标验证）
 
@@ -642,6 +692,8 @@ TTFT、long prefill、GPU/CPU share、workspace 与 decode 竞争。
 - **[J17](GYRO_DIRECT_COMMITS.md) STRATA_LOOP_STEP_TIMING、STRATA_LOOP_KV_TIMING、STRATA_DECODE_TIMING、STRATA_VERIFY_PROFILE、fetch_window_diag** — STRATA_LOOP_STEP_TIMING、STRATA_LOOP_KV_TIMING、STRATA_DECODE_TIMING、STRATA_VERIFY_PROFILE、fetch_window_diag；GPU stamps 可能禁用 fused/overlap，不能把重度 profile 当正常性能。
 - **[N54](CROSS_ENGINE_INVENTORY.md) NCU 实测 pipe、L1/DRAM、occupancy、stall counters vs 理论 roofline** — D；不得把计算 floor 当实测饱和；采用 target kernel counters，避免受错误瓶颈判断驱动
 
+- **[H01](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 真实路由 Trace、驻留位图、资源与 CPU/GPU/PCIe 时间轴** — 记录实际模型/权重类型/逐层 expert blob/slot stride、resident bitmap、路由 (layer, expert, token, window, NT)、CPU/GPU 算子时间、copy bytes/start/end/dependency、资源账本。控制 profiling 扰动。（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T19-03 Build、ISA flags、patch provenance、default-off
 
 - **[M09](OPTIMIZATION_INVENTORY.md) CMake/SM86/ISA flags、default-off、patch provenance（#11）** — 编译产物 hash、可复现脚本、feature gate/fallback、binary 实际路径；LTO/PGO 仅在 trace 支持下实验；A/B/P0
@@ -682,6 +734,8 @@ TTFT、long prefill、GPU/CPU share、workspace 与 decode 竞争。
 - **[X04](OPTIMIZATION_INVENTORY.md) Tail skip（#13 #14）** — 历史明显重复退化；生产选择关闭。仅研究根因，不默认重启；F/P3
 - **[SP34](CROSS_ENGINE_INVENTORY.md) Route tail skip / route prior** — R；有损，旧明确关闭，不进入无损路线
 
+- **[H27](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) 改变路由或跳过专家不能算命中率提升（有损）** — router prior/dynamic TopK/tail skip 改变模型工作量，不是命中率优化；禁止通过改变专家选择/跳过专家提高统计指标；单独风险队列（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
 ### T21-02 Fuzzy verify
 
 - **[X03](OPTIMIZATION_INVENTORY.md) Fuzzy verify / STFUZ002（#18 #19）** — 近似验证可能改输出分布，重建目标 tokenizer guard；质量与 spec 统计独立；B/P3
@@ -695,6 +749,17 @@ TTFT、long prefill、GPU/CPU share、workspace 与 decode 竞争。
 
 - **[X05](OPTIMIZATION_INVENTORY.md) 改权重精度、近似重编码、KV 量化切换** — 与 UD-Q4_K_XL 原权重保持方案隔离；上下文/检索/数值风险及完整质量门禁；F/P3
 - **[N49](CROSS_ENGINE_INVENTORY.md) FP16 GDN state、Q4/Q6 head/embed、低比特 draft experts** — D；内存换质量的独立实验，校验长 context/state replay；主线保留原 XL
+
+- **[H25](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) GPU 部分专家二次量化、Host 保留原权重（有损）** — 只将部分专家在 GPU 中低精度重编码（如原格式→更低 bit），保留原始 host copy；会随 placement 产生不同数学结果，不能称原 UD-Q4_K_XL 无损。须检查专家/层敏感性、混合量化、路由不变、logits/KL/工具/代码/长上下文、placement consistency。若 miss 时使用原权重、hit 时低精度，必须单独评估动态误差、spec accept 与 session restore。不能假定 GPU 压缩越低越好，也不能仅测 PPL。（专题研究候选，未实测；与已有机制去重，不预设收益。）
+- **[H26](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md) KV/HC/GDN/embedding/head/draft 降精度（有损）** — KV/HC/GDN/embedding/head/draft 等低精度；区分 storage precision 与 compute precision、不同 state/format；只在用户接受独立质量实验时实施，原始 XL 保留基线。KV 已用量化时也不一定可再降。（专题研究候选，未实测；与已有机制去重，不预设收益。）
+
+## 横向核心研究目标：减少 CPU 专家关键路径（显存、驻留、PCIe 联合）
+
+用户报告当前专家 GPU 命中约70%、PCIe利用率低、非驻留专家多走 CPU；真实统计口径、模型和环境须核实，不视为目标 Qwen4 基线。优化目标是 committed tokens / wall time 与 P95/P99，并保持原权重、长上下文和质量；resident hit 与 staged GPU execution 分开。若路由调用总量不变，从70%到85%仅表示 miss 调用量减半，不意味着吞吐翻倍。
+
+三条联合路线：① 同精度下回收 Dense/权重副本/专家 padding/KV/draft/workspace/闲置 slot 的物理显存（01/05/07/10/13/16）；② 同容量提高按 CPU 关键路径节省/字节加权的驻留价值（07）；③ 将合适的非驻留专家通过 PCIe staging 交给 GPU，按真实 NT/量化/队列结束时间和可隐藏传输动态分流（08），CPU保留适合的尾部工作。低平均 PCIe 利用率不保证关键路径存在 slack。H25–H27 放在21类有损隔离队列。
+
+执行顺序：P0 真实路由 Trace、内存账本、每窗 CPU/PCIe/GPU 时间轴和离线容量—命中曲线；P1 同容量策略 A/B、无损释放显存、动态 miss offload；P2 cache 容量×staging×placement×draft 联合搜索与分片/预取；P3 压缩研究及独立有损实验。输出 expert_route_trace schema、cache_curve.csv、cache_policy_replay.csv、memory_ledger.csv、miss_lane_cost.csv、timeline/critical_path.md、联合 A/B 与质量/风险/回滚报告。详细原始研究与假设见 [专题来源档案](EXPERT_RESIDENCY_AND_VRAM_RESEARCH.md)。专题条目已经归入各技术族，不作为独立主类别或额外技术数量重复统计。
 
 ## 完整性与去重规则
 
