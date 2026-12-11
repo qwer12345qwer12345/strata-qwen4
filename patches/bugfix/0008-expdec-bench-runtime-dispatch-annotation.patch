@@ -1,0 +1,198 @@
+From fd8fd2a180b61d2f7ccce78746f32928024628fe Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:53:42 +0800
+Subject: [PATCH 6/9] =?UTF-8?q?benches:=20expdec=5Fbench=20=E5=87=A0?=
+ =?UTF-8?q?=E4=BD=95=E6=B4=BE=E7=94=9F=20+=20EXPDEC=20=E5=AE=9E=E9=99=85?=
+ =?UTF-8?q?=20dispatch=20=E6=A0=87=E6=B3=A8=20+=20=E5=88=86=E8=A7=A3?=
+ =?UTF-8?q?=E6=8C=89=E7=9C=9F=E5=AE=9E=20groups/entries=20=E9=87=8D?=
+ =?UTF-8?q?=E6=8E=A8=E5=AF=BC?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原因：默认 pair 为生产 12/13，但 Q4_K/Q5_K 不满足 expdec_gu_ok / expdec_down_ok 的格式
+条件，fallback 的 identical 或时间差不能当作 EXPDEC 验证；分解公式硬编码 /20（Top-10 饱和
+假设），Top-8 下失效（real T=2 的 G 截断为 16，且旧 a 公式实为 a+b 误标）。核查确认门的
+几何条件硬编码 Flash-Next：ED_XB=80 → n_embd==2560、ED_HB=20 → n_ff==640
+（iq_kernels.cu:2943-2944、:4680-4687），q4_lite 几何（2048/512）下任何格式都过不了门。
+改动：保留几何派生（n_embd/n_ff/n_expert_used 取自 kCompiledGeometry，默认 pair = 生产
+12/13）；新增 native_expert_expdec_takes 运行时 dispatch 标注（banner 与每设备结果区明示
+gate/up/down 实际适用性，不适用时声明 dec 行 = fallback 默认 kernel 测量、其 identical 与
+时间差非 EXPDEC 验证）；分解按实测窗口真实 groups/entries 重推导：a=(single T=4 −
+real T=4)/(G_s4−G_f4)（两窗口 entries 相等），b=(real T=4 − G_f4·a)/NE_f4；header 修正
+（形状描述按 kTop、"all" 语义、适用性说明）。
+影响：仅基准工具。q4_lite 几何下全部 dec 行 = fallback 测量；真实 EXPDEC 测量需显式选择
+格式且几何过门（2560/640 构建），CLI pairs 显式选择原支持格式的能力保留。
+验证：静态门核对（格式集合、几何常量、调用点回退路径 iq_kernels.cu:4759/:4791）；编译验证
+见 PR 描述。未验证事项：本轮无 GPU 复跑；EXPDEC kernel 计时未在 q4_lite 几何下重测
+（门不适用）。
+---
+ .../engine/src/kernels/expdec_bench.cpp       | 81 +++++++++++++------
+ 1 file changed, 58 insertions(+), 23 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp b/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp
+index 5519fcd6..4c95f3ac 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp
+@@ -3,9 +3,18 @@
+ //
+ //     build/expdec_bench [reps = 300] [device = -1 (all)] [groups = 20] [pairs = all] [choices = def,dec,dec:r2,dec:b4,dec:r2:b4] [shape = real]
+ //
+-// The model's routed expert formats at its geometry (n_embd 2560, n_ff 640): gate/up IQ2_XXS (16), IQ2_XS (17), IQ3_XXS
+-// (18), IQ3_S (21), IQ2_S (22); down IQ4_NL (20), Q2_0 (42).  `pairs` is a comma list of gu/down type ids ("21/20,16/42")
+-// or "all" (the 10 pairs).  `choices` is a comma list of kernel choices:
++// The routed expert formats at the compiled geometry (n_embd/n_ff/n_expert_used from kCompiledGeometry): the production
++// pair gu Q4_K (12) / down Q5_K (13) of the pack's native_experts.txt (was: 10 Flash-Next IQ pairs at 2560/640).
++// EXPDEC applicability is runtime truth, queried per pair with native_expert_expdec_takes and annotated before the
++// results: the engine's gates (iq_kernels.cu expdec_gu_ok / expdec_down_ok) require both a supported format (gu
++// IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S, down IQ4_NL/Q2_0) and the geometry they pin (n_embd == 32*ED_XB = 2560,
++// n_ff == 32*ED_HB = 640 -- Flash-Next constants). On any other compiled geometry (q4_lite: 2048/512) no pair
++// passes, every dec choice measures the fallback default kernels, and its "identical" flag and timings are NOT
++// EXPDEC verification.
++// `pairs` is a comma list of gu/down type ids ("12/13"), so any format can still be selected explicitly (including
++// the originally-supported EXPDEC formats 16/17/18/21/22 x 20/42 -- on a geometry whose gates they pass they
++// dispatch EXPDEC, elsewhere the annotation shows the fallback); "all" means the kModelPairs list.
++// `choices` is a comma list of kernel choices:
+ //   def                     the default kernels (STRATA_EXPDEC off); the reference for the bitwise check
+ //   dec[:r<n>][:d<n>][:b<n>][:w<n>][:x<n>][:g<n>][:h<n>][:m<n>]
+ //                           EXPDEC with r = gate/up rows per lane (1, 2), d = down rows per lane (1, 2, 4), b = the
+@@ -13,10 +22,12 @@
+ //                           default is the gate/up only), x = 1 also for the IQ4_NL down, g / h = gate/up / down rows
+ //                           per block (0 = auto), m = the auto rule's minimum blocks; a missing field takes the
+ //                           engine's value (the environment's STRATA_EXPDEC_* or its default)
+-// `shape`: real = every token picks 10 experts out of `groups` distinct ones (as fp_expert_bench: T=1 10 groups x 1
+-// entry, T=2 20 x 1, T=4 20 groups with 40 entries); single = 10 T groups of one entry each (the same entries as `real`
+-// spread over distinct experts); both = the two, plus the decomposition at the end: per-expert cost a = (single T=4 -
+-// real T=2) / 20 and per-entry cost b = (real T=4 - real T=2) / 20, in us, for every choice (groups = 20 only).
++// `shape`: real = every token picks kTop (n_expert_used) experts out of `groups` distinct ones (as fp_expert_bench;
++// e.g. at q4_lite's kTop=8, groups=20: T=1 8 groups x 1 entry, T=2 16 x 1, T=4 20 groups with 32 entries); single =
++// kTop T groups of one entry each (the same entries as `real` spread over distinct experts); both = the two, plus the
++// decomposition at the end, solved from the actual groups/entries of the measured windows: per-expert cost
++// a = (single T=4 - real T=4) / (G_single4 - G_real4) -- the two windows share entries -- and per-entry cost
++// b = (real T=4 - G_real4 * a) / NE_real4, in us for every choice (needs groups < kTop*4 so G_real4 < G_single4).
+ //
+ // Per (device, pair, T, shape, choice): the output buffer against `def`'s, bit for bit (memcmp), and the median of
+ // 5 rounds of `reps` back-to-back `native_expert_grouped` calls with CUDA events: the whole call (gate/up + SwiGLU +
+@@ -27,6 +38,7 @@
+ // One line per cell:  dev T shape gu/d choice all_us gu_us down_us GB/s pct identical|DIFFERENT   (GB/s = groups x blob
+ // bytes / all_us; pct = of the peak DRAM bandwidth 2 x memory clock x bus width / 8).  Lines starting with '#' are
+ // context.  Exit code 1 if any choice differs or a CUDA error occurred.  GPU time only.
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -48,16 +60,19 @@ namespace K = strata::kernels;
+ 
+ namespace {
+ 
+-constexpr int kEmbd = 2560, kFf = 640, kTop = 10, kMaxT = 4;
++constexpr int kEmbd = (int) strata::core::kCompiledGeometry.n_embd,
++              kFf = (int) strata::core::kCompiledGeometry.n_ff,
++              kTop = (int) strata::core::kCompiledGeometry.n_expert_used, kMaxT = 4;
+ constexpr int kMaxEntries = kMaxT * kTop;
+ 
+ struct Pair { int gu, d; };
+-const Pair kModelPairs[] = { {16, 20}, {17, 20}, {18, 20}, {21, 20}, {22, 20}, {16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42} };
++const Pair kModelPairs[] = { {12, 13} };   // production: gu Q4_K / down Q5_K (native_experts.txt); was the 10 Flash-Next IQ pairs
+ 
+ const char* type_name(int t) {
+     switch (t) {
+         case 16: return "IQ2_XXS"; case 17: return "IQ2_XS"; case 18: return "IQ3_XXS"; case 21: return "IQ3_S";
+-        case 22: return "IQ2_S"; case 20: return "IQ4_NL"; case 42: return "Q2_0"; default: return "?";
++        case 22: return "IQ2_S"; case 20: return "IQ4_NL"; case 42: return "Q2_0"; case 12: return "Q4_K"; case 13: return "Q5_K";
++        default: return "?";
+     }
+ }
+ int qk_of(int t) { return t == 20 ? 32 : t == 42 ? 64 : 256; }
+@@ -228,8 +243,8 @@ std::map<Key, std::array<double, 3>> g_times;
+ 
+ bool run_device(int dev, const K::NativeExpertExpdecParams& dev_params, int reps, int groups_req,
+                 const std::vector<uint8_t>& pool, size_t P, size_t stride, const std::vector<float>& xh,
+-                const K::NativeExpertLayout& L, const Pair& pair, const std::vector<Choice>& choices,
+-                const std::vector<std::string>& shapes, long long& bad) {
++                const K::NativeExpertLayout& L, const Pair& pair, bool gu_ok, bool down_ok,
++                const std::vector<Choice>& choices, const std::vector<std::string>& shapes, long long& bad) {
+     if (!ck(cudaSetDevice(dev), "set device")) return false;
+     cudaDeviceProp pr{};
+     cudaGetDeviceProperties(&pr, dev);
+@@ -241,6 +256,10 @@ bool run_device(int dev, const K::NativeExpertExpdecParams& dev_params, int reps
+     cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev);
+     const double peak = 2.0 * (double) mclk_khz * 1e3 * (double) bus_bits / 8.0;   // bytes / s
+     std::printf("# device %d peak DRAM bandwidth %.1f GB/s (memory clock %d kHz, bus %d bit)\n", dev, peak / 1e9, mclk_khz, bus_bits);
++    if (!gu_ok || !down_ok)
++        std::printf("# device %d: EXPDEC not taken for pair %d/%d (gate/up %s, down %s) -- every dec line below measures\n"
++                    "# the fallback default kernels for that phase; its identical flag and timings are NOT EXPDEC verification\n",
++                    dev, pair.gu, pair.d, gu_ok ? "ok" : "no", down_ok ? "ok" : "no");
+     const int gmax = kMaxEntries;
+     DevMem mem;
+     auto* dpool = (uint8_t*) mem.alloc(pool.size());
+@@ -437,8 +456,11 @@ int main(int argc, char** argv) {
+         const K::NativeExpertLayout L = K::native_expert_layout(p.gu, p.d, kEmbd, kFf);
+         bool gu = false, down = false;
+         K::native_expert_expdec_takes(L, gu, down);
+-        if (!gu || !down) std::printf("# warning: EXPDEC has no %s kernel for pair %d/%d: that phase runs the default\n",
+-                                      !gu ? "gate/up" : "down", p.gu, p.d);
++        if (!gu || !down)
++            std::printf("# pair %d/%d: EXPDEC takes gate/up=%s down=%s -- the dec choices measure the fallback default\n"
++                        "# kernels for those phases (format and/or geometry outside the gates); their identical flag and\n"
++                        "# timings are not EXPDEC verification\n",
++                        p.gu, p.d, gu ? "yes" : "no", down ? "yes" : "no");
+     }
+     for (const char* name : {"STRATA_NO_SUB16_GU", "STRATA_EXPERT_V2", "STRATA_OLD_IQ_MMVQ", "STRATA_EXP_MODE"}) {
+         const char* v = std::getenv(name);
+@@ -462,6 +484,8 @@ int main(int argc, char** argv) {
+     for (const Pair& p : pairs) {
+         if (!ok) break;
+         const K::NativeExpertLayout L = K::native_expert_layout(p.gu, p.d, kEmbd, kFf);
++        bool gu_ok = false, down_ok = false;
++        K::native_expert_expdec_takes(L, gu_ok, down_ok);   // the same runtime truth run_device annotates
+         const size_t stride = (L.bytes + 255) / 256 * 256;
+         const size_t P = std::max<size_t>((size_t) (96u << 20) / stride + 1, (size_t) 2 * (size_t) kMaxEntries);
+         std::printf("# pair %d/%d: gate/up %s, down %s: blob %.2f MB (gu_row %d, d_row %d), pool %.0f MB\n", p.gu, p.d,
+@@ -475,23 +499,34 @@ int main(int argc, char** argv) {
+         for (float& v : xh) v = nd(rng);
+         for (int dev = 0; dev < n_dev; ++dev) {
+             if (only >= 0 && dev != only) continue;
+-            ok = run_device(dev, dev_params[(size_t) dev], reps, groups_req, pool, P, stride, xh, L, p, choices, shapes, bad) && ok;
++            ok = run_device(dev, dev_params[(size_t) dev], reps, groups_req, pool, P, stride, xh, L, p, gu_ok, down_ok, choices, shapes, bad) && ok;
+         }
+     }
+-    if (shapes.size() == 2 && groups_req == 20) {
+-        std::printf("\n# decomposition (us per layer call): a = per expert = (single T=4 - real T=2) / 20, b = per entry = (real T=4 - real T=2) / 20\n");
++    // Decomposition, solved from the actual window sizes (build_real / build_single): cost = a * groups + b * entries.
++    // single T=4 and real T=4 share entries (kTop*4), so a = (t_single4 - t_real4) / (G_single4 - G_real4); then
++    // b = (t_real4 - G_real4 * a) / NE_real4. Needs G_real4 < G_single4, i.e. groups_req < kTop*4. The old fixed /20
++    // formulas assumed Flash-Next's top-10 saturation (G = 20 at both real T=2 and real T=4), and (single T=4 -
++    // real T=2) / 20 was a+b mislabeled as a.
++    const int G_s4 = kTop * kMaxT;
++    const int G_f4 = std::min(std::max(groups_req, kTop), kTop * kMaxT), NE_f4 = kTop * kMaxT;
++    if (shapes.size() == 2 && G_f4 < G_s4) {
++        std::printf("\n# decomposition (us per layer call, cost = a*groups + b*entries): a = (single T=4 - real T=4) / (%d - %d),"
++                    " b = (real T=4 - %d*a) / %d   [G_single4=%d, G_real4=%d, NE_real4=%d]\n",
++                    G_s4, G_f4, G_f4, NE_f4, G_s4, G_f4, NE_f4);
+         std::printf("# dev gu/d choice a_all a_gu a_down b_all b_gu b_down\n");
+         for (int dev = 0; dev < n_dev; ++dev) {
+             if (only >= 0 && dev != only) continue;
+             for (const Pair& p : pairs)
+                 for (const Choice& c : choices) {
+-                    auto f2 = g_times.find(Key(dev, p.gu, p.d, 2, "real", c.name));
+-                    auto f4 = g_times.find(Key(dev, p.gu, p.d, 4, "real", c.name));
+-                    auto s4 = g_times.find(Key(dev, p.gu, p.d, 4, "single", c.name));
+-                    if (f2 == g_times.end() || f4 == g_times.end() || s4 == g_times.end()) continue;
++                    auto f4 = g_times.find(Key(dev, p.gu, p.d, kMaxT, "real", c.name));
++                    auto s4 = g_times.find(Key(dev, p.gu, p.d, kMaxT, "single", c.name));
++                    if (f4 == g_times.end() || s4 == g_times.end()) continue;
+                     std::printf("%d %d/%d %s", dev, p.gu, p.d, c.name.c_str());
+-                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", (s4->second[k] - f2->second[k]) / 20.0);
+-                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", (f4->second[k] - f2->second[k]) / 20.0);
++                    double a[3], b[3];
++                    for (int k = 0; k < 3; ++k) a[k] = (s4->second[k] - f4->second[k]) / (double) (G_s4 - G_f4);
++                    for (int k = 0; k < 3; ++k) b[k] = (f4->second[k] - G_f4 * a[k]) / (double) NE_f4;
++                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", a[k]);
++                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", b[k]);
+                     std::printf("\n");
+                 }
+         }
+-- 
+2.56.1
+

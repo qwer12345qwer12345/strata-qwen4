@@ -1,0 +1,52 @@
+From 8dcd30d91696951c7a53aa2d6b135abe36d17131 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:35:19 +0800
+Subject: [PATCH 2/9] =?UTF-8?q?tests:=20gdn=5Fchunk=5Fparity=20=E7=9A=84?=
+ =?UTF-8?q?=20S/HK/HV/C=20=E5=8F=96=E8=87=AA=E7=BC=96=E8=AF=91=E5=87=A0?=
+ =?UTF-8?q?=E4=BD=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原因：fixture 硬编码 Flash-Next 的 GDN 形状（HV=48, C=10240），而 kernel 按 q4_lite 编译
+（HV=32, C=8192），fixture stride 与所有设备路径错位。
+改动：S/HK/HV/C 改从 kCompiledGeometry 取得（与 prefill/kernels.cu 同一约定）：q4_lite
+S=128、HK=16、HV=32、C=2*128*16+128*32=8192。
+影响：仅测试代码。
+验证：G1 全量 ctest（2026-12-11，正常构建）Test #182 gdn_chunk_parity Passed (1.84 sec)。
+未验证事项：本测试含 GPU 调用，本轮未复跑（生产服务占 VRAM，无停服窗口授权）；G1 记录为
+正常构建。
+---
+ .../engine/src/kernels/gdn_chunk_parity.cpp              | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp
+index f755e464..b74ef458 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp
+@@ -17,6 +17,7 @@
+ // the norm's FP16 output once against the host reference's normalized values.
+ #include "strata/prefill/gdn_chunk.hpp"
+ #include "strata/prefill/kernels.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ #include <cuda_fp16.h>
+@@ -36,7 +37,13 @@
+ 
+ namespace {
+ 
+-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
++// Follow the engine geometry, as prefill/kernels.cu does: the compiled ssm_* constants (q4_lite: S=128, HK=16,
++// HV=32, C=8192). The old literals were the Flash-Next defaults (HV=48, C=10240) and mis-strided the fixture
++// against kernels compiled for a different geometry.
++constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size,
++              HK = (int) strata::core::kCompiledGeometry.ssm_k_heads,
++              HV = (int) strata::core::kCompiledGeometry.ssm_v_heads,
++              C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;
+ 
+ void check(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) {
+-- 
+2.56.1
+
