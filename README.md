@@ -30,7 +30,7 @@
 ## 源码快照与本机测试
 
 - Strata `v0.2.29` 源码快照（含一个仅针对 Qwen4 benchmark 几何的修正）：[`upstream/strata-v0.2.29/`](upstream/strata-v0.2.29/)
-- [源码版本与构建信息](upstream/strata-v0.2.29/UPSTREAM-SNAPSHOT.md)
+- [补丁规范与固定上游](patches/README.md)
 - [2026-12-09 微基准结果与原始输出](benchmarks/qwen4-v0.2.29/2026-12-09-microbench/README.md)
 - [2026-12-09 推理计时探针](benchmarks/qwen4-v0.2.29/2026-12-09-inference-profile/README.md)
 
