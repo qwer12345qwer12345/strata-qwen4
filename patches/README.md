@@ -1,3 +1,33 @@
-# Local source delta
+# 本地源码增量（patches）
 
-`0001-qsa-rows-bench-use-compiled-geometry.patch` is the only local source delta from upstream tag `v0.2.29`. It fixes benchmark geometry for Qwen4 `q4_lite` (16 query heads, 2 KV heads, head dimension 256, 4 indexer heads, indexer dimension 128). It does not alter inference kernels. The updated benchmark emitted the same geometry in the test log.
+本目录存放相对导入源码树 `upstream/strata-v0.2.29/` 的本地补丁。源码树是事实来源，补丁是可重放的修改记录：每个补丁由对应的原子源码提交经 `git format-patch` 生成，保留原始作者、日期与完整提交说明；不手工拼接补丁。
+
+## 固定上游
+
+- 上游仓库：https://github.com/Niko1221/Strata.git
+- 固定 tag：`v0.2.29`（tag 对象 `c9eea9679fa71b2bb73b4e46128d8b91748c93d1`，对应提交 `3f72fa282604d2405e00a73c928c5076bc0c0df0`）
+
+## 目录规范
+
+按主要目的分类，目录按需创建：
+
+- `bugfix/` —— 修复原仓库不足的补丁。
+- `compat/` —— 兼容适配补丁。
+- `perf/` —— 性能优化补丁。
+- `test/` —— 新增测试或测量能力的补丁。
+
+## 编号规范
+
+- 全局递增的四位编号，编号即应用顺序，跨目录排序，废弃编号不复用。
+- 命名：`NNNN-模块-具体改动.patch`。
+
+## 干净基线与重放
+
+基线 = `v0.2.29` tag 树（上游布局，`engine/` 在根）。补丁用仓库根相对路径（`upstream/strata-v0.2.29/...`），重放时剥离前缀（`-p3`），从干净基线开始按全局编号顺序应用；已在源码上应用过的补丁不得重复应用。
+
+    git clone --depth 1 --branch v0.2.29 https://github.com/Niko1221/Strata.git /tmp/strata-base
+    cd /tmp/strata-base && git am -p3 <repo>/patches/bugfix/*.patch
+
+重放后校验源码树与本仓库 `upstream/strata-v0.2.29/` 一致（输出应为空）：
+
+    diff -r /tmp/strata-base/engine <repo>/upstream/strata-v0.2.29/engine
