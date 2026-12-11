@@ -1,0 +1,69 @@
+From 51f566d1cc43c3565df892c67de712e28c542129 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:35:19 +0800
+Subject: [PATCH 3/9] =?UTF-8?q?tests:=20s2=5Fexpert=5Fgrouped=5Fparity=20?=
+ =?UTF-8?q?=E7=9A=84=20blob=20=E5=87=A0=E4=BD=95=E5=8F=96=E8=87=AA?=
+ =?UTF-8?q?=E7=BC=96=E8=AF=91=E5=87=A0=E4=BD=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原因：H/FF 被写死为 Flash-Next blob（2560/640，BLOB=1382400），而 kernel 按 q4_lite 偏移
+读取（2048/512，BLOB=884736），host 参考每行都在比对垃圾值（~1e37）。
+改动：H/FF 改从 kCompiledGeometry 派生（与 cpu/expert.hpp 及 kernel 同一约定），删除固定
+尺寸断言。
+影响：仅测试代码。核对：BLOB=884736 与编译几何布局一致；新旧 kernel 位一致检查在修复前
+即已通过（本修复纠正的是 host 参考侧，不是 kernel）。
+验证：G1 全量 ctest（2026-12-11，正常构建）Test #223 s2_expert_grouped_parity Passed
+(0.24 sec)。未验证事项：本测试含 GPU 调用（10 处），本轮未复跑——生产服务占 VRAM 且无
+停服窗口授权；G1 记录为正常构建。
+
+原始提交（审计链，出处保留）：e9e229b5d，作者 qwer12345qwer12345，2026-12-10 19:35:19 +0800：
+    tests: s2_expert_grouped_parity derives the blob geometry from the compiled geometry
+
+    H/FF were restated as the Flash-Next blob (2560/640, BLOB=1382400) while the
+    kernel reads q4_lite offsets (2048/512, BLOB=884736), so every host-reference
+    row compared garbage (~1e37). Derive H/FF from kCompiledGeometry and drop the
+    fixed-size assert; the new-vs-old kernel bitwise check was already passing.
+
+补丁：patches/bugfix/0004-s2-expert-grouped-parity-blob-geometry.patch（本提交的 git format-patch）。
+---
+ .../engine/src/kernels/s2_expert_grouped_parity.cpp   | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp
+index e633e51a..e89c5370 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp
+@@ -25,6 +25,7 @@
+ // kernels agreeing on garbage would otherwise pass.
+ #include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/s2_expert_grouped.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -43,14 +44,16 @@
+ namespace k = strata::kernels;
+ 
+ namespace {
+-// The blob geometry, `cpu/expert.hpp`'s (restated as in the kernel).
+-constexpr int H = 2560, FF = 640, NCH_GU = H / 32, NCH_D = FF / 32;
++// The blob geometry, derived from the compiled geometry exactly as `cpu/expert.hpp` and the kernel do.
++// The old literals were the Flash-Next blob (H=2560, FF=640, BLOB=1,382,400); on a q4_lite build the kernel
++// reads the same buffer at q4_lite offsets (H=2048, FF=512, BLOB=884,736), so the fixture must follow.
++constexpr int H = (int) strata::core::kCompiledGeometry.n_embd, FF = (int) strata::core::kCompiledGeometry.n_ff;
++constexpr int NCH_GU = H / 32, NCH_D = FF / 32;
+ constexpr size_t ROW_GU = H / 4, ROW_D = FF / 4, SC_GU = H / 64, SC_D = FF / 64;
+ constexpr size_t O_D_CODES = 2ull * FF * ROW_GU;
+ constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
+ constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
+-constexpr size_t BLOB = O_D_SCALES + (size_t) H * SC_D * 2;
+-static_assert(BLOB == 1382400, "the Q2_0 expert blob is 1,382,400 bytes");
++constexpr size_t BLOB = O_D_SCALES + (size_t) H * SC_D * 2;   // geometry-derived; no fixed size to pin
+ constexpr size_t XROW = (size_t) NCH_GU * 34;   // one token's activation row of block_q8_0
+ 
+ int g_fail = 0;
+-- 
+2.56.1
+

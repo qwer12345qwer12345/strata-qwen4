@@ -1,0 +1,63 @@
+From b2875ac689c97d95735d6da8576ab7350bd5dc97 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:35:19 +0800
+Subject: [PATCH 4/9] =?UTF-8?q?tests:=20cvec=5Fparity=20=E7=9A=84=20N/HC/L?=
+ =?UTF-8?q?R=20=E5=8F=96=E8=87=AA=E7=BC=96=E8=AF=91=E5=87=A0=E4=BD=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原因：FusedGrArgs 不携带几何字段，两路 fused-write 比较只有在 fixture 与编译布局一致时
+才对齐；Flash-Next 字面量（2560/320/10240）导致 stride 错位。
+改动：N/HC/LR 改从 kCompiledGeometry 派生（与 fused_gr.cu 同一约定）：q4_lite N=2048、
+HC=4、LR=256、D=HC*N=8192。L=48/T=5 为 fixture 维度（缓冲大小与转向位置数），非模型层数，
+保留。
+影响：仅测试代码。核对：D=8192=hc_dim（生产权重 hc_attn_down/up = [hc_dim, hc_lr] /
+[hc_lr, hc_dim]，core/layout.cpp:53-58）；LR=256=hc_lr（q4_lite.hpp:17）。
+验证：G1 全量 ctest（2026-12-11，正常构建）Test #222 cvec_parity Passed (0.22 sec)。
+未验证事项：本测试含 GPU 调用（3 处），本轮未复跑——生产服务占 VRAM 且无停服窗口授权。
+
+原始提交（审计链，出处保留）：d44071845，作者 qwer12345qwer12345，2026-12-10 19:35:19 +0800：
+    tests: cvec_parity derives N/HC/LR from the compiled geometry
+
+    FusedGrArgs carries no geometry fields, so the two fused-write comparisons
+    only line up when the fixture matches the compiled layout (q4_lite: N=2048,
+    HC=4, LR=256, D=8192); the Flash-Next literals made them read mismatched
+    strides. Verified: all passed.
+
+补丁：patches/bugfix/0005-cvec-parity-compiled-geometry.patch（本提交的 git format-patch）。
+---
+ .../strata-v0.2.29/engine/src/kernels/cvec_parity.cpp  | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp
+index 6176c634..3fd60394 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "strata/kernels/cvec.hpp"
+ #include "strata/kernels/fused_gr.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -54,7 +55,14 @@ void check(bool ok, const char* what) {
+ }  // namespace
+ 
+ int main() {
+-    constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
++    // Follow the engine geometry, as fused_gr.cu does: the compiled constants (q4_lite: N=2048, HC=4, LR=256,
++    // D=8192). FusedGrArgs carries no geometry fields, so the fused-write comparisons below only line up when
++    // these match the compiled layout; the old Flash-Next literals (2560/320/10240) could not.
++    constexpr int64_t L = 48, T = 5;
++    constexpr int64_t N = (int64_t) strata::core::kCompiledGeometry.n_embd,
++                    HC = (int64_t) strata::core::kCompiledGeometry.hc,
++                    LR = (int64_t) strata::core::kCompiledGeometry.hc_lr,
++                    D = HC * N;
+     constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
+     std::mt19937 rng(1234);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+-- 
+2.56.1
+

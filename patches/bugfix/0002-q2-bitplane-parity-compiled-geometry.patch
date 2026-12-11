@@ -1,0 +1,55 @@
+From f693096e8f0724c35e576fdbbba744acca995a98 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:35:15 +0800
+Subject: [PATCH 1/9] =?UTF-8?q?tests:=20q2=5Fbitplane=5Fparity=20=E6=BF=80?=
+ =?UTF-8?q?=E6=B4=BB=E5=AE=BD=E5=BA=A6=E5=8F=96=E8=87=AA=E7=BC=96=E8=AF=91?=
+ =?UTF-8?q?=E5=87=A0=E4=BD=95=EF=BC=88=E4=BF=AE=E5=A4=8D=E8=B6=8A=E7=95=8C?=
+ =?UTF-8?q?=E5=86=99=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原因：宽度表硬编码 2560（Flash-Next 的 H）；q4_lite 编译 H=2048，expert.hpp 的 act_quant
+契约要求 n ≤ H，2560 宽度导致越界写（审计发现的 SIGSEGV，gdb 回溯锁定 act_quant_q8_1_avx2，
+触发条件 STRATA_Q2_BITPLANE=1）。
+改动：宽度表改为 {128, 256, 1024, c::H}（c::H = 编译 n_embd，q4_lite: 2048）；宽度保持
+64 的倍数（块粒度），最宽恰为契约允许的最大值（H/64 = 32 块）。
+影响：仅测试代码，不动推理 kernel 与生产路径。约束/覆盖核对：4 个宽度 = 2/4/16/32 块，
+覆盖契约边界（=H）与其下；旧值 2560 > H 违反契约。
+验证：ASan+UBSan 构建复跑 PASS（2026-12-12，build-asan/q2_bitplane_parity，
+STRATA_Q2_BITPLANE=1，rc=0、0 ERROR，原始日志 audit-tools/pr2_asan_q2bitplane_20261212-004400.log；
+该测试纯 CPU、无 GPU 依赖，故可在生产服务运行时复跑）；G1 全量 ctest（2026-12-11，正常构建）
+Test #452 q2_bitplane_parity Passed (0.00 sec)。未验证事项：无。
+
+原始提交（审计链，出处保留）：bad659609，作者 qwer12345qwer12345，2026-12-10 19:35:15 +0800：
+    tests: q2_bitplane_parity takes activation widths from the compiled geometry
+
+    The width table hardcoded 2560 (Flash-Next H); on a q4_lite build H=2048 and
+    the contract in expert.hpp requires n at most H, so act_quant wrote out of
+    bounds (SIGSEGV under STRATA_Q2_BITPLANE=1, gdb-confirmed). Use c::H.
+    Verified: PASS under ASan/UBSan build and normal build.
+
+补丁：patches/bugfix/0002-q2-bitplane-parity-compiled-geometry.patch（本提交的 git format-patch）。
+---
+ .../engine/src/kernels/cpu/q2_bitplane_parity.cpp            | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp
+index 65c1c1dc..9094f200 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp
+@@ -38,7 +38,10 @@ int main() {
+     std::mt19937 rng(706);
+     std::normal_distribution<float> nd(0.f, 1.f);
+     int fail = 0;
+-    for (const int n : {128, 256, 1024, 2560}) {   // 2560 = 40 blocks: an even count of pairs; 128 = one pair
++    // Follow the engine geometry: c::H is the compiled n_embd (q4_lite: 2048). The old constant 2560 was the
++    // Flash-Next H and exceeds c::H, breaking the "n at most H" contract of act_quant (expert.hpp) and writing
++    // out of bounds. Widths stay multiples of 64; the widest is an even count of pairs (H/64 blocks).
++    for (const int n : {128, 256, 1024, c::H}) {   // c::H = compiled geometry; 128 = one pair
+         const int nblocks = n / 64;
+         const size_t row_bytes = (size_t) nblocks * 18;
+         const int rows = 37;   // not a multiple of 4: the 4-row path and the tail
+-- 
+2.56.1
+
