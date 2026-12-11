@@ -1,0 +1,63 @@
+From bd6a191ad63d9e5dd75b33a8f51c741078ab7970 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:53:42 +0800
+Subject: [PATCH 10/10] =?UTF-8?q?benches:=20kq=5Fwindow=5Fbench=20?=
+ =?UTF-8?q?=E5=BD=A2=E7=8A=B6=E4=B8=8E=E4=BB=BB=E5=8A=A1=20chunk=20?=
+ =?UTF-8?q?=E5=8F=96=E8=87=AA=E7=BC=96=E8=AF=91=E5=87=A0=E4=BD=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原因：kGuChunk=160 / kDnChunk=640 为 Flash-Next 的四等分值（640/4、2560/4），在 q4_lite（512/2048）下已不是四等分（512/160=3.2）；header "48 layers" 过期（代码 L 取自 --layers pack 文件，q4_lite=40）。
+改动：kGuChunk/kDnChunk 改为 kFF/4、kH/4（q4_lite: 128/512，保持四等分意图）；注释按引擎实际调度语义修正：pool 的真实粒度 = phase_tasks() 把整个阶段的行空间等分为 tasks_（未设时 3×(experts+host)）个任务、任务可跨 expert（hy4flash_gguf/cpu/pool.cpp:1325-1327，mode≥5 行空间 R=n×per、per=n_ff/n_embd），本 replay 以每-expert 四等分近似；header 层数描述改为取自 pack 文件。保留 kH/kFF 的 kCompiledGeometry 派生。
+影响：任务切分粒度与 q4_lite 几何一致（160/640 → 128/512）。
+验证：PR 树编译通过；源码核对（pool.cpp phase_tasks / mode≥5 任务循环）。
+---
+ .../engine/src/kernels/cpu/kq_window_bench.cpp        | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp b/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp
+index b9f41f4a..5b804faf 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp
+@@ -1,6 +1,6 @@
+ // src/kernels/cpu/kq_window_bench.cpp - round 0216: the CPU pool's share of a decode window, replayed without a GPU.
+ //
+-// kq_cpu_bench times one format pair; a decode window is 48 layers back to back, each layer a different format pair, ~12 missed experts a layer
++// kq_cpu_bench times one format pair; a decode window is L layers back to back (L from --layers native_experts.txt; q4_lite: 40), each layer a different format pair, ~12 missed experts a layer
+ // of 1-4 token rows each, split over the pool's threads with a join between gate/up and down.  This runs that shape on the engine's own entry points
+ // (native_gu_rows + native_down_rows) over DRAM-sized expert memory: for every layer the pair is that layer's (native_experts.txt of the pack), the
+ // number of distinct missed experts and each one's token rows are drawn to match what the engine logs (STRATA_DECODE_TIMING: "CPU experts X (Y entries)"),
+@@ -14,6 +14,7 @@
+ //
+ // It is a replay with synthetic routing calibrated on observed means, not an engine run: it says what the kernels do to the pool's time, not what a
+ // request's tokens/s do.
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/cpu/expert_layout.hpp"
+ #include "strata/kernels/cpu/native_expert.hpp"
+ 
+@@ -42,7 +43,7 @@ namespace cpu = strata::kernels::cpu;
+ 
+ namespace {
+ 
+-constexpr int64_t kH = 2560, kFF = 640;
++constexpr int64_t kH = strata::core::kCompiledGeometry.n_embd, kFF = strata::core::kCompiledGeometry.n_ff;   // was Flash-Next's 2560/640
+ constexpr int kMaxT = 8;
+ 
+ struct Pair {
+@@ -257,7 +258,11 @@ int main(int argc, char** argv) {
+     std::atomic<int> cur_w{0};
+     std::vector<double> ms;
+     std::atomic<long long> pf_lines{0}, pf_cut{0};
+-    constexpr int kGuChunk = 160, kDnChunk = 640;   // rows per task: gate/up 640 rows in 4, down 2560 rows in 4
++    // rows per task: quarter the phase's per-expert rows (gate/up n_ff, down n_embd -- the compiled geometry's
++    // 512/2048 -> 128/512; was Flash-Next's fixed 640/4 = 160 and 2560/4 = 640). The engine pool's real granularity
++    // differs: phase_tasks() splits the WHOLE phase's row space into tasks_ (or 3 x (experts + host)) equal tasks
++    // that may span experts (hy4flash_gguf/cpu/pool.cpp); this replay approximates it with per-expert quartering.
++    constexpr int kGuChunk = (int) kFF / 4, kDnChunk = (int) kH / 4;
+     if (pf || idle_us > 0)
+         std::printf("  idle %.0f us/layer, prefetch %s, %s rows, predicted %.2f/layer (%.2f routed)\n", idle_us, pf ? "on" : "off",
+                     fixed ? "static" : "claimed", (double) n_pred / ((double) windows * L), (double) n_hit / ((double) windows * L));
+-- 
+2.56.1
+

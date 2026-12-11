@@ -1,0 +1,70 @@
+From 55cc741d3f8ef3d5b59f88c7f188d7d3fb003460 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 20:53:42 +0800
+Subject: [PATCH 08/10] =?UTF-8?q?benches:=20q8=5Fgemv=5Fbench=20=E7=BB=B4?=
+ =?UTF-8?q?=E5=BA=A6=E5=8F=96=E8=87=AA=E7=BC=96=E8=AF=91=E5=87=A0=E4=BD=95?=
+ =?UTF-8?q?=EF=BC=88HC=20=E7=94=A8=20hc=5Fdim=E3=80=81shared=20=E7=94=A8?=
+ =?UTF-8?q?=20n=5Fff=5Fshexp=EF=BC=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+原因：HC 行以 ssm_conv_channels（8192）为输入维——q4_lite 下与 hc_dim=hc*n_embd=4*2048=8192 数值巧合相等，但生产权重为 [hc_dim, hc_lr] / [hc_lr, hc_dim]（core/layout.cpp:53-58），语义字段应为 hc_dim；shared 行语义字段应为 n_ff_shexp（qwen4exp：等于 n_ff，read_geometry 校验）。
+改动：HC down/up 改用 G_HC=hc_dim()，shared gate/up/down 改用 G_SFF=n_ff_shexp；其余行逐项核对：GDN qkv 2048→8192（ssm_conv_channels=2*128*16+128*32）、GDN gate 2048→4096（ssm_value_dim=128*32=n_head*head_dim）、QSA q 2048→4096（16×256）、QSA k/v 2048→512（2×256）、head 2048→248320（n_vocab）。
+影响：各基准行维度与生产权重布局逐字段对应。
+验证：PR 树编译通过；逐行核对（q4_lite.hpp、geometry.hpp、layout.cpp、pack 词表）。
+---
+ .../engine/src/kernels/q8_gemv_bench.cpp      | 21 ++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp b/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp
+index 88e24bab..902a2ca8 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp
+@@ -4,6 +4,7 @@
+ // cycled to miss the GPU's last-level cache, as a layer's call does.
+ //
+ //     build/q8_gemv_bench [--cols 1,2,3,4,6] [--iters 50] [--bw GB/s]
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -20,12 +21,22 @@
+ namespace K = strata::kernels;
+ 
+ namespace {
++// dims from the compiled geometry (q4_lite); was Flash-Next's 2560/10240/6144/12288/320/640
++constexpr int64_t G_E = strata::core::kCompiledGeometry.n_embd;              // hidden
++constexpr int64_t G_C = strata::core::kCompiledGeometry.ssm_conv_channels;   // GDN qkv out
++constexpr int64_t G_V = strata::core::kCompiledGeometry.ssm_value_dim;       // GDN gate out / out-proj in
++constexpr int64_t G_Q = strata::core::kCompiledGeometry.n_head * strata::core::kCompiledGeometry.head_dim;
++constexpr int64_t G_KV = strata::core::kCompiledGeometry.n_head_kv * strata::core::kCompiledGeometry.head_dim;
++constexpr int64_t G_LR = strata::core::kCompiledGeometry.hc_lr;
++constexpr int64_t G_HC = strata::core::kCompiledGeometry.hc_dim();   // HC weights are [hc_dim, hc_lr] / [hc_lr, hc_dim] (core/layout.cpp hc_attn_down/up)
++constexpr int64_t G_SFF = strata::core::kCompiledGeometry.n_ff_shexp;   // shared expert FFN width (qwen4exp: == n_ff, checked by read_geometry)
++constexpr int64_t G_VOC = strata::core::kCompiledGeometry.n_vocab;
+ struct Shape { const char* what; int n_in, n_out; };
+ const Shape SHAPES[] = {
+-    {"GDN qkv 2560->10240", 2560, 10240},  {"GDN gate 2560->6144", 2560, 6144}, {"GDN/QSA out 6144->2560", 6144, 2560},
+-    {"QSA q 2560->12288", 2560, 12288},    {"QSA k/v 2560->512", 2560, 512},    {"HC down 10240->320", 10240, 320},
+-    {"HC up 320->10240", 320, 10240},      {"shared gate/up 2560->640", 2560, 640}, {"shared down 640->2560", 640, 2560},
+-    {"head 2560->248320", 2560, 248320},
++    {"GDN qkv", (int)G_E, (int)G_C},       {"GDN gate", (int)G_E, (int)G_V},     {"GDN/QSA out", (int)G_V, (int)G_E},
++    {"QSA q", (int)G_E, (int)G_Q},         {"QSA k/v", (int)G_E, (int)G_KV},     {"HC down", (int)G_HC, (int)G_LR},
++    {"HC up", (int)G_LR, (int)G_HC},       {"shared gate/up", (int)G_E, (int)G_SFF}, {"shared down", (int)G_SFF, (int)G_E},
++    {"head", (int)G_E, (int)G_VOC},
+ };
+ void ck(cudaError_t e, const char* w) {
+     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(1); }
+@@ -85,7 +96,7 @@ int main(int argc, char** argv) {
+         cudaEvent_t e0, e1;
+         cudaEventCreate(&e0);
+         cudaEventCreate(&e1);
+-        std::printf("\n%s: %.2f MB, %d copies\n", s.what, bytes / 1e6, copies);
++        std::printf("\n%s %d->%d: %.2f MB, %d copies\n", s.what, s.n_in, s.n_out, bytes / 1e6, copies);
+         for (int c : cols) {
+             K::native_quantize_q8_1(x, xq, s.n_in, c, st);
+             for (int i = 0; i < 3; ++i) K::native_mmvq(8, w[i % copies], xq, y, s.n_in, s.n_out, c, st);
+-- 
+2.56.1
+
