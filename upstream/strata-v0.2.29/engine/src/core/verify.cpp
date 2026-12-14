@@ -40,6 +40,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/qsa_capture.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -50,6 +51,16 @@
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include "strata/core/nv8211.hpp"
 #endif
+#include <filesystem>
+
+// STRATA_QSA_CAPTURE (research; off by default): the indexer's real-tensor capture config, read once (the
+// STRATA_QSA_ROWS pattern); an unusable value disables the facility with a warning - the engine keeps running.
+static const strata::kernels::qsa_capture::Config g_qcap_cfg = [] {
+    strata::kernels::qsa_capture::Config c = strata::kernels::qsa_capture::config_from_env();
+    if (!c.valid && !c.msg.empty()) std::fprintf(stderr, "strata: %s - STRATA_QSA_CAPTURE off\n", c.msg.c_str());
+    return c;
+}();
+
 namespace {
 // REVIEW-NV M3: the #8211 batch-window widths (grouped GDN recurrences of any width up to kVerifyMaxT slot runs, attention rows up to
 // kAttnRowsMax = 16 in one launch) only on a CUDA card of the strata/core/nv8211.hpp table; HIP (gfx1100 / gfx1151 set
@@ -875,6 +886,14 @@ Verifier::~Verifier() {
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    for (std::FILE* f : cap_files_)
+        if (f != nullptr) std::fclose(f);
+    for (float* p : h_cap_)
+        if (p != nullptr) cudaFreeHost(p);
+    if (h_cap_gate_) cudaFreeHost(h_cap_gate_);
+    if (d_cap_gate_) cudaFree(d_cap_gate_);
+#endif
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
@@ -1023,6 +1042,65 @@ void Verifier::tap_write(int T, const int32_t* tokens, int64_t pos0) {
     }
     std::fflush(tap_file_);
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+// STRATA_QSA_CAPTURE: the per-layer dump of one window, recorded into the graph right after the decode
+// select's scores and top-k (both variants: sel_long_ and the plain call - whichever the window runs).
+// The gate's H2D node re-reads the mapped word at replay (the step buffer's pattern); the dump kernel is a
+// no-op when the gate is 0 (this window is not an EVERY-th capture).
+void Verifier::qsa_cap_hook(int64_t qi, int64_t nq, const float* pooled, const float* dead, const float* q_idx,
+                            const int32_t* steps, const float* scores, const int32_t* sel, cudaStream_t ns) {
+    cudaMemcpyAsync(d_cap_gate_, h_cap_gate_, 4, cudaMemcpyHostToDevice, ns);
+    strata::kernels::qsa_capture_dump(pooled, dead, q_idx, steps, scores, sel, (float*) m_cap_dev_[qi],
+                                      d_cap_gate_, nq, max_blocks_, cap_, strata::kernels::qsa_key_f16() ? 1 : 0,
+                                      ns);
+}
+
+// STRATA_QSA_CAPTURE: append this window's records (the ones the gate let through) after run()'s sync.  The
+// EVERY filter and the qualifying condition are the ones stage_inputs staged the gate with, so the two agree.
+void Verifier::cap_write(int T, int64_t pos0) {
+    if (!cap_on_ || cap_full_) return;
+    if (cap_seq_ == 0 || cap_seq_ % (uint64_t) cap_cfg_.every != 0) return;
+    using namespace strata::kernels;
+    const qsa_capture::Layout L = qsa_capture::layout(T, max_blocks_, cap_);
+    for (size_t qi = 0; qi < cap_files_.size(); ++qi) {
+        const float* dst = h_cap_[qi];
+        int64_t n_active = 1, sum_w = 0, n_kv = 0;
+        for (int t = 0; t < T; ++t) {
+            const int32_t* st = (const int32_t*) (dst + L.steps) + (size_t) t * kStepCount;
+            n_kv = std::max(n_kv, (int64_t) st[kStepNKv]);
+            n_active = std::max(n_active, (int64_t) st[kStepNBid] + 1);
+            sum_w += st[kStepWidth];
+        }
+        n_active = std::min(n_active, max_blocks_);
+        qsa_capture::Header h;
+        h.layer = (uint32_t) qi;
+        h.step = (uint64_t) pos0;
+        h.n_kv = (uint32_t) n_kv;
+        h.n_blocks = (uint32_t) n_active;
+        h.nq = (uint32_t) T;
+        h.max_blocks = (uint32_t) max_blocks_;
+        h.kStepCount = kStepCount;
+        const uint64_t bytes = qsa_capture::record_bytes(h, (uint64_t) sum_w);
+        if (cap_bytes_ + bytes > cap_cfg_.max_bytes) {
+            cap_full_ = true;
+            std::fprintf(stderr, "strata: STRATA_QSA_CAPTURE %s: the %llu MiB cap is reached - capture stops\n",
+                         cap_cfg_.dir.c_str(), (unsigned long long) (cap_cfg_.max_bytes >> 20));
+            break;
+        }
+        if (!qsa_capture::write_record(cap_files_[qi], h, dst + L.pooled, dst + L.q_idx,
+                                       (const uint32_t*) (dst + L.steps), (const int32_t*) (dst + L.ids),
+                                       (uint64_t) sum_w, dst + L.scores, dst + L.dead)) {
+            cap_full_ = true;
+            std::fprintf(stderr, "strata: STRATA_QSA_CAPTURE: writing cap-l%zu.rec failed - capture stops\n", qi);
+            break;
+        }
+        cap_bytes_ += bytes;
+    }
+    for (std::FILE* f : cap_files_)
+        if (f != nullptr) std::fflush(f);
+}
+#endif
 
 bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) {
     if (next_ && !next_->set_logit_bias(bias, err)) return false;
@@ -1256,6 +1334,35 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tap_split_ = true;
         std::fprintf(stderr, "strata: STRATA_TAP_FILE %s: %zu taps of %lld floats per row (layer split: gathered from every stage)\n", tap_split_path, nt_all, (long long) N);
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (g_qcap_cfg.valid) {   // STRATA_QSA_CAPTURE: the indexer's real-tensor capture (off when the env is unset)
+        cap_cfg_ = g_qcap_cfg;
+        const size_t cap_buf = strata::kernels::qsa_capture::layout_bytes(T, max_blocks_, cap_);
+        h_cap_.assign((size_t) nQ, nullptr);
+        m_cap_dev_.assign((size_t) nQ, nullptr);
+        cap_files_.assign((size_t) nQ, nullptr);
+        std::error_code ec;
+        std::filesystem::create_directories(cap_cfg_.dir, ec);
+        bool cap_ok = !ec;
+        for (uint64_t i = 0; cap_ok && i < nQ; ++i) {
+            cap_ok = mapped(cap_buf, (void**) &h_cap_[i], &m_cap_dev_[i]);
+            if (cap_ok) {
+                const std::string path = cap_cfg_.dir + "/cap-l" + std::to_string(i) + ".rec";
+                cap_files_[i] = std::fopen(path.c_str(), "ab");
+                cap_ok = cap_files_[i] != nullptr;
+                if (!cap_ok) std::fprintf(stderr, "strata: cannot write %s\n", path.c_str());
+            }
+        }
+        void* cap_gate_dev = nullptr;
+        if (cap_ok && !mapped(4, (void**) &h_cap_gate_, &cap_gate_dev)) cap_ok = false;
+        if (cap_ok && cudaMalloc((void**) &d_cap_gate_, 4) != cudaSuccess) cap_ok = false;
+        if (!cap_ok) { err = "verify: the QSA capture buffers could not be allocated"; return false; }
+        cap_on_ = true;
+        std::fprintf(stderr, "strata: STRATA_QSA_CAPTURE %s: %llu layers, every %d, cap %llu MiB\n",
+                     cap_cfg_.dir.c_str(), (unsigned long long) nQ, cap_cfg_.every,
+                     (unsigned long long) (cap_cfg_.max_bytes >> 20));
+    }
+#endif
 #ifdef STRATA_WITH_LOOP
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (step, group)
         const size_t bal_n = std::max<size_t>((size_t) g.n_layers,
@@ -2682,7 +2789,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
 #endif
                     if (dec_batch && !g_no_batch_kv && !batch_rec_) {
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_bsum};
                         native_qsa_indexer_append_steps(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, kStepCount,
                                                         n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), ns);
@@ -2691,7 +2798,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const int first = t;
                             t = run_end(first, te, slot_runs && !g_no_batch_kv);
                             const QsaState& sx = slot_ss(first).qsa_states[qi];
-                            const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                            const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos, sx.idx_bsum};
                             if (t - first > 1)   // a slot's rows: one launch (slot_runs)
                                 native_qsa_indexer_append_steps(idx_raw + first * ID, step_ + first * kStepCount + kStepPos,
                                                                 kStepCount, t - first, 0, (const float*) wikn->data, EPS,
@@ -2775,7 +2882,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // (qsa_kv_resolve has work per slot then).
                 static const bool split_attn_env = [] { const char* ev = std::getenv("STRATA_QSA_SPLIT_ATTN"); return ev != nullptr && std::atoi(ev) != 0; }();
                 const bool prefer_slot_split = batch_rec_ && slot_runs && split_attn_env && !stream_opt_ok;
+                // STRATA_QSA_KEYI8: the rows kernel has no int8 reader (it exits) - skip it and let the slots
+                // path decline into the per-query plain fallback, which routes to the DX scorer.
                 bool rows_ok = batch_rec_ && !stream_opt_ok && !prefer_slot_split && g_batch_attn_rows &&
+                               strata::kernels::qsa_key_i8() == 0 &&
                                te - tb <= (nv8211_batch_wide() ? strata::kernels::kAttnRowsMax : std::min(8, strata::kernels::kAttnRowsMax));
                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
                 auto idx_select = [&](cudaStream_t ns) {
@@ -2838,7 +2948,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const QsaState& sx = slot_ss(first).qsa_states[qi];
                             qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID,
                                              step_ + first * kStepCount, m, max_blocks_, s,
-                                             scores_ + (size_t) first * max_blocks_, ns);
+                                             scores_ + (size_t) first * max_blocks_, ns, -1, -1,
+                                             sx.idx_bsum, sx.idx_s1, sx.idx_cand);
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m,
                                            max_blocks_, cap_, s, sel_ + (size_t) first * cap_, ns);
                         }
@@ -2846,9 +2957,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     if (sel_long_) {   // STRATA_SELECT_LONG: the long-context window graphs (the same ids)
                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
-                                              max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1);
+                                              max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1, -1, -1,
+                                              st.idx_bsum, st.idx_s1, st.idx_cand);
                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
                                             cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        if (cap_on_)   // STRATA_QSA_CAPTURE: copy-out after scores+topk (no nodes when off)
+                            qsa_cap_hook(qi, n, st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                                         step_ + tb * kStepCount, scores_ + (size_t) tb * max_blocks_,
+                                         sel_ + (size_t) tb * cap_, ns);
+#endif
 #if !defined(STRATA_GPU_METAL)
                         if (tree_rec_)
                             qsa_tree_append_ancestors(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
@@ -2857,9 +2975,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
                     qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n, max_blocks_,
-                                     s, scores_ + (size_t) tb * max_blocks_, ns);
+                                     s, scores_ + (size_t) tb * max_blocks_, ns, -1, -1,
+                                     st.idx_bsum, st.idx_s1, st.idx_cand);
                     qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_, cap_, s,
                                    sel_ + (size_t) tb * cap_, ns);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    if (cap_on_)   // STRATA_QSA_CAPTURE: copy-out after scores+topk (no nodes when off)
+                        qsa_cap_hook(qi, n, st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                                     step_ + tb * kStepCount, scores_ + (size_t) tb * max_blocks_,
+                                     sel_ + (size_t) tb * cap_, ns);
+#endif
 #if !defined(STRATA_GPU_METAL)
                     if (tree_rec_)
                         qsa_tree_append_ancestors(sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
@@ -3199,7 +3324,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
                         if (!sidem) {
                             qsa_block_scores(sx.idx_pooled, sx.idx_dead, qidx_ + first * IQ * ID, step_ + first * kStepCount, m,
-                                             max_blocks_, s, scores_ + (size_t) first * max_blocks_, cs);
+                                             max_blocks_, s, scores_ + (size_t) first * max_blocks_, cs, -1, -1,
+                                             sx.idx_bsum, sx.idx_s1, sx.idx_cand);
                             qsa_block_topk(scores_ + (size_t) first * max_blocks_, step_ + first * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) first * cap_, cs);
                         }
@@ -4534,7 +4660,7 @@ bool Verifier::capture_commit(std::string& err) {
 #else
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * TS, TS, cs_);
 #endif
-                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_bsum};
                 if (!g_no_batch_kv) {
 #ifdef STRATA_WITH_LOOP
                     native_qsa_indexer_append_steps(idx_raw_L_ + (size_t) qi * MT * ID, commit_ + 2, 1, (int) MT, 0,
@@ -4629,6 +4755,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
     if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
     if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
+    if (cap_on_ && !batch_rec_) {   // STRATA_QSA_CAPTURE: this window's dump gate (EVERY filter; both select variants)
+        ++cap_seq_;
+        *(volatile int32_t*) h_cap_gate_ = (cap_seq_ % (uint64_t) cap_cfg_.every == 0) ? 1 : 0;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     last_t_ = T;
@@ -5391,6 +5521,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    if (cap_on_) cap_write(T, pos0);   // STRATA_QSA_CAPTURE: the window's records (the gate filtered them)
+#endif
     note_nonfinite(T, nullptr);
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
@@ -6187,7 +6320,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
                     const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                     copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS,
                                      TS, cs_);
-                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                    const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_bsum};
                     for (int u = first; u < t; ++u)
                         native_qsa_indexer_append(idx_raw_L_ + (size_t) (qsa_index * MT + u) * ID,
                                                   commitb_ + (size_t) rows[first] * CB + 2 + (u - first),
@@ -6366,7 +6499,7 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         while (t < S && rows[t] == rows[first]) ++t;
                         const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                         copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos, st.idx_bsum};
                         for (int u = first; u < t; ++u)
                             native_qsa_indexer_append(dc_idx_ + (size_t) (qsa_index * R + hbase + u) * ID,
                                                       commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
