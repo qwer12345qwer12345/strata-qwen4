@@ -5,6 +5,8 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include <cuda_fp16.h>
+
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -86,7 +88,8 @@ bool checkpoint_targets(const SessionState& ss, const ModelGeometry& g, size_t t
         if (!st.idx_tail || !st.idx_dead || !st.idx_block_pos || !st.idx_pooled ||
             st.max_cells < 0 || tokens > (uint64_t) st.max_cells ||
             (tokens && tokens / (uint64_t) block >= (uint64_t) std::max<int64_t>(0, st.idx_pooled_rows)) ||
-            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim, sizeof(float)}))
+            !product(pooled_bytes, {tokens / (uint64_t) block + 1, (uint64_t) g.idx_key_dim,
+                                    sizeof(float) / (strata::kernels::qsa_key_f16() ? 2 : 1)}))
             return fail(error, "invalid indexer running-state target");
     }
     return true;
@@ -478,7 +481,15 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (strata::kernels::qsa_key_f16()) {
+                // STRATA_QSA_KEYF16: the pooled row is __half - round the host's fp32 dead row and copy 2 B/elem
+                std::vector<__half> hr((size_t) g.idx_key_dim);
+                const float* src_row = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
+                for (int64_t d = 0; d < g.idx_key_dim; ++d) hr[(size_t) d] = __float2half_rn(src_row[d]);
+                if (!copy((char*) st.idx_pooled + row * (size_t) g.idx_key_dim * 2, hr.data(),
+                          (size_t) g.idx_key_dim * 2, error)) return false;
+            } else if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error))
+                return false;
         }
     }
     const size_t tokens = c.ids.size();
@@ -510,7 +521,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (strata::kernels::qsa_key_f16())   // the pooled row is __half: the copy converts
+                strata::kernels::qsa_pooled_set_dead(b.idx_pooled, a.idx_dead, (int64_t) row, g.idx_key_dim, nullptr);
+            else if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }
     }
     const size_t tokens = ids.size();

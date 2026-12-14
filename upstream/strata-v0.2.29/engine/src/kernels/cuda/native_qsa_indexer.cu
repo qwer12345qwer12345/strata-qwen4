@@ -43,6 +43,28 @@ __device__ float warp_sum(float x) {
         x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;
 }
+// STRATA_QSA_KEYF16 (qsa.hpp): the pooled rows hold __half (2 B/elem); `i` is the ELEMENT index, the same in
+// both layouts.  The value is the fp32 one the fp32 path would have stored - a single rounding at the store.
+__device__ __forceinline__ void pooled_store(float* __restrict__ pooled, size_t i, float v, int key_f16) {
+    if (key_f16) reinterpret_cast<__half*>(pooled)[i] = __float2half_rn(v);
+    else pooled[i] = v;
+}
+// STRATA_QSA_KEYI8: the int8_g32 pooled row (136 B = 128 x int8 + 4 x __half per-32-group scales), qsa.cu's
+// i8q_store_row quantization EXACTLY (warp absmax -> /127 -> rintf -> clamp +-127; scale 0 -> 1).  A warp is one
+// group here: the store sites run under d < 128, so warp w covers d 32w..32w+31 = group w, and lane 0 of each
+// warp writes that group's __half scale.  `row` is the pooled block index (the row stride is D + D/16 bytes).
+__device__ __forceinline__ void pooled_store_i8(int8_t* __restrict__ pooled, size_t row, int d, float v) {
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    float s = a / 127.0f;
+    if (s == 0.0f) s = 1.0f;
+    float q = rintf(v / s);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    int8_t* p = pooled + row * (size_t) (D + D / 16);
+    p[d] = (int8_t) q;
+    if ((d & 31) == 0) reinterpret_cast<__half*>(p + D)[d >> 5] = __float2half_rn(s);
+}
 // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
@@ -54,7 +76,7 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, const RopeTab& rt) {
+                        const int32_t* __restrict__ mtab, const RopeTab& rt, int key_f16, int key_i8) {
     __shared__ float values[D];
     __shared__ float partials[32];
     const int d = threadIdx.x;
@@ -107,9 +129,11 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
                         const float a = values[pair], z = values[pair + ROT / 2];
                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
                     }
-                    pooled[std::size_t(b) * D + d] = y;
+                    if (key_i8) pooled_store_i8((int8_t*) pooled, b, d, y);
+                    else pooled_store(pooled, std::size_t(b) * D + d, y, key_f16);
                     if (pos == 0) dead[d] = y;
-                    else pooled[std::size_t(b + 1) * D + d] = dead[d];
+                    else if (key_i8) pooled_store_i8((int8_t*) pooled, b + 1, d, dead[d]);
+                    else pooled_store(pooled, std::size_t(b + 1) * D + d, dead[d], key_f16);
                     if (d == 0 && pos != 0) *block_pos = rope_pos;
                 }
             }
@@ -125,19 +149,21 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, RopeTab rt) {
+                        const int32_t* __restrict__ mtab, RopeTab rt, int key_f16, int key_i8) {
     append_body<TAB>(raw, pos_dev, pos_stride, n_steps, pos_base, gamma, epsilon, tail, dead, pooled, block_pos, max_cells,
-                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt, key_f16, key_i8);
 }
 #if !defined(__HIPCC__)
 template <bool TAB>
 __global__ void append_groups(const float* raw, const int32_t* pos, int pos_stride, const float* gamma, float epsilon,
                               QsaIndexerAppendGroups groups, float theta_scale, float freq_scale, float corr_low,
-                              float corr_high, float ext_factor, float mscale, const int32_t* mtab, RopeTab rt) {
+                              float corr_high, float ext_factor, float mscale, const int32_t* mtab, RopeTab rt,
+                              int key_f16, int key_i8) {
     const auto& g = groups.group[blockIdx.x];
     append_body<TAB>(raw + (size_t) g.first * D, pos + (size_t) g.first * pos_stride, pos_stride, g.ntok,
                      0, gamma, epsilon, g.buffers.tail, g.buffers.dead, g.buffers.pooled, g.buffers.block_pos,
-                     (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                     (int) g.max_cells, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, mtab, rt,
+                     key_f16, key_i8);
 }
 #endif  // !__HIPCC__
 
@@ -147,7 +173,7 @@ template <bool TAB>
 __global__ void append_layers(const float* __restrict__ raw0, long long raw_stride, const int32_t* __restrict__ pos_dev,
                               int pos_stride, int n_steps, int pos_base, float epsilon, QsaIndexerLayers L, int max_cells,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                              float mscale, const int32_t* __restrict__ mtab, RopeTab rt) {
+                              float mscale, const int32_t* __restrict__ mtab, RopeTab rt, int key_f16, int key_i8) {
     const int i = blockIdx.x;
     float* tail = L.tail[i];
     if (L.tail_src[i] != nullptr) {
@@ -156,7 +182,7 @@ __global__ void append_layers(const float* __restrict__ raw0, long long raw_stri
     }
     append_body<TAB>(raw0 + (long long) i * raw_stride, pos_dev, pos_stride, n_steps, pos_base, L.gamma[i], epsilon, tail,
                      L.dead[i], L.pooled[i], L.block_pos[i], max_cells, theta_scale, freq_scale, corr_low, corr_high,
-                     ext_factor, mscale, mtab, rt);
+                     ext_factor, mscale, mtab, rt, key_f16, key_i8);
 }
 // ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
 // the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
@@ -199,7 +225,7 @@ template <bool TAB>
 __global__ void append_first(const float* __restrict__ raw, const float* __restrict__ gamma, float epsilon,
                              float* __restrict__ dead, float* __restrict__ pooled, float theta_scale,
                              float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
-                             const int32_t* __restrict__ mtab, RopeTab rt) {
+                             const int32_t* __restrict__ mtab, RopeTab rt, int key_f16, int key_i8) {
     const int d = threadIdx.x;
     __shared__ float values[D];
     __shared__ float partials[32];
@@ -218,7 +244,8 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
     if (d >= D) return;
     const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
                                  mtab, true, rt);
-    pooled[d] = y;
+    if (key_i8) pooled_store_i8((int8_t*) pooled, 0, d, y);
+    else pooled_store(pooled, d, y, key_f16);
     dead[d] = y;
 }
 template <bool TAB>
@@ -227,7 +254,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
                               const float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                               int64_t first_block, int64_t last_block, float theta_scale, float freq_scale,
                               float corr_low, float corr_high, float ext_factor, float mscale,
-                              const int32_t* __restrict__ mtab, RopeTab rt) {
+                              const int32_t* __restrict__ mtab, RopeTab rt, int key_f16, int key_i8) {
     const int64_t b = first_block + blockIdx.x;
     const int d = threadIdx.x;
     __shared__ float values[D];
@@ -249,10 +276,16 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
     __syncthreads();
     if (d >= D) return;
     const int rope_pos = pos_base + R * (int) b;
-    pooled[std::size_t(b) * D + d] = pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
-                                                  ext_factor, mscale, mtab, false, rt);
+    if (key_i8) pooled_store_i8((int8_t*) pooled, b, d,
+                 pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+                                   ext_factor, mscale, mtab, false, rt));
+    else pooled_store(pooled, std::size_t(b) * D + d,
+                 pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+                                   ext_factor, mscale, mtab, false, rt),
+                 key_f16);
     if (b == last_block) {
-        pooled[std::size_t(b + 1) * D + d] = dead[d];
+        if (key_i8) pooled_store_i8((int8_t*) pooled, b + 1, d, dead[d]);
+        else pooled_store(pooled, std::size_t(b + 1) * D + d, dead[d], key_f16);
         if (d == 0) *block_pos = rope_pos;
     }
 }
@@ -279,6 +312,10 @@ bool overlaps(Span a, Span b) {
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxed); }
+
+// STRATA_QSA_KEYI8: the native indexer's append kernels store int8_g32 pooled rows under the gate (136 B rows,
+// pooled_store_i8 - qsa.cu's i8q_store_row quantization exactly), like indexer_key_append does; the DX scorer
+// is the only consumer.  The pooled span is sized by the same row width (see each entry's span check).
 void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
                                      int pos_stride, int n_steps, int32_t pos_base,
                                      const float* gamma, float epsilon, const QsaIndexerBuffers& b,
@@ -289,9 +326,12 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
         rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
+    const int kf = qsa_key_f16() ? 1 : 0;   // the pooled span is 2 B/elem under STRATA_QSA_KEYF16
+    const int ki8 = qsa_key_i8();           // ... or (D + D/16) B/row under STRATA_QSA_KEYI8
+    const std::size_t prow = ki8 ? (D + D / 16) : (std::size_t)(kf ? 2 : 4) * D;
     const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
     const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
-        {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*D*4},{b.block_pos,4}};
+        {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*prow},{b.block_pos,4}};
     for (const auto& span : spans) validate(span);
     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
@@ -301,11 +341,11 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     if (rt.cos != nullptr)
         append<true><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,kf,ki8);
     else
         append<false><<<1,THREADS,0,static_cast<cudaStream_t>(stream)>>>(raw,relative_pos_device,pos_stride,n_steps,pos_base,gamma,epsilon,
             b.tail,b.dead,b.pooled,b.block_pos,int(max_cells),theta_scale,k.freq_scale,
-            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt);
+            k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,kf,ki8);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -322,10 +362,11 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
         const auto& g = groups.group[i];
         if (g.first < 0 || g.ntok < 1 || g.max_cells < 1 || g.max_cells > INT32_MAX)
             throw std::invalid_argument("native QSA indexer (groups): bad row range or capacity");
+        const std::size_t prow = qsa_key_i8() ? (D + D / 16) : (std::size_t)(qsa_key_f16() ? 2 : 4) * D;
         const Span spans[] = {{raw + (size_t) g.first * D, (size_t) g.ntok * D * 4},
             {pos + (size_t) g.first * pos_stride, (size_t(g.ntok - 1) * pos_stride + 1) * 4},
             {gamma, D * 4}, {g.buffers.tail, (R - 1) * D * 4}, {g.buffers.dead, D * 4},
-            {g.buffers.pooled, size_t(g.max_cells / R + 1) * D * 4}, {g.buffers.block_pos, 4}};
+            {g.buffers.pooled, size_t(g.max_cells / R + 1) * prow}, {g.buffers.block_pos, 4}};
         for (const auto& span : spans) validate(span);
         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
@@ -334,12 +375,13 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int 
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int kf = qsa_key_f16() ? 1 : 0, ki8 = qsa_key_i8();
     if (rt.cos != nullptr)
         append_groups<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt, kf, ki8);
     else
         append_groups<false><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
-            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
+            k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt, kf, ki8);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -355,11 +397,12 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
         rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer (layers): bad geometry, layer count or parameters");
+    const std::size_t prow = qsa_key_i8() ? (D + D / 16) : (std::size_t)(qsa_key_f16() ? 2 : 4) * D;
     for (int i = 0; i < n_layers; ++i) {   // the per-layer append's span checks, layer by layer
         const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
         const Span spans[] = {{raw0 + (std::size_t) i * (std::size_t) raw_stride, std::size_t(n_steps)*D*4},
             {relative_pos_device,pos_span},{layers.gamma[i],D*4},{layers.tail[i],(R-1)*D*4},{layers.dead[i],D*4},
-            {layers.pooled[i],std::size_t(max_cells/R+1)*D*4},{layers.block_pos[i],4}};
+            {layers.pooled[i],std::size_t(max_cells/R+1)*prow},{layers.block_pos[i],4}};
         for (const auto& span : spans) validate(span);
         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
@@ -368,14 +411,15 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int kf = qsa_key_f16() ? 1 : 0, ki8 = qsa_key_i8();
     if (rt.cos != nullptr)
         append_layers<true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
             pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-            k.attn_factor, mrope_table(), rt);
+            k.attn_factor, mrope_table(), rt, kf, ki8);
     else
         append_layers<false><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
             pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
-            k.attn_factor, mrope_table(), rt);
+            k.attn_factor, mrope_table(), rt, kf, ki8);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -405,23 +449,24 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int32_t* mtab = mrope_table();
     const RopeTab rt = rope_table_for(scaling);
+    const int kf = qsa_key_f16() ? 1 : 0, ki8 = qsa_key_i8();
     if (p0 == 0) {
         if (rt.cos != nullptr)
             append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
-                                                      fsf, cl, ch, ef, ms, mtab, rt);
+                                                      fsf, cl, ch, ef, ms, mtab, rt, kf, ki8);
         else
             append_first<false><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
-                                                       fsf, cl, ch, ef, ms, mtab, rt);
+                                                       fsf, cl, ch, ef, ms, mtab, rt, kf, ki8);
     }
     // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
     const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;       // the smallest b with 4b+3 >= p0
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
     if (hi >= first && rt.cos != nullptr)
         append_blocks<true><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
+            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, kf, ki8);
     else if (hi >= first)
         append_blocks<false><<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon,
-            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
+            b.tail, b.dead, b.pooled, b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt, kf, ki8);
     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));

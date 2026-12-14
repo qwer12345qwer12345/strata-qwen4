@@ -49,6 +49,7 @@
 #include "strata/kernels/mrope.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <cfloat>
 #include <cmath>
@@ -57,7 +58,47 @@
 #include <cstring>
 
 namespace strata::kernels {
+
+bool qsa_key_f16() {
+#if defined(__HIPCC__)
+    return false;   // the HIP scorers keep the fp32 pooled keys; the gate is this tree's CUDA feature
+#else
+    // STRATA_QSA_ROWS's pattern: read once, exactly "1"
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_QSA_KEYF16");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+#endif
+}
+
 namespace {
+
+// Under STRATA_QSA_KEYF16 the pooled rows hold __half (2 B/elem); `i` is the ELEMENT index, the same in both
+// layouts.  The value is the fp32 one the fp32 path would have stored - a single rounding at the store.
+__device__ __forceinline__ void pooled_store(float* __restrict__ pooled, size_t i, float v, int key_f16) {
+    if (key_f16) reinterpret_cast<__half*>(pooled)[i] = __float2half_rn(v);
+    else pooled[i] = v;
+}
+
+// STRATA_QSA_KEYI8 (qsa.hpp): one pooled row as int8_g32 - `v` is this thread's element `d` of the row, the
+// warp's 32 lanes are exactly one 32-dim group (idx_dim % 32 == 0), so the group's absmax is a warp reduction:
+// scale = absmax/127 (0 -> 1), round-half-even (rintf), clamp [-127, 127] - qsa_keyreal's int8_g32 on device.
+// Row stride: idx_dim int8 + idx_dim/16 bytes of __half scales (160 B at idx_dim 128: 128 int8 + 8 B scales + 24 B pad (32 B row alignment)); each group's lane 0
+// stores the scale.  `s` is warp-uniform (one reduction, one division), so every lane clamps identically.
+__device__ __forceinline__ void i8q_store_row(int8_t* __restrict__ pooled, size_t row, int idx_dim, float v,
+                                              int d) {
+    float a = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    float s = a / 127.0f;
+    if (s == 0.0f) s = 1.0f;
+    float q = rintf(v / s);
+    q = fminf(fmaxf(q, -127.0f), 127.0f);
+    int8_t* p = pooled + row * (size_t)(idx_dim + idx_dim / 16 + 24);
+    p[d] = (int8_t) q;
+    if ((d & 31) == 0) reinterpret_cast<__half*>(p + idx_dim)[d >> 5] = __float2half_rn(s);
+}
 
 constexpr int THREADS = 128;
 
@@ -183,8 +224,9 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
                                           float* __restrict__ tail, float* __restrict__ dead,
                                           float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
-                                          const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
-    extern __shared__ double s_mean[];   // idx_dim doubles
+                                          const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab,
+                                          int key_f16, int key_i8, const float* __restrict__ bsum) {
+    extern __shared__ double s_mean[];   // idx_dim doubles; under key_i8 one fp32 row follows (the launcher sizes it)
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
     const int slot = pos % r;
@@ -222,7 +264,23 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
         // as this kernel once did, left `dead` and `pooled[0]` the only unscaled keys of a scaled cache.
         if (d < n_rot) y *= cos_tab[d % (n_rot / 2)];
         dead[d] = y;
-        pooled[d] = y;
+        // The spare's first home, row 0: int8_g32 under the gate (the same deterministic quantization the
+        // completion path repeats when the spare MOVES to b+1, so the two copies are byte-identical).
+        if (key_i8) i8q_store_row((int8_t*) pooled, 0, idx_dim, y, d);
+        else pooled_store(pooled, d, y, key_f16);
+        // Two-stage scan: row 0's chunk means.  The spare row is written before any block completes, so the
+        // stage-1 reader always sees a valid summary for the row the spare occupies.
+        if (key_i8 && bsum) {
+            float* srow = reinterpret_cast<float*>(s_mean + idx_dim);
+            srow[d] = y;
+            __syncthreads();
+            if (d < 4) {
+                const int c0 = d * 32;
+                float m0 = 0.0f, m1 = 0.0f;
+                for (int i = 0; i < 16; ++i) { m0 += srow[c0 + i]; m1 += srow[c0 + 16 + i]; }
+                (( __half2*) bsum)[d] = __floats2half2_rn(m0 * (1.0f / 16.0f), m1 * (1.0f / 16.0f));
+            }
+        }
     }
 
     if (slot != r - 1) return;
@@ -243,12 +301,49 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     const double inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
 
     const int b = pos / r;
-    pooled[(size_t) b * idx_dim + d] = (float) (m * inv * (double) w_k_norm[d]);
-    // The spare slot MOVES to b+1 and is rewritten with the same constant value.
-    pooled[(size_t) (b + 1) * idx_dim + d] = dead[d];
     // The rotation position for this row, kept because a capture reader and the debug dumps want it.  It is the
     // block's first cell's POSITION, `pos_base + b*r`, and NOT the cell index `b*r`.
     if (d == 0) *block_pos = (int32_t) (pos_base + b * r);
+    if (key_i8) {
+        // QUANTIZE ONCE, AFTER THE ROTATION - the fp32 row goes through shared, rotates with the SAME
+        // `rope_neox_pair` the two paths below use, and both rows (b, and the spare moving to b+1) store as
+        // int8_g32.  Under this gate there is no intermediate fp32/fp16 store: one rounding per element, the
+        // int8 one.  The spare's quantization repeats row 0's deterministic values exactly.
+        float* srow = reinterpret_cast<float*>(s_mean + idx_dim);
+        srow[d] = (float) (m * inv * (double) w_k_norm[d]);
+        __syncthreads();
+        const int half = n_rot / 2;
+        if (d < half) {
+            const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
+            float oa, ob;
+            rope_neox_pair(srow[d], srow[half + d], cos_tab[toff + d], sin_tab[toff + d], oa, ob);
+            srow[d] = oa;
+            srow[half + d] = ob;
+        }
+        __syncthreads();
+        // Two-stage scan: the completed block's summary (from the rotated fp32 row, BEFORE the int8 rounding)
+        // and the spare's moved summary (the constant dead key, unchanged since row 0).  Threads d < 4 own the
+        // 8 chunks of a row pairwise: chunk c = dims [16c, 16c+16), fp32 mean, rounded to __half once.
+        if (bsum) {
+            __half2* bh = (__half2*) bsum;
+            if (d < 4) {
+                const int c0 = d * 32;
+                float m0 = 0.0f, m1 = 0.0f, s0 = 0.0f, s1 = 0.0f;
+                for (int i = 0; i < 16; ++i) {
+                    m0 += srow[c0 + i]; m1 += srow[c0 + 16 + i];
+                    s0 += dead[c0 + i]; s1 += dead[c0 + 16 + i];
+                }
+                bh[(size_t) b * 4 + d] = __floats2half2_rn(m0 * (1.0f / 16.0f), m1 * (1.0f / 16.0f));
+                bh[(size_t) (b + 1) * 4 + d] = __floats2half2_rn(s0 * (1.0f / 16.0f), s1 * (1.0f / 16.0f));
+            }
+        }
+        i8q_store_row((int8_t*) pooled, (size_t) b, idx_dim, srow[d], d);
+        i8q_store_row((int8_t*) pooled, (size_t) (b + 1), idx_dim, dead[d], d);
+        return;
+    }
+    pooled_store(pooled, (size_t) b * idx_dim + d, (float) (m * inv * (double) w_k_norm[d]), key_f16);
+    // The spare slot MOVES to b+1 and is rewritten with the same constant value.
+    pooled_store(pooled, (size_t) (b + 1) * idx_dim + d, dead[d], key_f16);
     __syncthreads();   // the row is complete only now; the rotation below reads TWO elements of it
 
     // ---- the rotation of the row that just completed, IN PLACE.
@@ -260,11 +355,25 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     // every shape and every magnitude), and it comes from `pos_base`, which is constant for a sequence.
     const int half = n_rot / 2;
     if (d < half) {
-        float* row = pooled + (size_t) b * idx_dim;
         const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
         // what this project keeps finding written down wrong.
-        rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
+        if (key_f16) {
+            // The buffer holds the row rounded to fp16, so the rotation does NOT read it back (that would
+            // round twice: input and output).  It recomputes the pair's fp32 values - the same expression the
+            // stores above used, from the shared mean, `inv` and the norm weights - rotates in fp32 and stores
+            // once: the stored value is the fp16 rounding of the fp32 value the fp32 path would have kept.
+            __half* row = reinterpret_cast<__half*>(pooled) + (size_t) b * idx_dim;
+            const float a = (float) (s_mean[d] * inv * (double) w_k_norm[d]);
+            const float c = (float) (s_mean[d + half] * inv * (double) w_k_norm[d + half]);
+            float oa, ob;
+            rope_neox_pair(a, c, cos_tab[toff + d], sin_tab[toff + d], oa, ob);
+            row[d] = __float2half_rn(oa);
+            row[half + d] = __float2half_rn(ob);
+        } else {
+            float* row = pooled + (size_t) b * idx_dim;
+            rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
+        }
     }
 }
 
@@ -275,7 +384,8 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
 __global__ void qsa_index_kernel(const float* __restrict__ pooled,
                                  const float* __restrict__ q_idx, const float* __restrict__ bias,
                                  int idx_n_head, int idx_dim, long long r,
-                                 const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
+                                 const int32_t* __restrict__ step, float* __restrict__ cell_scores,
+                                 int key_f16) {
     const long long n_bid = (long long) __ldg(step + kStepNBid);
     const long long n_kv = (long long) __ldg(step + kStepNKv);
     __shared__ double s_dot[32];
@@ -291,9 +401,12 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
     __syncthreads();
 
     double acc = 0.0;
-    for (int d = lane; d < idx_dim; d += 32)
-        acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
-                                       (double) q_idx[(size_t) wid * idx_dim + d]));
+    for (int d = lane; d < idx_dim; d += 32) {
+        // STRATA_QSA_KEYF16: the pooled row is fp16; the dot runs in double on the converted value, as today
+        const double kv = key_f16 ? (double) __half2float(reinterpret_cast<const __half*>(pooled)[(size_t) b * idx_dim + d])
+                                  : (double) pooled[(size_t) b * idx_dim + d];
+        acc = __dadd_rn(acc, __dmul_rn(kv, (double) q_idx[(size_t) wid * idx_dim + d]));
+    }
     for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
     if (lane == 0) s_dot[wid] = acc;
     __syncthreads();
@@ -612,6 +725,15 @@ const int32_t* step_upload_width(int64_t width, const QsaShapes& s) {
 
 }  // namespace
 
+// STRATA_QSA_KEYF16: write one fp32 row (the `dead` spare key) into pooled row `row` as __half.  The
+// conversation checkpoint paths byte-copy the fp32 dead row into the pool while the pool is fp32; under the
+// gate that copy converts.  One block of `dim` threads (the geometry's idx_dim).
+__global__ void dead_row_to_pooled_kernel(const float* __restrict__ dead, __half* __restrict__ pooled,
+                                          int64_t row, int dim) {
+    const int d = threadIdx.x;
+    if (d < dim) pooled[row * (int64_t) dim + d] = __float2half_rn(dead[d]);
+}
+
 // ================= THE CAPTURABLE ENTRY POINTS =================
 //
 // These are the REAL implementations: every launch below is sized from a constant capacity and every per-token
@@ -653,13 +775,15 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
 void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
                     const int32_t* step, int64_t max_blocks, float* cell_scores, void* stream) {
     validate(s, "qsa_index");
+    if (qsa_key_i8()) fail("qsa_index: STRATA_QSA_KEYI8 has no cell-score path (the DX decode scorer only)");
     if (step == nullptr) fail("qsa_index: step is null");
     if (max_blocks <= 0) fail("qsa_index: max_blocks must be positive");
     // THE GRID IS `max_blocks`, A CONSTANT - not this token's `n_bid + 1`.  The kernel returns for
     // `b > n_bid`, so the surplus blocks cost a launch and nothing else.
     const int threads = 32 * (int) s.idx_n_head;
     qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
-        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
+        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores,
+        qsa_key_f16() ? 1 : 0);
     check_launch("qsa_index");
     if (stream == nullptr) check_sync("qsa_index");
 }
@@ -772,15 +896,40 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
     const int threads = (int) s.idx_dim;
-    const size_t smem = (size_t) s.idx_dim * sizeof(double);
+    const int ki8 = qsa_key_i8();
+    if (ki8 && (s.idx_dim % 32 != 0)) fail("indexer_key_append: STRATA_QSA_KEYI8 needs idx_dim % 32 == 0");
+    // under the int8 gate the shared block also carries one fp32 row (the pre-quantization rotation buffer)
+    const size_t smem = (size_t) s.idx_dim * (sizeof(double) + (ki8 ? sizeof(float) : 0));
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
     indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
         raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
-        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table(), qsa_key_f16() ? 1 : 0, ki8,
+        (ki8 && qsa_2s()) ? b.bsum : nullptr);
     check_launch("indexer_key_append");
     if (stream == nullptr) check_sync("indexer_key_append");
+}
+
+// STRATA_QSA_KEYI8: the same dead-row-into-pool copy in the int8_g32 row layout (i8q_store_row's quantization).
+__global__ void dead_row_to_pooled_i8_kernel(const float* __restrict__ dead, int8_t* __restrict__ pooled,
+                                             int64_t row, int dim) {
+    const int d = threadIdx.x;
+    if (d < dim) i8q_store_row(pooled, (size_t) row, dim, dead[d], d);
+}
+
+void qsa_pooled_set_dead(float* pooled, const float* dead, int64_t row, int64_t dim, void* stream) {
+    if (dim <= 0) return;
+    if (qsa_key_i8()) {
+        if (dim % 32 != 0) fail("qsa_pooled_set_dead: STRATA_QSA_KEYI8 needs dim % 32 == 0");
+        dead_row_to_pooled_i8_kernel<<<1, (unsigned) dim, 0, (cudaStream_t) stream>>>(dead, (int8_t*) pooled, row,
+                                                                                      (int) dim);
+    } else {
+        dead_row_to_pooled_kernel<<<1, (unsigned) dim, 0, (cudaStream_t) stream>>>(dead, (__half*) pooled, row,
+                                                                                   (int) dim);
+    }
+    check_launch("qsa_pooled_set_dead");
+    if (stream == nullptr) check_sync("qsa_pooled_set_dead");
 }
 
 void qsa_index(const float* pooled, int64_t n_bid, const float* q_idx, const float* bias, const QsaShapes& s,

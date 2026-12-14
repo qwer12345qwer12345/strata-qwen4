@@ -26,8 +26,15 @@ namespace {
 struct Layout {
     int format;
     int64_t cells, pooled_rows, page_size;
-    size_t data, scales, pooled, value_data, value_scales;
+    size_t data, scales, pooled, value_data, value_scales, bsum;
 };
+
+// Bytes of ONE pooled indexer row under the active key-storage gate (mirrors layer.cpp's qsa_pooled_row_bytes):
+// fp32 / fp16 (STRATA_QSA_KEYF16) / int8_g32 (STRATA_QSA_KEYI8: idx_dim int8 + idx_dim/16 bytes of scales).
+uint64_t qsa_pooled_row_bytes(int64_t idx_dim) {
+    if (strata::kernels::qsa_key_i8() != 0) return (uint64_t) idx_dim + (uint64_t) idx_dim / 16;
+    return (uint64_t) idx_dim * (strata::kernels::qsa_key_f16() ? 2 : 4);
+}
 
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
     const int64_t page = strata::kernels::qsa_real_shapes().page_size;
@@ -68,15 +75,19 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 #else
     const int fp8 = 0;
 #endif
-    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
+    l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, qsa_pooled_row_bytes(g.idx_key_dim), (uint64_t) 1})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
+    // STRATA_QSA_2S: the chunk-mean summary rides beside the int8 pooled rows (8 __half = 16 B per block).
+    l.bsum = (strata::kernels::qsa_key_i8() == 2 && strata::kernels::qsa_2s() && index && upto > 0)
+                 ? (size_t) pooled * 16
+                 : (size_t) 0;
     l.value_data = l.data;
     l.value_scales = l.scales;
     if (st.kv_hybrid) {
@@ -90,17 +101,21 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     return true;
 }
 
-std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
+std::array<void*, 6> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
+    // the 2S chunk-mean summary is device-only (indexer state), never mirrored to the host KV pool
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
-                nullptr, st.idx_pooled};
+                nullptr, st.idx_pooled, st.idx_bsum};
     if (st.kv_q4)
-        return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled};
+        return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled,
+                st.idx_bsum};
     if (st.kv_int8)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q : st.v_q,
-                host ? st.host.k_scale : st.k_scale, host ? st.host.v_scale : st.v_scale, st.idx_pooled};
-    return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled};
+                host ? st.host.k_scale : st.k_scale, host ? st.host.v_scale : st.v_scale, st.idx_pooled,
+                st.idx_bsum};
+    return {host ? st.host.k_pool : st.k_pool, host ? st.host.v_pool : st.v_pool, nullptr, nullptr, st.idx_pooled,
+            st.idx_bsum};
 }
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
@@ -216,8 +231,8 @@ const VramKvSlot* vram_kv_find(uint64_t tag) {
     return nullptr;
 }
 // Whether the slot holds, under `tag`, at least sizes[i] bytes of every part i that has any; `at` gets the offsets
-bool vram_kv_locate(const VramKvSlot& s, uint64_t tag, const std::array<size_t,5>& sizes, std::array<size_t,5>& at) {
-    std::array<bool,5> have{};
+bool vram_kv_locate(const VramKvSlot& s, uint64_t tag, const std::array<size_t,6>& sizes, std::array<size_t,6>& at) {
+    std::array<bool,6> have{};
     for (const auto& p : s.parts)
         if (p.tag == tag && p.part < at.size() && p.bytes >= sizes[p.part]) { have[p.part] = true; at[p.part] = p.offset; }
     for (size_t i = 0; i < sizes.size(); ++i)
@@ -403,8 +418,8 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<const ConversationBuffer*,5> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const std::array<size_t,6> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled, l.bsum};
+    const std::array<const ConversationBuffer*,6> buffers = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled, &image.bsum};
     bytes = 0;
     for (size_t i = 0; i < buffers.size(); ++i) {
         const size_t n = buffers[i]->allocation_peak(sizes[i]);
@@ -441,8 +456,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
     const auto src = pools(st);
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const std::array<size_t,6> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled, l.bsum};
+    const std::array<ConversationBuffer*,6> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled, &image.bsum};
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
@@ -450,8 +465,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
-                                  : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * qsa_pooled_row_bytes(g.idx_key_dim) : 0)
+                                  : i == 5 ? (index && sizes[5] ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * 16 : 0)
+                                           : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         if (fast_host && i < 4) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -547,8 +563,8 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const std::array<size_t,6> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled, l.bsum};
+    const std::array<const ConversationBuffer*,6> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled, &image.bsum};
     if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
         image.head_dim != g.head_dim || image.page_size != l.page_size || image.pooled_rows != l.pooled_rows ||
         image.idx_dim != g.idx_key_dim) {
@@ -636,7 +652,8 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         !layout(to, g, upto, index, lt, error) || !valid(to, lt, upto, error)) return false;
     if (lf.format != lt.format || lf.cells != lt.cells || lf.page_size != lt.page_size ||
         lf.pooled_rows != lt.pooled_rows || lf.data != lt.data || lf.value_data != lt.value_data ||
-        lf.scales != lt.scales || lf.value_scales != lt.value_scales || lf.pooled != lt.pooled) {
+        lf.scales != lt.scales || lf.value_scales != lt.value_scales || lf.pooled != lt.pooled ||
+        lf.bsum != lt.bsum) {
         error = "conversation snapshot: direct K/V copy between different layouts";
         return false;
     }
@@ -646,7 +663,7 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
     const auto src = pools(from);
     const auto dst = pools(to);
-    const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
+    const std::array<size_t,6> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled, lf.bsum};
     for (size_t i = 0; i < sizes.size(); ++i) {
         if (!sizes[i]) continue;
         if (!src[i] || !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -674,9 +691,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const std::array<const ConversationBuffer*,6> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled, &image.bsum};
     const auto dst = pools(st);
-    std::array<size_t,5> sizes{}, off{};
+    std::array<size_t,6> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
@@ -696,6 +713,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         parallel_host_memcpy(host_spans);
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        if (src[5] && dst[5] && !src[5]->visit(0, src[5]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[5]) + at, p, n, error);
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
@@ -717,13 +737,13 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     if (!conversation_kv_validate(image, st, g, captured, index, error)) return false;
     Layout l{};   // the prefix's extent; validation above checked the image against the captured one
     if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
-    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const std::array<size_t,6> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled, l.bsum};
+    const std::array<const ConversationBuffer*,6> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled, &image.bsum};
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
-    std::array<size_t,5> off{};
+    std::array<size_t,6> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
@@ -742,6 +762,10 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         parallel_host_memcpy(host_spans);
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        if (sizes[5] && src[5] && dst[5] &&
+            !src[5]->visit(0, sizes[5], [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[5]) + at, p, n, error);
             })) return false;
         return refresh_residency(st, g, upto, error);
     }
@@ -1040,7 +1064,7 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         }
         return true;
     };
-    const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const std::array<const ConversationBuffer*, 6> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled, &image.bsum};
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i)
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
