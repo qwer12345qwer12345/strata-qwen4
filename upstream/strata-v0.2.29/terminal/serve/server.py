@@ -6376,7 +6376,10 @@ class Service:
                 vpad_id = self.tok.encode(VIDEO_PAD, parse_special=True)[0]
                 vend_id = self.tok.encode(VISION_END, parse_special=True)[0]
                 if videos:
-                    self._vision_reader_up()   # the plan comes from the reader: it starts before any VRAM is borrowed
+                    if images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                        self._vision_up()      # a mixed turn also encodes pictures: they borrow the VRAM like an image turn
+                    else:
+                        self._vision_reader_up()   # the plan comes from the reader: it starts before any VRAM is borrowed
                 elif images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
                     self._vision_up()
                 if videos and not getattr(self.vision, "video", False):

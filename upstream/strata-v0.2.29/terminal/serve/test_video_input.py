@@ -175,6 +175,28 @@ class VideoPrompt(unittest.TestCase):
         found = any(ids[i:i + len(literal)] == literal for i in range(len(ids) - len(literal) + 1))
         self.assertTrue(found)                                      # the text's one stayed byte tokens
 
+    def test_a_mixed_turn_borrows_the_vram_for_the_pictures_too(self):
+        engine = VramEngine(self.tok, elastic=True)
+        engine.loaded = True
+        vision = VideoVision(self.d)
+        vision.elastic, vision.elastic_mib = True, 2048
+        calls_at_image_encode = []
+        base_encode_all = vision.encode_all
+        def encode_all(sources, cancel=None):
+            calls_at_image_encode.append(list(engine.calls))
+            return base_encode_all(sources, cancel)
+        vision.encode_all = encode_all
+        svc = Service(engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vision)
+        svc.free_vram_mib = lambda: None
+        _ids, _t, _m = svc.prepare([{"role": "user", "content": [
+            {"type": "text", "text": "what happens"},
+            {"type": "image", "source": "pic.png"},
+            {"type": "video", "source": "clip.mp4"}]}], None, {}, max_new=8)
+        self.assertTrue(calls_at_image_encode and calls_at_image_encode[0],
+                        "the mixed turn encoded its pictures before borrowing any VRAM")
+        self.assertEqual(vision.images, ["pic.png"])
+        self.assertEqual(vision.encoded_videos, ["clip.mp4"])
+
 
 class VideoFrontend(unittest.TestCase):
     def setUp(self):
