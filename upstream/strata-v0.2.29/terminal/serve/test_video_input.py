@@ -59,11 +59,11 @@ class VideoVision:
             self.images.append(s)
         return out
 
-    def encode_video_all(self, sources, cancel=None):
+    def encode_video_all(self, sources, cancel=None, plans=None):
         out = []
         for i, s in enumerate(sources):
             p = self.dir / f"vid{i}.vidsve"
-            p.write_bytes(sve_records(2, 4, 8))
+            p.write_bytes(sve_records(2, 64, 8))        # the real reader writes frame_seqlen rows per record
             out.append((p, 2, self.grid_h * self.grid_w // 4, [0.2833333333, 1.4166666667], f"vkey{i}"))
             self.encoded_videos.append(s)
         return out
@@ -129,6 +129,11 @@ class VideoPrompt(unittest.TestCase):
         self.assertEqual(ids[at0:at0 + len(first)], first)
         at1 = runs[1][0] - 1 - len(second)
         self.assertEqual(ids[at1:at1 + len(second)], second)
+        # the outer boundaries of the video's expansion: the template's own markers were consumed, not left behind
+        self.assertEqual(ids.count(start), 2)                    # exactly the two frame groups' vision_start
+        self.assertEqual(ids.count(vend), 2)                     # exactly the two frame groups' vision_end
+        self.assertNotEqual(ids[at0 - 1], start)                 # no stray marker before the first timestamp
+        self.assertGreater(ids.index(vend, runs[1][0]), runs[1][0])   # the last group's vision_end follows its run
         self.assertEqual(self.vision.plans, ["clip.mp4"])           # planned before any encoding
         self.assertEqual(self.vision.encoded_videos, ["clip.mp4"])
 

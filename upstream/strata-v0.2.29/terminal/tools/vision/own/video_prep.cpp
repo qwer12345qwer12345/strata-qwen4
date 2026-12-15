@@ -11,6 +11,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
+#include <libavutil/display.h>
 #include <libavutil/rational.h>
 #include <libswscale/swscale.h>
 }
@@ -170,7 +171,13 @@ struct Ffmpeg {
 
 // the rotation a stream asks for, in clockwise degrees (0, 90, 180, 270), from the display matrix
 int stream_rotation(AVStream* s) {
+#if LIBAVCODEC_VERSION_MAJOR >= 62   // FFmpeg 8 removed av_stream_get_side_data: the codec parameters carry the side data
+    const uint8_t* m = nullptr;
+    for (int i = 0; i < s->codecpar->nb_coded_side_data; ++i)
+        if (s->codecpar->coded_side_data[i].type == AV_PKT_DATA_DISPLAYMATRIX) { m = s->codecpar->coded_side_data[i].data; break; }
+#else
     uint8_t* m = av_stream_get_side_data(s, AV_PKT_DATA_DISPLAYMATRIX, nullptr);
+#endif
     if (!m) return 0;
     const double rot = -av_display_rotation_get((const int32_t*) m);   // av_display_rotation_get is counter-clockwise
     int deg = (int) std::llround(rot);
@@ -270,12 +277,14 @@ bool video_decode_sampled(const std::string& path, const VideoProbe& probe, cons
     const int total = probe.total_frames;
     std::vector<uint8_t> want((size_t) total + 1, 0);
     for (int i : plan.indices) want[i] = 1;
-    SwsContext* sws = sws_getContext(f.dec->width, f.dec->height, f.dec->pix_fmt, f.dec->width, f.dec->height, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
+    int sw_w = f.dec->width, sw_h = f.dec->height;
+    AVPixelFormat sw_fmt = f.dec->pix_fmt;
+    SwsContext* sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
     if (!sws) {
         err = "sws could not start for " + path;
         return false;
     }
-    std::vector<uint8_t> rgb((size_t) f.dec->width * f.dec->height * 3);
+    std::vector<uint8_t> rgb((size_t) sw_w * sw_h * 3);
     std::vector<ImageU8> frames;
     frames.reserve(plan.nf);
     int got = 0;
@@ -301,6 +310,13 @@ bool video_decode_sampled(const std::string& path, const VideoProbe& probe, cons
         while (got < plan.nf && avcodec_receive_frame(f.dec, f.frame) == 0) {
             const int fi = frame_no++;   // presentation order: the index is the position
             if (fi < total && want[fi]) {
+                if (f.dec->width != sw_w || f.dec->height != sw_h || f.dec->pix_fmt != sw_fmt) {   // a stream that changes size or pixel format mid-way (VFR, concatenated segments)
+                    sws_freeContext(sws);
+                    sw_w = f.dec->width; sw_h = f.dec->height; sw_fmt = f.dec->pix_fmt;
+                    sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
+                    rgb.assign((size_t) sw_w * sw_h * 3, 0);
+                    if (!sws) { err = "sws could not restart for " + path + " (the video changed format mid-way)"; got = plan.nf; break; }
+                }
                 uint8_t* out_ptrs[4] = {rgb.data(), nullptr, nullptr, nullptr};
                 int out_linesize[4] = {f.dec->width * 3, 0, 0, 0};
                 sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.dec->height, out_ptrs, out_linesize);
@@ -351,12 +367,14 @@ bool video_decode_streamed(const std::string& path, const VideoProbe& probe, con
     const int total = probe.total_frames;
     std::vector<uint8_t> want((size_t) total + 1, 0);
     for (int i : plan.indices) want[i] = 1;
-    SwsContext* sws = sws_getContext(f.dec->width, f.dec->height, f.dec->pix_fmt, f.dec->width, f.dec->height, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
+    int sw_w = f.dec->width, sw_h = f.dec->height;
+    AVPixelFormat sw_fmt = f.dec->pix_fmt;
+    SwsContext* sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
     if (!sws) {
         err = "sws could not start for " + path;
         return false;
     }
-    std::vector<uint8_t> rgb((size_t) f.dec->width * f.dec->height * 3);
+    std::vector<uint8_t> rgb((size_t) sw_w * sw_h * 3);
     ImageU8 frames;                       // only the last sampled frame matters here: the temporal pad repeats it
     PreparedImage prep;
     int got = 0;
@@ -379,6 +397,13 @@ bool video_decode_streamed(const std::string& path, const VideoProbe& probe, con
         while (got < plan.nf && avcodec_receive_frame(f.dec, f.frame) == 0) {
             const int fi = frame_no++;   // presentation order: the index is the position
             if (fi < total && want[fi]) {
+                if (f.dec->width != sw_w || f.dec->height != sw_h || f.dec->pix_fmt != sw_fmt) {   // a stream that changes size or pixel format mid-way (VFR, concatenated segments)
+                    sws_freeContext(sws);
+                    sw_w = f.dec->width; sw_h = f.dec->height; sw_fmt = f.dec->pix_fmt;
+                    sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
+                    rgb.assign((size_t) sw_w * sw_h * 3, 0);
+                    if (!sws) { err = "sws could not restart for " + path + " (the video changed format mid-way)"; got = plan.nf; break; }
+                }
                 uint8_t* out_ptrs[4] = {rgb.data(), nullptr, nullptr, nullptr};
                 int out_linesize[4] = {f.dec->width * 3, 0, 0, 0};
                 sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.dec->height, out_ptrs, out_linesize);

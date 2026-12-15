@@ -191,6 +191,11 @@ int main() {
     CHECK(rows_1tap.size() == rows_static.size());
     CHECK(max_abs_diff(rows_1tap, rows_1tap) == 0.0);   // self, just to prove the vector is filled
 
+    // 5. a taps == 1 tower refuses a frame group: the pair GEMM needs the second temporal weight
+    std::vector<float> rows_pair1;
+    CHECK(!r3.encode_pair(A, B, 1, rows_pair1, nx, ny, err));
+    CHECK(err.find("temporal") != std::string::npos);
+
     std::remove(p1.c_str()); std::remove(p2.c_str()); std::remove(p3.c_str());
     std::printf("%s\n", g_fail ? "FAILURES" : "all checks passed");
     return g_fail ? 1 : 0;

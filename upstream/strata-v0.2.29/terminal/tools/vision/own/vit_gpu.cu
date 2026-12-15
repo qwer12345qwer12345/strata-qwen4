@@ -34,6 +34,15 @@
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
+#define cudaMemcpyAsync hipMemcpyAsync
+#define cudaStream_t hipStream_t
+#define cudaStreamCreateWithFlags hipStreamCreateWithFlags
+#define cudaStreamSynchronize hipStreamSynchronize
+#define cudaStreamDestroy hipStreamDestroy
+#define cudaStreamBlockingSync hipStreamBlockingSync
+#define cudaHostAlloc hipHostAlloc
+#define cudaFreeHost hipFreeHost
+#define cudaHostAllocDefault hipHostAllocDefault
 #define cudaMemset hipMemset
 #define cudaGetLastError hipGetLastError
 #define cudaDeviceSynchronize hipDeviceSynchronize
@@ -660,6 +669,13 @@ struct VitGpuImpl {
     size_t y16_elems = 0, pv16_elems = 0;
 #endif
 
+    // Pinned staging for the frame-group path (review fix): the patch matrix and the output rows live in host-pinned
+    // memory and move on their own blocking stream, so the copies use the DMA engine and the buffers are reused
+    // across groups; the stream is destroyed with the impl.
+    void* h_pin_pm = nullptr; size_t h_pin_pm_bytes = 0;
+    void* h_pin_rows = nullptr; size_t h_pin_rows_bytes = 0;
+    cudaStream_t pin_stream = nullptr;
+
     // C = alpha * op(A) * op(B), batched, column-major as the BLAS wants it
     bool bgemm(bool ta, bool tb, int m, int n, int k, const void* A, cudaDataType_t at, int lda, long long sa, const void* B, cudaDataType_t bt, int ldb,
                long long sb, void* C, cudaDataType_t ct, int ldc, long long sc, int batch, std::string& err) {
@@ -692,6 +708,9 @@ struct VitGpuImpl {
         lt_close();
 #endif
         for (void* p : allocs) (void) cudaFree(p);
+        if (h_pin_pm) (void) cudaFreeHost(h_pin_pm);
+        if (h_pin_rows) (void) cudaFreeHost(h_pin_rows);
+        if (pin_stream) (void) cudaStreamDestroy(pin_stream);
         if (blas) cublasDestroy(blas);
     }
     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
@@ -702,6 +721,18 @@ struct VitGpuImpl {
         allocs.push_back(q);
         bytes += n * sizeof(T);
         if (!weight) work_bytes += n * sizeof(T);
+        return true;
+    }
+    // A host-pinned float buffer of at least n floats, grown on demand and kept for the next encode (pinned memory
+    // lets cudaMemcpyAsync use the DMA engine; the destructor frees it).
+    bool pin_alloc(void*& p, size_t& cap, size_t n, std::string& err) {
+        if (cap >= n) return true;
+        if (p) (void) cudaFreeHost(p);
+        void* q = nullptr;
+        const cudaError_t e = cudaHostAlloc(&q, n * sizeof(float), cudaHostAllocDefault);
+        if (e != cudaSuccess) { err = std::string("pinned memory: ") + cudaGetErrorString(e); (void) cudaGetLastError(); return false; }
+        p = q;
+        cap = n;
         return true;
     }
     bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
@@ -1063,6 +1094,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
 }
 
 bool VitGpu::encode_pair(const PreparedImage& img0, const PreparedImage& img1, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    if (impl_->g.patch_taps != 2) { err = "this mmproj has one temporal patch weight (v.patch_embd.weight.1 is missing); a native video frame group needs two"; return false; }
     return impl_->encode_run(img0, &img1, rows, nx, ny, err);
 }
 
@@ -1101,7 +1133,10 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
     const int K0 = 3 * P * P;
     const int K = img2 ? 2 * K0 : K0;   // the pair GEMM's column count: the two temporal taps side by side
     {   // the patch matrix [N][K], channel-major per patch (a frame group's features are [c][tap][ky][kx]), tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
-        std::vector<float> pm((size_t) N * K);
+        const size_t pm_need = (size_t) N * K;
+        void* pmv = nullptr;
+        if (!m.pin_alloc(pmv, m.h_pin_pm_bytes, pm_need, err)) return false;
+        float* pm = (float*) pmv;
         const size_t plane = (size_t) img.w * img.h;
         const size_t K1 = (size_t) P * P;
         for (int t = 0; t < N; ++t) {
@@ -1120,7 +1155,16 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
                     }
             }
         }
-        if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+        // The copy runs on the pinned stream: the DMA engine moves the group's patches, and the sync here keeps this
+        // group's kernels (default stream) ordered after it; the pinned buffer is reused by the next group.
+        if (!m.pin_stream) {
+            cudaStream_t s = nullptr;
+            if (cudaStreamCreateWithFlags(&s, cudaStreamBlockingSync) == cudaSuccess) m.pin_stream = s;
+        }
+        if (m.pin_stream) {
+            if (cudaMemcpyAsync(m.d_ctx, pm, pm_need * 4, cudaMemcpyHostToDevice, m.pin_stream) != cudaSuccess) { err = "GPU copy failed"; return false; }
+            if (cudaStreamSynchronize(m.pin_stream) != cudaSuccess) { err = "GPU copy failed"; return false; }
+        } else if (cudaMemcpy(m.d_ctx, pm, pm_need * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
     }
     stage(0);
     // patch embedding (float32 GEMM), then bias + position.  A frame group's GEMM meets the interleaved pair weight; bias and
@@ -1220,7 +1264,16 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
     if (!sync_err("the projector")) return false;
     stage(6);
     rows.resize((size_t) M * g.out_dim);
-    if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    // The rows land in pinned memory and move back on the pinned stream; the sync before the assign keeps the result
+    // ordered, and the pinned buffer is reused by the next group.
+    void* rowsv = nullptr;
+    if (!m.pin_alloc(rowsv, m.h_pin_rows_bytes, rows.size(), err)) return false;
+    float* rows_p = (float*) rowsv;
+    if (m.pin_stream) {
+        if (cudaMemcpyAsync(rows_p, m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost, m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        if (cudaStreamSynchronize(m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    } else if (cudaMemcpy(rows_p, m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    rows.assign(rows_p, rows_p + rows.size());
     stage(7);
     if (prof)
         std::fprintf(stderr, "vit-prof N=%d: patch-matrix %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n", N, pt[0], pt[1], pt[2],

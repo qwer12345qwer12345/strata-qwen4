@@ -3317,6 +3317,7 @@ class StrataEngine:
 
 
 IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
+VIDEO_CACHE_MAX_BYTES = 8 << 30   # the video result cache is bounded by bytes as well as count (review fix): a long video's SVE runs to hundreds of MiB
 
 
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
@@ -3379,6 +3380,7 @@ class Vision:
         # Videos: one SVE1 record per native frame group in one file, plus a .meta sidecar with the plan's timestamps.
         # Keyed by the video's bytes like the image cache; far fewer (they are far bigger).
         self.vcache: dict[str, tuple[Path, int, int, list[float], str]] = {}
+        self.vcache_bytes = 0                              # bytes held by the video cache (bounded by VIDEO_CACHE_MAX_BYTES)
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -3690,6 +3692,38 @@ class Vision:
         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
 
     @staticmethod
+    def _video_stage(source, path: Path) -> str:
+        """Write a video's bytes to `path` (staging) and return the sha256 key of its content.  The same sources as
+        ""load(), plus the bytes a caller already fetched (fetch_video returns bytes for http(s) URLs); a local file is
+        ""streamed in 1 MiB chunks so a huge video never sits whole in memory twice."""
+        if isinstance(source, bytes):
+            data = source
+        elif isinstance(source, str) and source.startswith("data:"):
+            try:
+                data = base64.b64decode(source.split(",", 1)[1])
+            except (IndexError, ValueError) as e:
+                raise ValueError(f"the video's data: URL could not be read ({e})") from None
+        elif isinstance(source, str) and source.startswith(("http://", "https://")):
+            data = Vision.download(source)
+        else:
+            src = source if isinstance(source, str) else str(source)
+            p = src[7:] if src.startswith("file://") else src
+            host = re.split(r"[/\\]", p, maxsplit=1)[0] if src.startswith("file://") else ""
+            if network_path(p) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
+                raise ValueError("a video file must be on this computer: network paths (\\\\host\\share, //host/share, "
+                                 "file://host/...) are not read")
+            if not (p and os.path.isfile(p)):
+                raise ValueError("a video must be a data: URL, an http(s) URL or a local file path")
+            h = hashlib.sha256()
+            with open(p, "rb") as fh, open(path, "wb") as out:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    out.write(chunk)
+                    h.update(chunk)
+            return h.hexdigest()
+        path.write_bytes(data)
+        return hashlib.sha256(data).hexdigest()
+
+    @staticmethod
     def download(url: str) -> bytes:
         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
         filled the memory.  One that cannot be read is a ValueError (a 400 that says so), not a dropped connection."""
@@ -3791,14 +3825,15 @@ class Vision:
         """-> the reader's video plan WITHOUT encoding it: {nf_padded, grid_t, grid_h, grid_w, frame_seqlen, src_fps,
         sample_fps, n_groups, timestamps}.  The global video plan the request's context budget is checked against before
         any vision compute happens (the spec's global planning before the vision session)."""
-        data = self.load(source)
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()
             if self.proc is None or self.proc.stdin is None:
                 raise ValueError("the video reader is not running")
-            vid = self.dir / f"plan_{hashlib.sha256(data).hexdigest()[:16]}.vid"
-            vid.write_bytes(data)
+            staging = self.dir / "plan_staging.vid"
+            key = self._video_stage(source, staging)
+            vid = self.dir / f"plan_{key[:16]}.vid"
+            staging.replace(vid)
             try:
                 self.proc.stdin.write(f"PLAN {vid.name}\n")
                 self.proc.stdin.flush()
@@ -3818,40 +3853,60 @@ class Vision:
                     "frame_seqlen": int(words[3]) * int(words[4]) // 4, "src_fps": float(words[6]),
                     "sample_fps": float(words[7]), "n_groups": grid_t, "timestamps": timestamps}
 
-    def encode_video_all(self, sources: list, cancel=None) -> list[tuple[Path, int, int, list[float], str]]:
+    def encode_video_all(self, sources: list, cancel=None, plans=None) -> list[tuple[Path, int, int, list[float], str]]:
         """encode_video() for every video of one request, in order; `cancel` (#1999) like encode_all."""
         out = []
-        for src in sources:
+        for i, src in enumerate(sources):
             if cancel is not None and cancel.is_set():
                 raise ClientGone()
-            out.append(self.encode_video(src, keep=[e[0] for e in out]))
+            out.append(self.encode_video(src, keep=[e[0] for e in out],
+                                         plan=plans[i] if plans is not None else None))
         return out
 
-    def encode_video(self, source: str, keep=()) -> tuple[Path, int, int, list[float], str]:
+    def encode_video(self, source, keep=(), plan=None, cancel=None) -> tuple[Path, int, int, list[float], str]:
         """-> (embeddings file - one SVE1 record per native frame group, in group order -, number of frame groups,
         frame_seqlen, timestamps, content key).  `source`: what load() reads for a video: a local path, an http(s)
         URL or a data: URL.  One VID request runs the reader's whole video session (probe, plan, decode, per-group
         encode); the video's bytes are written once and the reader caches nothing across requests but the result."""
-        data = self.load(source)
-        key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: same as encode(): a removed folder hides the files below from the reader
+            staging = self.dir / "enc_staging.vid"
+            key = self._video_stage(source, staging)[:32]
             if key in self.vcache:
+                staging.unlink(missing_ok=True)
                 self.vcache[key] = self.vcache.pop(key)
                 return self.vcache[key]
             if self.proc is None or self.proc.stdin is None:
+                staging.unlink(missing_ok=True)
                 raise ValueError("the video reader is not running")
             vid, out = self.dir / f"{key}.vid", self.dir / f"{key}.vidsve"
-            vid.write_bytes(data)
+            staging.replace(vid)
             try:
                 self.proc.stdin.write(f"VID {vid.name} {out.name}\n")   # relative to the encoder's cwd (#480)
                 self.proc.stdin.flush()
+                # A cancelled client must not wait out VISION_VIDEO_S on a silent reader: a watcher kills the reader
+                # when `cancel` fires; the readline below then fails and ClientGone is raised (review fix).
+                stop = threading.Event()
+                def _watch():
+                    while not stop.wait(0.5):
+                        if cancel is not None and cancel.is_set():
+                            try:
+                                self.proc.kill()
+                            except Exception:
+                                pass
+                            return
+                watcher = threading.Thread(target=_watch, daemon=True)
+                watcher.start()
                 try:
                     line = self._readline(VISION_VIDEO_S, "the video could not be read").strip()
                 except RuntimeError as e:                 # silent for VISION_VIDEO_S: the encoder was ended (#1317)
                     self.stopped = True
+                    if cancel is not None and cancel.is_set():
+                        raise ClientGone() from None
                     raise ValueError(str(e)) from None
+                finally:
+                    stop.set()
             finally:
                 vid.unlink(missing_ok=True)
             if not line.startswith("OK"):
@@ -3859,18 +3914,26 @@ class Vision:
                                                                       "the vision encoder stopped"))
             words = line.split()
             n_groups, grid_h, grid_w = int(words[1]), int(words[2]), int(words[3])
+            if plan is not None and (n_groups != plan["n_groups"] or grid_h != plan["grid_h"] or grid_w != plan["grid_w"]):
+                raise ValueError("the video reader's encode plan disagrees with its plan: "
+                                 f"{n_groups}x{grid_h}x{grid_w} vs {plan['n_groups']}x{plan['grid_h']}x{plan['grid_w']}")
             meta = Path(str(out) + ".meta").read_text().splitlines()
             timestamps = [float(x) for x in meta[1:]]
             if len(timestamps) != n_groups:
                 raise ValueError("the video reader's plan sidecar and its OK line disagree")
             self.vcache[key] = (out, n_groups, grid_h * grid_w // 4, timestamps, key)
+            self.vcache_bytes = getattr(self, "vcache_bytes", 0) + out.stat().st_size
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
                 for old in list(self.vcache):                           # oldest first, but never one still in use
-                    if len(self.vcache) <= 16:
+                    if len(self.vcache) <= 16 and self.vcache_bytes <= VIDEO_CACHE_MAX_BYTES:
                         break
                     if str(self.vcache[old][0]) not in held:
                         vout, _, _, _, _ = self.vcache.pop(old)
+                        try:
+                            self.vcache_bytes -= vout.stat().st_size
+                        except OSError:
+                            pass
                         vout.unlink(missing_ok=True)
                         Path(str(vout) + ".meta").unlink(missing_ok=True)
             return self.vcache[key]
@@ -5254,6 +5317,19 @@ class Service:
         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
 
+    def _vision_reader_up(self):
+        """The reader process up without asking the expert cache for VRAM (video planning runs before the vision
+        ""turn's resource borrow; review fix).  The borrow happens in _vision_up() once the plan is known."""
+        v = self.vision
+        if v.alive():
+            return
+        t0 = time.time()
+        try:
+            v.restart()
+        except Exception as e:
+            raise EngineDied(f"the image encoder failed to start: {e}") from e
+        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s for video planning", flush=True)
+
     def _vision_up(self):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
@@ -5261,9 +5337,12 @@ class Service:
         the encoder starts anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM:
         it just starts, and the cache is not asked."""
         v = self.vision
-        if not getattr(v, "elastic", False) or v.alive():
+        if not getattr(v, "elastic", False) or (v.alive() and self.vision_held):
             return
+        on_cpu = getattr(v, "on_cpu", False)
         if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
+            if v.alive():
+                return
             t0 = time.time()
             try:
                 v.restart()
@@ -5273,30 +5352,31 @@ class Service:
             return
         if self.loaded() and not self._engine_has_vram_command():
             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
-        if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
-            try:
-                out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
-                self.vision_held = True
-                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
-                      f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
-            except ValueError as e:
-                self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
-                note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
-                self.vision_no_shrink_said = True
-                self._vision_room_check(v, note)
-        elif self.vision_no_shrink:
-            self._vision_room_check(v, "")
+        if not self.vision_held:                          # a video request may already have started the reader: borrow once
+            if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+                try:
+                    out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
+                    self.vision_held = True
+                    print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+                except ValueError as e:
+                    self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
+                    note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
+                    self.vision_no_shrink_said = True
+                    self._vision_room_check(v, note)
+            elif self.vision_no_shrink:
+                self._vision_room_check(v, "")
         if self.vision_held:
             time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
-        free0, t0 = self.free_vram_mib(), time.time()
-        try:
-            v.restart()
-        except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
-            raise EngineDied(f"the image encoder failed to start: {e}") from e
-        free1 = self.free_vram_mib()
-        took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
-        on_cpu = getattr(v, "on_cpu", False)
-        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+        if not v.alive():
+            free0, t0 = self.free_vram_mib(), time.time()
+            try:
+                v.restart()
+            except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+                raise EngineDied(f"the image encoder failed to start: {e}") from e
+            free1 = self.free_vram_mib()
+            took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
         if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
             # the CPU reader needs no VRAM: the cache takes back what it made room for
             try:
@@ -5341,6 +5421,25 @@ class Service:
             return "down"
         finally:
             self.fifo.release()
+
+    def _vision_release_now(self):
+        """The video turn's end: the encoder stops and the expert cache takes its VRAM back right away, not after
+        ""elastic_idle_s (review fix): the language model's prefill follows and must not find the vision weights and
+        ""work buffers still resident.  The caller holds self.fifo (prepare's vision turn), so no acquire here."""
+        v = self.vision
+        if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
+            return
+        try:
+            v.unload()
+            back = ""
+            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+                out = self.engine.vram(self._engine_reserve())
+                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
+                        f"{out.get('expert_cache_full_mib')} MiB)")
+            print(f"[strata] images: the video is encoded; the image encoder stopped{back}", flush=True)
+            self.vision_held = False
+        except Exception as e:
+            print(f"[strata] images: stopping the image encoder after the video: {e}", flush=True)
 
     def start_vision_idle(self):
         v = self.vision
@@ -6275,8 +6374,10 @@ class Service:
                 start = self.tok.encode(VISION_START, parse_special=True)[0]
                 vpad_id = self.tok.encode(VIDEO_PAD, parse_special=True)[0]
                 vend_id = self.tok.encode(VISION_END, parse_special=True)[0]
-                if videos or (images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images))):
-                    self._vision_up()          # a video always needs the reader up (its plan comes from the reader)
+                if videos:
+                    self._vision_reader_up()   # the plan comes from the reader: it starts before any VRAM is borrowed
+                elif images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                    self._vision_up()
                 if videos and not getattr(self.vision, "video", False):
                     raise ValueError("the vision reader cannot read video: this strata-vision build has no FFmpeg "
                                      "(STRATA_VIT_OWN_FFMPEG), or an older reader does not say \"vid\" in READY")
@@ -6300,7 +6401,9 @@ class Service:
                             raise ContextOverflow("request exceeds the context window: the video prompt would be "
                                                   f"({projected} tokens) in the context ({ctx0}); requests are never "
                                                   "truncated", prompt=projected, context=ctx0)
-                        video_encoded = self.vision.encode_video_all(videos, cancel)
+                        self._vision_up()               # the plan and the context budget are known: borrow the VRAM now
+                        video_encoded = self.vision.encode_video_all(videos, cancel, plans=plans)
+                        self._vision_release_now()     # the LM prefill follows: give the vision VRAM back at once
                 finally:
                     self.last_image_at = time.time()
                 # one <|image_pad|> per image -> one per image token; one <|video_pad|> per video -> one timestamped
@@ -6310,14 +6413,12 @@ class Service:
                 literal_img = self.tok.encode(IMAGE_PAD, parse_special=False)
                 literal_vid = self.tok.encode(VIDEO_PAD, parse_special=False)
                 out, ki, kv = [], 0, 0
-                for j, t in enumerate(ids):
-                    if t == pad and j > 0 and ids[j - 1] == start:
-                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                        if ki == len(encoded):
-                            raise ValueError("the prompt and its images do not match")
-                        out += [pad] * encoded[ki][1]
-                        ki += 1
-                    elif t == vpad_id and j > 0 and ids[j - 1] == start and j + 1 < len(ids) and ids[j + 1] == vend_id:
+                j = 0
+                while j < len(ids):
+                    t = ids[j]
+                    if t == start and j + 2 < len(ids) and ids[j + 1] == vpad_id and ids[j + 2] == vend_id:
+                        # one native frame-group triple (start, video_pad, end) as the template wrote it: the group's
+                        # timestamped runs replace the whole triple, so no marker of the template is left behind
                         if kv == len(video_encoded):
                             raise ValueError("the prompt and its videos do not match")
                         _vout, n_groups, fsl, timestamps, _vkey = video_encoded[kv]
@@ -6325,12 +6426,21 @@ class Service:
                             out += self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)
                             out += [start] + [vpad_id] * fsl + [vend_id]
                         kv += 1
+                        j += 3
+                        continue
+                    if t == pad and j > 0 and ids[j - 1] == start:
+                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+                        if ki == len(encoded):
+                            raise ValueError("the prompt and its images do not match")
+                        out += [pad] * encoded[ki][1]
+                        ki += 1
                     elif t == vpad_id:
                         out += literal_vid
                     elif t == pad:
                         out += literal_img
                     else:
                         out.append(t)
+                    j += 1
                 if ki != len(encoded) or kv != len(video_encoded):
                     raise ValueError("the prompt and its media do not match")
                 ids = out
@@ -6430,9 +6540,14 @@ class Service:
                         for p, off, sz in ordered:
                             with open(p, "rb") as fh:
                                 fh.seek(off)
+                                if fh.read(4) != b"SVE1":
+                                    raise ValueError(f"{p} is not an SVE1 embeddings file (its first record's magic is wrong)")
+                                fh.seek(off)                     # the magic check consumed 4 bytes: write the record whole
                                 left = sz
                                 while left:
                                     chunk = fh.read(min(1 << 20, left))
+                                    if not chunk:
+                                        raise ValueError(f"{p} ended after {sz - left} of {sz} bytes (truncated)")
                                     dst.write(chunk)
                                     left -= len(chunk)
         auto_prefix = False

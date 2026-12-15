@@ -149,7 +149,12 @@ int own_reader_run(const OwnReaderOptions& o) {
     }
 #endif
 #ifdef STRATA_VIT_OWN_FFMPEG
-    std::printf("READY %d own vid\n", geo.out_dim);   // the third word names the reader, a fourth "vid" says it can read video (a server reads only the start: "READY")
+    // A fourth word "vid" says the reader can read video (a server reads only the start: "READY").  Video needs the
+    // model's two temporal patch weights: a single-tap tower cannot form a native frame group (encode_pair refuses it).
+    if (geo.patch_taps == 2)
+        std::printf("READY %d own vid\n", geo.out_dim);
+    else
+        std::printf("READY %d own\n", geo.out_dim);
 #else
     std::printf("READY %d own\n", geo.out_dim);
 #endif
@@ -209,7 +214,7 @@ int own_reader_run(const OwnReaderOptions& o) {
             std::deque<PairMsg> queue;
             std::mutex mq;
             std::condition_variable cv_fill, cv_drain;
-            bool consumer_gone = false;
+            bool consumer_gone = false, producer_done = false;
             std::thread producer([&] {
                 PreparedImage even;
                 bool have_even = false;
@@ -227,11 +232,12 @@ int own_reader_run(const OwnReaderOptions& o) {
                 }, perr);
                 std::unique_lock<std::mutex> lk(mq);
                 if (!perr.empty()) queue.push_back({{}, {}, perr});
+                producer_done = true;
                 cv_drain.notify_all();
             });
             const int gnx = plan.grid_w / geo.merge, gny = plan.grid_h / geo.merge;
             FILE* f = std::fopen(out.c_str(), "wb");
-            if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; } cv_drain.notify_all(); producer.join(); continue; }
+            if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; } cv_fill.notify_all(); cv_drain.notify_all(); producer.join(); continue; }
             bool ok = true;
             std::vector<float> rows;
             int produced = 0;
@@ -239,7 +245,8 @@ int own_reader_run(const OwnReaderOptions& o) {
                 PairMsg msg;
                 {
                     std::unique_lock<std::mutex> lk(mq);
-                    cv_drain.wait(lk, [&] { return !queue.empty(); });
+                    cv_drain.wait(lk, [&] { return !queue.empty() || producer_done; });
+                    if (queue.empty()) { ok = false; err = "the video stream ended after " + std::to_string(produced) + " of " + std::to_string(plan.n_groups) + " frame groups"; break; }
                     msg = std::move(queue.front());
                     queue.pop_front();
                     cv_fill.notify_one();
@@ -248,20 +255,22 @@ int own_reader_run(const OwnReaderOptions& o) {
                 int nx = 0, ny = 0;
                 err.clear();
                 if (!encode_pair(msg.a, msg.b, rows, nx, ny, err)) { ok = false; break; }
+                if (nx != gnx || ny != gny) { ok = false; err = "the encoder's grid (" + std::to_string(nx) + "x" + std::to_string(ny) + ") is not the plan's (" + std::to_string(gnx) + "x" + std::to_string(gny) + ")"; break; }
                 const int32_t hdr[5] = {0x31455653, plan.frame_seqlen, gnx, gny, geo.out_dim};
                 if (std::fwrite(hdr, sizeof hdr, 1, f) != 1 || std::fwrite(rows.data(), sizeof(float) * (size_t) geo.out_dim, (size_t) plan.frame_seqlen, f) != (size_t) plan.frame_seqlen) { ok = false; break; }
                 ++produced;
             }
             std::fclose(f);
             { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; }
+            cv_fill.notify_all();
             cv_drain.notify_all();
             producer.join();
             if (produced < plan.n_groups && ok) { ok = false; err = "the video stream ended after " + std::to_string(produced) + " of " + std::to_string(plan.n_groups) + " frame groups"; }
-            if (!ok) { std::printf("ERR the video encoding failed (%s)\n", err.empty() ? "short write" : err.c_str()); std::fflush(stdout); continue; }
+            if (!ok) { std::remove(out.c_str()); std::printf("ERR the video encoding failed (%s)\n", err.empty() ? "short write" : err.c_str()); std::fflush(stdout); continue; }
             // the sidecar the server reads to build the prompt: the plan's numbers, then one timestamp per frame group (seconds)
             {
                 FILE* mf = std::fopen((out + ".meta").c_str(), "wb");
-                if (!mf) { std::printf("ERR cannot write %s.meta\n", out.c_str()); std::fflush(stdout); continue; }
+                if (!mf) { std::remove(out.c_str()); std::printf("ERR cannot write %s.meta\n", out.c_str()); std::fflush(stdout); continue; }
                 std::fprintf(mf, "VIDMETA %d %d %d %d %.6f %.6f\n", plan.nf_padded, plan.grid_t, plan.grid_h, plan.grid_w, probe.src_fps, o.video_fps);
                 for (double s : plan.group_seconds) std::fprintf(mf, "%.6f\n", s);
                 std::fclose(mf);

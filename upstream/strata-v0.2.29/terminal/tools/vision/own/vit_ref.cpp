@@ -226,6 +226,7 @@ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& r
 }
 
 bool VitRef::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
+    if (g_.patch_taps != 2) { err = "this mmproj has one temporal patch weight (v.patch_embd.weight.1 is missing); a native video frame group needs two"; return false; }
     return encode_run(img0, &img1, threads, rows, nx, ny, err);
 }
 
