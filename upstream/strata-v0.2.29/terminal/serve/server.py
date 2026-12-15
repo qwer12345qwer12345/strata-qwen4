@@ -5374,6 +5374,7 @@ class Service:
                 v.restart()
             except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
+            on_cpu = getattr(v, "on_cpu", False)      # the restart may have fallen back to the CPU reader: re-read it
             free1 = self.free_vram_mib()
             took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
