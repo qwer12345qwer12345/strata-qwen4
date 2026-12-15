@@ -1,0 +1,204 @@
+"""Native video input: the frontend's video parts, prepare()'s frame-group prompt expansion (one timestamped run per
+native frame group), the combined SVE1 embeddings file in media order, the context budget checked against the
+reader's plan before any encoding, and the refusals (a reader without video, a plan that does not fit)."""
+import contextlib
+import hashlib
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from serve.frontend import ChatTemplate, media_of, openai_to_messages, videos_of
+from serve.server import ByteTokenizer, ContextOverflow, Service
+from serve.test_vram import VramEngine
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def sve_records(n_groups, n_per_group, n_embd):
+    """One SVE1 record per group: the reader's output layout (magic, n, nx, ny, n_embd, fp32 rows)."""
+    out = b""
+    for g in range(n_groups):
+        out += struct.pack("<IIIII", 0x31455653, n_per_group, 2, 2, n_embd)
+        out += bytes((g * 31 + i) % 251 for i in range(n_per_group * n_embd * 4))
+    return out
+
+
+class VideoVision:
+    """A strata-vision stand-in that speaks the video protocol: PLAN -> two frame groups of 64 tokens."""
+    def __init__(self, d):
+        self.dir = Path(d)
+        self.video = True
+        self.elastic = False
+        self.plans, self.encoded_videos, self.images = [], [], []
+        self.grid_h, self.grid_w = 16, 16
+
+    batch = staticmethod(contextlib.nullcontext)
+
+    def alive(self):
+        return True
+
+    def restart(self):
+        pass
+
+    def unload(self):
+        pass
+
+    def plan_video(self, source):
+        self.plans.append(source)
+        fsl = self.grid_h * self.grid_w // 4
+        return {"nf_padded": 4, "grid_t": 2, "grid_h": self.grid_h, "grid_w": self.grid_w, "frame_seqlen": fsl,
+                "src_fps": 30.0, "sample_fps": 2.0, "n_groups": 2, "timestamps": [0.2833333333, 1.4166666667]}
+
+    def encode_all(self, sources, cancel=None):
+        out = []
+        for i, s in enumerate(sources):
+            p = self.dir / f"img{i}.sve"
+            p.write_bytes(sve_records(1, 4, 8))
+            out.append((p, 4))
+            self.images.append(s)
+        return out
+
+    def encode_video_all(self, sources, cancel=None):
+        out = []
+        for i, s in enumerate(sources):
+            p = self.dir / f"vid{i}.vidsve"
+            p.write_bytes(sve_records(2, 4, 8))
+            out.append((p, 2, self.grid_h * self.grid_w // 4, [0.2833333333, 1.4166666667], f"vkey{i}"))
+            self.encoded_videos.append(s)
+        return out
+
+
+class VideoPrompt(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.d = Path(tmp.name)
+        self.tok = ByteTokenizer()
+        self.engine = VramEngine(self.tok)
+        self.engine.loaded = True
+        self.vision = VideoVision(self.d)
+        self.svc = Service(self.engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"),
+                           vision=self.vision)
+        self.svc.free_vram_mib = lambda: None
+        self.addCleanup(self.drop_embeddings)
+
+    def drop_embeddings(self):
+        path = getattr(getattr(self.svc, "embeddings", None), "path", None)
+        if path is not None:
+            path.unlink(missing_ok=True)
+
+    def prepare(self, content, max_new=8):
+        return self.svc.prepare([{"role": "user", "content": content}], None, {}, max_new=max_new)
+
+    def markers(self):
+        tok = self.tok
+        return (tok.encode("<|vision_start|>", parse_special=True)[0],
+                tok.encode("<|image_pad|>", parse_special=True)[0],
+                tok.encode("<|video_pad|>", parse_special=True)[0],
+                tok.encode("<|vision_end|>", parse_special=True)[0])
+
+    def runs_of(self, ids, vpad):
+        """The positions of <|video_pad|> runs of length >= 2 (an expanded frame group is one)."""
+        out, i = [], 0
+        while i < len(ids):
+            if ids[i] == vpad:
+                j = i
+                while j < len(ids) and ids[j] == vpad:
+                    j += 1
+                if j - i >= 2:
+                    out.append((i, j - i))
+                i = j
+            else:
+                i += 1
+        return out
+
+    def test_video_prompt_expands_to_timestamped_frame_groups(self):
+        ids, _thinking, _max_new = self.prepare(
+            [{"type": "text", "text": "what happens"}, {"type": "video", "source": "clip.mp4"}])
+        start, _ipad, vpad, vend = self.markers()
+        runs = self.runs_of(ids, vpad)
+        self.assertEqual([n for _at, n in runs], [64, 64])          # two frame groups of 16*16/4 tokens
+        for at, n in runs:
+            self.assertEqual(ids[at - 1], start)                    # vision_start right before the run
+            self.assertEqual(ids[at + n], vend)                     # vision_end right after it
+        # each run is preceded by its timestamp tokens: "<0.3 seconds>" then "<1.4 seconds>"
+        first = self.tok.encode("<0.3 seconds>", parse_special=False)
+        second = self.tok.encode("<1.4 seconds>", parse_special=False)
+        at0 = runs[0][0] - 1 - len(first)                 # the timestamp sits before vision_start
+        self.assertEqual(ids[at0:at0 + len(first)], first)
+        at1 = runs[1][0] - 1 - len(second)
+        self.assertEqual(ids[at1:at1 + len(second)], second)
+        self.assertEqual(self.vision.plans, ["clip.mp4"])           # planned before any encoding
+        self.assertEqual(self.vision.encoded_videos, ["clip.mp4"])
+
+    def test_combined_embeddings_file_is_in_media_order(self):
+        _ids, _t, _m = self.prepare([{"type": "video", "source": "clip.mp4"},
+                                    {"type": "text", "text": " and "},
+                                    {"type": "image", "source": "x.png"}])
+        combined = Path(self.svc.embeddings.path)
+        self.assertTrue(combined.exists())
+        want = (self.d / "vid0.vidsve").read_bytes() + (self.d / "img0.sve").read_bytes()
+        self.assertEqual(combined.read_bytes(), want)               # the video's two records, then the image
+        keys = self.svc.embeddings.keys
+        self.assertEqual(len(keys), 3)
+        self.assertEqual(keys[0], hashlib.sha256(b"vkey0:g0").hexdigest()[:16])
+        self.assertEqual(keys[1], hashlib.sha256(b"vkey0:g1").hexdigest()[:16])
+        self.assertEqual(keys[2], "img0")
+
+    def test_the_context_budget_is_checked_against_the_plan_before_encoding(self):
+        self.engine.max_context = 1024
+        self.vision.grid_h = self.vision.grid_w = 64                # 64*64/4 = 1024 tokens per frame group
+        with self.assertRaises(ContextOverflow):
+            self.prepare([{"type": "video", "source": "long.mp4"}])
+        self.assertEqual(self.vision.plans, ["long.mp4"])           # the plan was made...
+        self.assertEqual(self.vision.encoded_videos, [])            # ...and the vision compute never started
+
+    def test_a_reader_without_video_is_refused_with_a_clear_error(self):
+        self.vision.video = False
+        with self.assertRaises(ValueError) as cm:
+            self.prepare([{"type": "video", "source": "clip.mp4"}])
+        self.assertIn("FFmpeg", str(cm.exception))
+
+    def test_a_literal_video_pad_in_text_stays_text(self):
+        ids, _t, _m = self.prepare([{"type": "text", "text": "say <|video_pad|> and "},
+                                    {"type": "video", "source": "clip.mp4"}])
+        _start, _ipad, vpad, _vend = self.markers()
+        runs = self.runs_of(ids, vpad)
+        self.assertEqual([n for _at, n in runs], [64, 64])          # both frame groups of the media item expanded
+        literal = self.tok.encode("<|video_pad|>", parse_special=False)
+        found = any(ids[i:i + len(literal)] == literal for i in range(len(ids) - len(literal) + 1))
+        self.assertTrue(found)                                      # the text's one stayed byte tokens
+
+
+class VideoFrontend(unittest.TestCase):
+    def setUp(self):
+        self.template = ChatTemplate(ROOT / "serve/chat_template.jinja")
+
+    def test_openai_video_url_becomes_a_video_part(self):
+        messages, _tools, _kwargs = openai_to_messages({"messages": [
+            {"role": "user", "content": [{"type": "text", "text": "look"},
+                                         {"type": "video_url", "video_url": {"url": "clip.mp4"}}]}]})
+        self.assertEqual(messages[0]["content"][1], {"type": "video", "source": "clip.mp4"})
+        self.assertEqual(videos_of(messages), ["clip.mp4"])
+        self.assertEqual(media_of(messages), [("video", "clip.mp4")])
+
+    def test_media_order_follows_the_messages(self):
+        messages, _tools, _kwargs = openai_to_messages({"messages": [
+            {"role": "user", "content": [{"type": "video_url", "video_url": "a.mp4"},
+                                         {"type": "image_url", "image_url": "b.png"},
+                                         {"type": "video_url", "video_url": "c.mp4"}]}]})
+        self.assertEqual(media_of(messages), [("video", "a.mp4"), ("image", "b.png"), ("video", "c.mp4")])
+
+    def test_a_video_only_assistant_turn_is_kept(self):
+        messages, tools, kwargs = openai_to_messages({"messages": [
+            {"role": "user", "content": "describe it"},
+            {"role": "assistant", "content": [{"type": "video_url", "video_url": "clip.mp4"}]},
+            {"role": "user", "content": "thanks"},
+        ]})
+        prompt = self.template.render(messages, tools=tools, **kwargs)
+        self.assertIn("<|vision_start|><|video_pad|><|vision_end|>", prompt)
+
+
+if __name__ == "__main__":
+    unittest.main()

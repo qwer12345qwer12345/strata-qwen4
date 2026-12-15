@@ -116,6 +116,8 @@ from serve.server_parts.base import (  # noqa: F401  (moved unchanged, file spli
     STALL_CPU_EPS_S,
     STALL_IO_EPS_B,
     V1_V1_ALIASES,
+    VIDEO_PAD,
+    VISION_END,
     VISION_START,
     _timeout_env,
     engine_frozen,
@@ -331,7 +333,7 @@ from serve.server_parts.openai_api import (  # noqa: F401  (moved unchanged, fil
 from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_END, ChatTemplate, Event,  # noqa: E402
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
-                            forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
+                            forced_call, images_of, literal_tags, mark_think_literals, media_of, openai_to_messages, require_messages, videos_of,
                             tool_choice_of, unmark_think_literals, thinking_enabled)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
@@ -474,6 +476,7 @@ ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
 
 VISION_READY_S = _timeout_env("STRATA_VISION_READY_S", 300.0)
 VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
+VISION_VIDEO_S = _timeout_env("STRATA_VISION_VIDEO_S", 1800.0)   # a video is a whole decode+encode session: minutes, not seconds
 ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 # #7060: ENGINE_READY_S (config "engine_ready_s", STRATA_ENGINE_READY_S) is how long a start may go WITHOUT A SIGN OF LIFE, not
 # how long it may take in all: a model read from a slow disk can need much longer than 15 minutes.  A sign of life is a new line in the
@@ -3368,10 +3371,14 @@ class Vision:
         self.cpu_only = not cfg.get("gpu")              # a CPU reader by choice: an on-demand start asks the expert cache for nothing
         self.cpu_note = None                            # why, in words for the person (strata_control/reader_room.py), when the card had no room
         self.reader = None                              # "own" (Strata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
+        self.video = False                              # the running reader says "vid" in READY: a build with FFmpeg can read video
         self.proc = None
         self.stopped = True
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        # Videos: one SVE1 record per native frame group in one file, plus a .meta sidecar with the plan's timestamps.
+        # Keyed by the video's bytes like the image cache; far fewer (they are far bigger).
+        self.vcache: dict[str, tuple[Path, int, int, list[float], str]] = {}
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
@@ -3433,6 +3440,9 @@ class Vision:
         if not self.dir.is_dir():
             self.dir.mkdir(parents=True, exist_ok=True)
             self.cache.clear()
+            vcache = self.__dict__.get("vcache")       # an instance built without __init__ (the tests') has no video cache
+            if vcache is not None:
+                vcache.clear()
             return True
         return False
 
@@ -3543,6 +3553,7 @@ class Vision:
         # Since 0.2.16 strata-vision has no other reader to fall back on: a GPU reader that does not start is replaced by the CPU reader (_start).
         words = line.split()
         self.reader = words[2] if len(words) > 2 else None
+        self.video = len(words) > 3 and words[3] == "vid"
 
     #: how long a reader that has already ended may still hold its output pipe open (a debugger attached to it, a child it started) before the start is
     #: judged: the pipe's end does not come, the process's end is what counts.
@@ -3744,6 +3755,12 @@ class Vision:
         while len(self.cache) > 64:
             old = next(iter(self.cache))
             self.cache.pop(old)[0].unlink(missing_ok=True)
+        vcache = self.__dict__.get("vcache")             # an instance built without __init__ (the tests') has no video cache
+        while vcache is not None and len(vcache) > 16:                          # videos are far bigger than pictures: fewer, and their .meta sidecars go too
+            old = next(iter(vcache))
+            vout, _, _, _, _ = vcache.pop(old)
+            vout.unlink(missing_ok=True)
+            Path(str(vout) + ".meta").unlink(missing_ok=True)
 
 
     @contextlib.contextmanager
@@ -3769,6 +3786,95 @@ class Vision:
                 raise ClientGone()
             out.append(self.encode(src, keep=[p for p, _ in out]))
         return out
+
+    def plan_video(self, source: str) -> dict:
+        """-> the reader's video plan WITHOUT encoding it: {nf_padded, grid_t, grid_h, grid_w, frame_seqlen, src_fps,
+        sample_fps, n_groups, timestamps}.  The global video plan the request's context budget is checked against before
+        any vision compute happens (the spec's global planning before the vision session)."""
+        data = self.load(source)
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the video reader is not running")
+            vid = self.dir / f"plan_{hashlib.sha256(data).hexdigest()[:16]}.vid"
+            vid.write_bytes(data)
+            try:
+                self.proc.stdin.write(f"PLAN {vid.name}\n")
+                self.proc.stdin.flush()
+                line = self._readline(VISION_VIDEO_S, "the video could not be read").strip()
+            except RuntimeError as e:
+                self.stopped = True
+                raise ValueError(str(e)) from None
+            finally:
+                vid.unlink(missing_ok=True)
+            if not line.startswith("PLANOK"):
+                raise ValueError("the video could not be planned: " + (line[6:] if line.startswith("ERR") else
+                                                                      "the vision encoder stopped"))
+            words = line.split()
+            grid_t = int(words[2])
+            timestamps = [float(x) for x in words[8].split(",")] if len(words) > 8 else []
+            return {"nf_padded": int(words[1]), "grid_t": grid_t, "grid_h": int(words[3]), "grid_w": int(words[4]),
+                    "frame_seqlen": int(words[3]) * int(words[4]) // 4, "src_fps": float(words[6]),
+                    "sample_fps": float(words[7]), "n_groups": grid_t, "timestamps": timestamps}
+
+    def encode_video_all(self, sources: list, cancel=None) -> list[tuple[Path, int, int, list[float], str]]:
+        """encode_video() for every video of one request, in order; `cancel` (#1999) like encode_all."""
+        out = []
+        for src in sources:
+            if cancel is not None and cancel.is_set():
+                raise ClientGone()
+            out.append(self.encode_video(src, keep=[e[0] for e in out]))
+        return out
+
+    def encode_video(self, source: str, keep=()) -> tuple[Path, int, int, list[float], str]:
+        """-> (embeddings file - one SVE1 record per native frame group, in group order -, number of frame groups,
+        frame_seqlen, timestamps, content key).  `source`: what load() reads for a video: a local path, an http(s)
+        URL or a data: URL.  One VID request runs the reader's whole video session (probe, plan, decode, per-group
+        encode); the video's bytes are written once and the reader caches nothing across requests but the result."""
+        data = self.load(source)
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            if self._ensure_dir() and self.alive():
+                self.restart()              # #5755: same as encode(): a removed folder hides the files below from the reader
+            if key in self.vcache:
+                self.vcache[key] = self.vcache.pop(key)
+                return self.vcache[key]
+            if self.proc is None or self.proc.stdin is None:
+                raise ValueError("the video reader is not running")
+            vid, out = self.dir / f"{key}.vid", self.dir / f"{key}.vidsve"
+            vid.write_bytes(data)
+            try:
+                self.proc.stdin.write(f"VID {vid.name} {out.name}\n")   # relative to the encoder's cwd (#480)
+                self.proc.stdin.flush()
+                try:
+                    line = self._readline(VISION_VIDEO_S, "the video could not be read").strip()
+                except RuntimeError as e:                 # silent for VISION_VIDEO_S: the encoder was ended (#1317)
+                    self.stopped = True
+                    raise ValueError(str(e)) from None
+            finally:
+                vid.unlink(missing_ok=True)
+            if not line.startswith("OK"):
+                raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                      "the vision encoder stopped"))
+            words = line.split()
+            n_groups, grid_h, grid_w = int(words[1]), int(words[2]), int(words[3])
+            meta = Path(str(out) + ".meta").read_text().splitlines()
+            timestamps = [float(x) for x in meta[1:]]
+            if len(timestamps) != n_groups:
+                raise ValueError("the video reader's plan sidecar and its OK line disagree")
+            self.vcache[key] = (out, n_groups, grid_h * grid_w // 4, timestamps, key)
+            if not self.cache_batches:
+                held = {str(p) for p in keep} | {str(out)}
+                for old in list(self.vcache):                           # oldest first, but never one still in use
+                    if len(self.vcache) <= 16:
+                        break
+                    if str(self.vcache[old][0]) not in held:
+                        vout, _, _, _, _ = self.vcache.pop(old)
+                        vout.unlink(missing_ok=True)
+                        Path(str(vout) + ".meta").unlink(missing_ok=True)
+            return self.vcache[key]
+
 
     def encode(self, source: str | bytes, keep=()) -> tuple[Path, int]:
         """-> (embeddings file, number of image tokens).  `source`: what load() reads, or the image's bytes.
@@ -6073,6 +6179,7 @@ class Service:
         self.embeddings.path = None
         self.embeddings.keys = None
         images = images_of(messages)
+        videos = videos_of(messages)
         had_images = bool(images)
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
         self.embeddings.inkling = self._drop_hy4_images(getattr(self.embeddings, "inkling", None))      # an earlier pass of this request left its files: gone first
@@ -6139,41 +6246,93 @@ class Service:
                 ids, self.embeddings.path = self.vision.build(ids, [Vision.load(src) if isinstance(src, str) else src for src in images])
                 images = []
                 gguf_images = True
-        if images:
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
-        with (self._turn(cancel) if images else contextlib.nullcontext()), \
-                (self.vision.batch() if images and hasattr(self.vision, "batch") else contextlib.nullcontext()):
-            if images:
-                if not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
-                    self._vision_up()
+        if videos:
+            if self.hy4 or self.inkling or getattr(self, "ling32", False) or getattr(self, "q4s", False):
+                raise ValueError("native video input runs on the generic strata engine with the strata-vision reader; "
+                                 "the in-process picture readers of Hy4-Flash / Inkling-2-Mini / Ling-3.2-Air / "
+                                 "strata-q4-lite do not read video")
+            if self.offline and any(src.startswith(("http://", "https://")) for src in videos):
+                raise ValueError("offline mode cannot download a video URL; send a local path or a data: video instead")
+            if self.vision is None:
+                raise ValueError("this server was started without the vision encoder (run setup again and choose "
+                                 "'vision'), so it cannot read videos")
+
+            def fetch_video(src):
+                if cancel is not None and cancel.is_set():
+                    raise ClientGone()
+                return fetched[src] if src in fetched else Vision.download(src) \
+                    if src.startswith(("http://", "https://")) else src
+            videos = [fetch_video(src) for src in videos]
+        media = bool(images) or bool(videos)
+        # Encode only while the engine is idle: the engine and the vision encoder (a separate process) must not
+        # run on the GPU at the same time - an encode during a running request left that request stuck at
+        # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
+        # same FIFO as the requests.
+        with (self._turn(cancel) if media else contextlib.nullcontext()), \
+                (self.vision.batch() if media and hasattr(self.vision, "batch") else contextlib.nullcontext()):
+            if media:
+                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+                start = self.tok.encode(VISION_START, parse_special=True)[0]
+                vpad_id = self.tok.encode(VIDEO_PAD, parse_special=True)[0]
+                vend_id = self.tok.encode(VISION_END, parse_special=True)[0]
+                if videos or (images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images))):
+                    self._vision_up()          # a video always needs the reader up (its plan comes from the reader)
+                if videos and not getattr(self.vision, "video", False):
+                    raise ValueError("the vision reader cannot read video: this strata-vision build has no FFmpeg "
+                                     "(STRATA_VIT_OWN_FFMPEG), or an older reader does not say \"vid\" in READY")
                 try:
-                    encoded = (self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
-                               else [self.vision.encode(src) for src in images])
+                    encoded = ((self.vision.encode_all(images, cancel) if hasattr(self.vision, "encode_all")
+                                else [self.vision.encode(src) for src in images]) if images else [])
+                    video_encoded = []
+                    if videos:
+                        # The global video plan first: the context budget is checked against the projected prompt
+                        # before any vision compute happens (the spec's planning before the vision session).
+                        plans = [self.vision.plan_video(src) for src in videos]
+                        projected = len(ids)
+                        for pl in plans:
+                            run = 0
+                            for tstamp in pl["timestamps"]:
+                                run += len(self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)) + 3 + pl["frame_seqlen"] + 1
+                            projected += run - 3        # the template already wrote one timestamp-less triple
+                        ctx0 = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                        if ctx0 > 0 and projected > ctx0 - CTX_SLACK:
+                            self.forget_prompt(encoded_ids)
+                            raise ContextOverflow("request exceeds the context window: the video prompt would be "
+                                                  f"({projected} tokens) in the context ({ctx0}); requests are never "
+                                                  "truncated", prompt=projected, context=ctx0)
+                        video_encoded = self.vision.encode_video_all(videos, cancel)
                 finally:
                     self.last_image_at = time.time()
-                # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-                # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-                # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
-                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
-                out, k = [], 0
+                # one <|image_pad|> per image -> one per image token; one <|video_pad|> per video -> one timestamped
+                # frame-group run per native frame group.  Only the markers the template writes for a media item
+                # (right after <|vision_start|>) are media: the same text inside a message (an agent reading these
+                # docs, #150) is kept as plain text, or it took a media item's place and the counts no longer matched.
+                literal_img = self.tok.encode(IMAGE_PAD, parse_special=False)
+                literal_vid = self.tok.encode(VIDEO_PAD, parse_special=False)
+                out, ki, kv = [], 0, 0
                 for j, t in enumerate(ids):
                     if t == pad and j > 0 and ids[j - 1] == start:
                         # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
-                        if k == len(encoded):
+                        if ki == len(encoded):
                             raise ValueError("the prompt and its images do not match")
-                        out += [pad] * encoded[k][1]
-                        k += 1
+                        out += [pad] * encoded[ki][1]
+                        ki += 1
+                    elif t == vpad_id and j > 0 and ids[j - 1] == start and j + 1 < len(ids) and ids[j + 1] == vend_id:
+                        if kv == len(video_encoded):
+                            raise ValueError("the prompt and its videos do not match")
+                        _vout, n_groups, fsl, timestamps, _vkey = video_encoded[kv]
+                        for tstamp in timestamps:
+                            out += self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)
+                            out += [start] + [vpad_id] * fsl + [vend_id]
+                        kv += 1
+                    elif t == vpad_id:
+                        out += literal_vid
                     elif t == pad:
-                        out += literal
+                        out += literal_img
                     else:
                         out.append(t)
-                if k != len(encoded):
-                    raise ValueError("the prompt and its images do not match")
+                if ki != len(encoded) or kv != len(video_encoded):
+                    raise ValueError("the prompt and its media do not match")
                 ids = out
             ctx = self.engine.max_context
             if ctx <= 0:
@@ -6220,17 +6379,62 @@ class Service:
                 print(f"[strata] max_tokens {max_new} shortened to {max(1, room)}: the prompt ({len(ids)} tokens) leaves that much "
                       f"of the context ({ctx}); \"fit_max_tokens\": false answers 400 instead", flush=True)
                 max_new = max(1, room)          # a shorter completion beats a 400 (the default)
-            if images:
-                # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
-                # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
-                # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
-                self.embeddings.path = combined             # first, so a half-written one is found as well
+            if media:
+                # The request's media in one file for GENI, in prompt order: images contribute one SVE1 record each,
+                # a video contributes its frame groups' records in group order.  Written once nothing above refuses
+                # the request: one refused after it (the engine starting, no room) left it in the vision directory
+                # for good, one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
+                def sve_pieces(path, n):
+                    """A video embeddings file split into its n SVE1 records: (path, offset, size) each."""
+                    pieces, off = [], 0
+                    with open(path, "rb") as fh:
+                        for _g in range(n):
+                            fh.seek(off)
+                            hdr = fh.read(20)
+                            if len(hdr) < 20:
+                                raise ValueError("the video embeddings file is short of records")
+                            n_rec = int.from_bytes(hdr[4:8], "little")
+                            n_embd = int.from_bytes(hdr[16:20], "little")
+                            size = 20 + n_rec * n_embd * 4
+                            pieces.append((path, off, size))
+                            off += size
+                    return pieces
+
+                img_pieces = [(p, 0, Path(p).stat().st_size) for p, _ in encoded]
+                vid_pieces = []
+                for (vp, n_groups, _fsl, _ts, _vk) in video_encoded:
+                    vid_pieces.extend(sve_pieces(vp, n_groups))
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
-                # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
-                # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
-                self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
-                write_temporary(combined, [p for p, _ in encoded])
+                # conversation cache matches a picture by what it is, not by its embedding floats.  A video's frame
+                # groups are keyed by the video's key and their group number: same content, same order -> same keys.
+                ordered, keys, img_i, vid_i, vpos = [], [], 0, 0, 0
+                for kind, _src in media_of(messages):
+                    if kind == "image":
+                        ordered.append(img_pieces[img_i])
+                        keys.append(Path(img_pieces[img_i][0]).stem[:16])
+                        img_i += 1
+                    else:
+                        n_groups = video_encoded[vid_i][1]
+                        ordered.extend(vid_pieces[vpos:vpos + n_groups])
+                        keys += [hashlib.sha256(f"{video_encoded[vid_i][4]}:g{g}".encode()).hexdigest()[:16]
+                                 for g in range(n_groups)]
+                        vpos += n_groups
+                        vid_i += 1
+                combined = combined_embeddings_path(self.vision.dir, sum(sz for _, _, sz in ordered))
+                self.embeddings.path = combined             # first, so a half-written one is found as well
+                self.embeddings.keys = keys
+                if not videos:
+                    write_temporary(combined, [p for p, _ in encoded])
+                else:
+                    with open(combined, "wb") as dst:
+                        for p, off, sz in ordered:
+                            with open(p, "rb") as fh:
+                                fh.seek(off)
+                                left = sz
+                                while left:
+                                    chunk = fh.read(min(1 << 20, left))
+                                    dst.write(chunk)
+                                    left -= len(chunk)
         auto_prefix = False
         inkling_shared_ok = str((getattr(self.engine, "info", None) or {}).get("shared_prefix")) == "1"
         if (req is not None and "strata_prefix" not in req and self.inkling and not had_images and
@@ -8306,7 +8510,8 @@ def make_handler(svc: Service):
                              "max_model_len": ctx, "context_length": ctx, "max_context_length": ctx,
                              "limit": {"context": ctx, "output": cap},
                              "meta": {"n_ctx": ctx, "llamaswap": {"max_output_tokens": cap}},
-                             "architecture": {"input_modalities": ["text", "image"] if svc.has_vision() else ["text"],
+                             "architecture": {"input_modalities": (["text", "image", "video"] if svc.has_vision() and getattr(svc.vision, "video", False)
+                                               else ["text", "image"] if svc.has_vision() else ["text"]),
                                               "output_modalities": ["text"]}}
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
