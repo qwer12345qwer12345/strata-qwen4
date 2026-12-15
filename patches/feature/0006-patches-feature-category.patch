@@ -1,0 +1,25 @@
+From 5dc017e1477eb55b3e8957ebf985b057f2dafff5 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Tue, 15 Dec 2026 19:31:13 +0800
+Subject: [PATCH 6/6] [Other] patches: feature category for new-capability
+ patches
+
+---
+ patches/README.md | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/patches/README.md b/patches/README.md
+index a41371d..59b6d2f 100644
+--- a/patches/README.md
++++ b/patches/README.md
+@@ -15,6 +15,7 @@
+ - `compat/` —— 兼容适配补丁。
+ - `perf/` —— 性能优化补丁。
+ - `test/` —— 新增测试或测量能力的补丁。
++- `feature/` —— 新增能力的补丁（如原生视频输入）。
+ 
+ ## 编号规范
+ 
+-- 
+2.54.0 (Apple Git-157)
+
