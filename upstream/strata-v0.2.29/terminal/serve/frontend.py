@@ -79,7 +79,7 @@ class ChatTemplate:
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
-                                                      and not _has_image(m.get("content")) and not m.get("tool_calls"))]
+                                                      and not _has_image(m.get("content")) and not _has_video(m.get("content")) and not m.get("tool_calls"))]
         if self._is_hy4 and kwargs:
             from serve import hy4_dialect
             kwargs = hy4_dialect.template_kwargs(kwargs)
@@ -195,6 +195,7 @@ def _text_of(content) -> str:
 
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
+VIDEO_PARTS = ("video", "video_url", "input_video")
 
 # Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
 # enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
@@ -285,6 +286,10 @@ def _has_image(content) -> bool:
     return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in IMAGE_PARTS for p in content)
 
 
+def _has_video(content) -> bool:
+    return isinstance(content, list) and any(isinstance(p, dict) and p.get("type") in VIDEO_PARTS for p in content)
+
+
 def _image_source(part: dict) -> str:
     """An image part's source as one string: a data: URL, an http(s) URL or a local file path.
     OpenAI: {"type": "image_url", "image_url": {"url": ...}} (or "image_url": "..."), Responses-style
@@ -301,10 +306,20 @@ def _image_source(part: dict) -> str:
     return url or ""
 
 
+def _video_source(part: dict) -> str:
+    """A video part's source as one string: an http(s) URL, a local file path or a data: URL.
+    OpenAI: {"type": "video_url", "video_url": {"url": ...}} (or "video_url": "..."); Responses-style
+    {"type": "input_video", "video_url": ...}."""
+    url = part.get("video_url")
+    if isinstance(url, dict):
+        url = url.get("url")
+    return url or part.get("url") or part.get("path") or ""
+
+
 def _parts_of(content):
-    """Message content for the template: a string when there is no image (unchanged behaviour), otherwise the
-    template's list form - text items and image items, in order - whose image items carry their source."""
-    if not _has_image(content):
+    """Message content for the template: a string when there is no image or video (unchanged behaviour), otherwise the
+    template's list form - text items and image/video items, in order - whose items carry their source."""
+    if not _has_image(content) and not _has_video(content):
         return _text_of(content)
     items = []
     for part in content:
@@ -312,6 +327,8 @@ def _parts_of(content):
             continue
         if part.get("type") in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
+        elif part.get("type") in VIDEO_PARTS:
+            items.append({"type": "video", "source": _video_source(part)})
         elif part.get("type") in TEXT_PARTS and "text" in part:
             items.append({"type": "text", "text": part.get("text", "")})
     return items
@@ -364,6 +381,30 @@ def images_of(messages: list[dict]) -> list[str]:
     <|vision_start|><|image_pad|><|vision_end|> per image item, message by message)."""
     return [item["source"] for m in messages if isinstance(m.get("content"), list)
             for item in m["content"] if item.get("type") == "image"]
+
+
+def videos_of(messages: list[dict]) -> list[str]:
+    """The video sources of the rendered conversation, in prompt order (the template renders one
+    <|vision_start|><|video_pad|><|vision_end|> per video item, message by message)."""
+    return [item["source"] for m in messages if isinstance(m.get("content"), list)
+            for item in m["content"] if item.get("type") == "video"]
+
+
+def media_of(messages: list[dict]) -> list[tuple[str, str]]:
+    """Every image and video of the rendered conversation, in prompt order: ("image", source) / ("video", source).
+    The order the embeddings file and the expanded prompt's media runs must follow."""
+    out = []
+    for m in messages:
+        if not isinstance(m.get("content"), list):
+            continue
+        for item in m["content"]:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") == "image":
+                out.append(("image", item["source"]))
+            elif item.get("type") == "video":
+                out.append(("video", item["source"]))
+    return out
 
 
 # #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
@@ -749,7 +790,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
         # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
-                               TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
+                               TEXT_PARTS + IMAGE_PARTS + VIDEO_PARTS if images else TEXT_PARTS)
         out = {"role": role, "content": _parts_of(content) if images else _text_of(content)}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
@@ -923,7 +964,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         if isinstance(content, str):
             messages.append({"role": m["role"], "content": content})
             continue
-        if m.get("role") == "user" and _has_image(content) and not any(
+        if m.get("role") == "user" and (_has_image(content) or _has_video(content)) and not any(
                 isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
             messages.append({"role": "user", "content": _parts_of(content)})
             continue
@@ -964,11 +1005,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 # path's tool messages already do; a text-only result is one string, as before.
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
                     _tool_references(block.get("content"), deferred),
-                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS)),
+                    f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS + VIDEO_PARTS)),
                                  "_call_id": block.get("tool_use_id")})
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
-            out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
+            out = {"role": m["role"], "content": _parts_of(parts) if (_has_image(parts) or _has_video(parts)) else "".join(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
             if calls:

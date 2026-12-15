@@ -33,12 +33,17 @@ public:
     // img: a prepared picture.  rows: nx * ny rows of out_dim floats.  threads <= 0: half the hardware threads, at most 16.
     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // A native video frame group: two prepared images (one temporal patch pair, the same size), jointly encoded with the two
+    // temporal taps kept apart (Y = W0*X0 + W1*X1 + b).  Same output contract as encode.
+    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
     const VitGeometry& geometry() const;
     const char* isa_name() const;
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    bool encode_run(const PreparedImage& img, const PreparedImage* img2, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 };
 
 }  // namespace strata_vit

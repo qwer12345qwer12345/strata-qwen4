@@ -1,0 +1,779 @@
+From 9d980ee40e91d031fdff2ffb0f2458ab6ad9c753 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Tue, 15 Dec 2026 20:39:00 +0800
+Subject: [PATCH] [Engine] Native video: review fixes across reader, tower,
+ server and tests
+
+- server.py: the video prompt expansion consumes the template's whole
+  (vision_start, video_pad, vision_end) triple per frame group, so no
+  outer marker pair is left behind; the combined SVE1 writer checks each
+  record's magic and reports a truncated file instead of looping on EOF;
+  http(s) video sources (bytes from fetch_video) no longer crash load();
+  video staging streams local files in 1 MiB chunks; the encode watcher
+  kills a silent reader on cancel; the encode plan is checked against the
+  PLAN's; the video cache is bounded by bytes as well as count; planning
+  starts the reader before any VRAM is borrowed, the borrow happens after
+  the context budget is known, and the encoder stops with its VRAM
+  returned right after encoding (not after elastic_idle_s).
+- own_reader.cpp: READY says vid only when the model has two temporal
+  patch weights; the VID session's producer/consumer cannot deadlock when
+  the queue is full or the consumer leaves early, and an ended stream is
+  reported; a failed encode removes its partial SVE file.
+- video_prep.cpp: libavutil/display.h included; the display matrix is read
+  from coded_side_data on FFmpeg >= 8 (av_stream_get_side_data removed);
+  the decoder restarts sws when a stream changes size or pixel format
+  mid-way instead of scaling into a stale buffer.
+- vit_gpu.cu: the frame-group patch matrix and output rows live in
+  host-pinned memory and move on a blocking stream (DMA copies, buffers
+  reused across groups); encode_pair refuses a one-tap tower explicitly.
+- vit_cpu.cpp / vit_ref.cpp: encode_pair refuses a one-tap tower.
+- tests: the video prompt test writes frame_seqlen rows per record and
+  checks the expansion's outer boundaries; the pair test checks the
+  one-tap refusal.
+---
+ .../strata-v0.2.29/terminal/serve/server.py   | 205 ++++++++++++++----
+ .../terminal/serve/test_video_input.py        |  11 +-
+ .../terminal/tools/vision/own/own_reader.cpp  |  21 +-
+ .../tools/vision/own/test_video_pair.cpp      |   7 +-
+ .../terminal/tools/vision/own/video_prep.cpp  |  33 ++-
+ .../terminal/tools/vision/own/vit_cpu.cpp     |   1 +
+ .../terminal/tools/vision/own/vit_gpu.cu      |  59 ++++-
+ .../terminal/tools/vision/own/vit_ref.cpp     |   1 +
+ 8 files changed, 276 insertions(+), 62 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/terminal/serve/server.py b/upstream/strata-v0.2.29/terminal/serve/server.py
+index 827fb54..9867d0d 100644
+--- a/upstream/strata-v0.2.29/terminal/serve/server.py
++++ b/upstream/strata-v0.2.29/terminal/serve/server.py
+@@ -3317,6 +3317,7 @@ class StrataEngine:
+ 
+ 
+ IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
++VIDEO_CACHE_MAX_BYTES = 8 << 30   # the video result cache is bounded by bytes as well as count (review fix): a long video's SVE runs to hundreds of MiB
+ 
+ 
+ def card_free_mib(index: int | None, amd: bool = False) -> int | None:
+@@ -3379,6 +3380,7 @@ class Vision:
+         # Videos: one SVE1 record per native frame group in one file, plus a .meta sidecar with the plan's timestamps.
+         # Keyed by the video's bytes like the image cache; far fewer (they are far bigger).
+         self.vcache: dict[str, tuple[Path, int, int, list[float], str]] = {}
++        self.vcache_bytes = 0                              # bytes held by the video cache (bounded by VIDEO_CACHE_MAX_BYTES)
+         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
+         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
+         # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
+@@ -3689,6 +3691,38 @@ class Vision:
+                 raise ValueError(f"the image could not be read from {path} ({e})") from None
+         raise ValueError("an image must be a data: URL, an http(s) URL or a local file path")
+ 
++    @staticmethod
++    def _video_stage(source, path: Path) -> str:
++        """Write a video's bytes to `path` (staging) and return the sha256 key of its content.  The same sources as
++        ""load(), plus the bytes a caller already fetched (fetch_video returns bytes for http(s) URLs); a local file is
++        ""streamed in 1 MiB chunks so a huge video never sits whole in memory twice."""
++        if isinstance(source, bytes):
++            data = source
++        elif isinstance(source, str) and source.startswith("data:"):
++            try:
++                data = base64.b64decode(source.split(",", 1)[1])
++            except (IndexError, ValueError) as e:
++                raise ValueError(f"the video's data: URL could not be read ({e})") from None
++        elif isinstance(source, str) and source.startswith(("http://", "https://")):
++            data = Vision.download(source)
++        else:
++            src = source if isinstance(source, str) else str(source)
++            p = src[7:] if src.startswith("file://") else src
++            host = re.split(r"[/\\]", p, maxsplit=1)[0] if src.startswith("file://") else ""
++            if network_path(p) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
++                raise ValueError("a video file must be on this computer: network paths (\\\\host\\share, //host/share, "
++                                 "file://host/...) are not read")
++            if not (p and os.path.isfile(p)):
++                raise ValueError("a video must be a data: URL, an http(s) URL or a local file path")
++            h = hashlib.sha256()
++            with open(p, "rb") as fh, open(path, "wb") as out:
++                for chunk in iter(lambda: fh.read(1 << 20), b""):
++                    out.write(chunk)
++                    h.update(chunk)
++            return h.hexdigest()
++        path.write_bytes(data)
++        return hashlib.sha256(data).hexdigest()
++
+     @staticmethod
+     def download(url: str) -> bytes:
+         """An image URL's bytes, at most IMAGE_URL_MAX of them: the whole response was read, so a huge or endless one
+@@ -3791,14 +3825,15 @@ class Vision:
+         """-> the reader's video plan WITHOUT encoding it: {nf_padded, grid_t, grid_h, grid_w, frame_seqlen, src_fps,
+         sample_fps, n_groups, timestamps}.  The global video plan the request's context budget is checked against before
+         any vision compute happens (the spec's global planning before the vision session)."""
+-        data = self.load(source)
+         with self.lock:
+             if self._ensure_dir() and self.alive():
+                 self.restart()
+             if self.proc is None or self.proc.stdin is None:
+                 raise ValueError("the video reader is not running")
+-            vid = self.dir / f"plan_{hashlib.sha256(data).hexdigest()[:16]}.vid"
+-            vid.write_bytes(data)
++            staging = self.dir / "plan_staging.vid"
++            key = self._video_stage(source, staging)
++            vid = self.dir / f"plan_{key[:16]}.vid"
++            staging.replace(vid)
+             try:
+                 self.proc.stdin.write(f"PLAN {vid.name}\n")
+                 self.proc.stdin.flush()
+@@ -3818,40 +3853,60 @@ class Vision:
+                     "frame_seqlen": int(words[3]) * int(words[4]) // 4, "src_fps": float(words[6]),
+                     "sample_fps": float(words[7]), "n_groups": grid_t, "timestamps": timestamps}
+ 
+-    def encode_video_all(self, sources: list, cancel=None) -> list[tuple[Path, int, int, list[float], str]]:
++    def encode_video_all(self, sources: list, cancel=None, plans=None) -> list[tuple[Path, int, int, list[float], str]]:
+         """encode_video() for every video of one request, in order; `cancel` (#1999) like encode_all."""
+         out = []
+-        for src in sources:
++        for i, src in enumerate(sources):
+             if cancel is not None and cancel.is_set():
+                 raise ClientGone()
+-            out.append(self.encode_video(src, keep=[e[0] for e in out]))
++            out.append(self.encode_video(src, keep=[e[0] for e in out],
++                                         plan=plans[i] if plans is not None else None))
+         return out
+ 
+-    def encode_video(self, source: str, keep=()) -> tuple[Path, int, int, list[float], str]:
++    def encode_video(self, source, keep=(), plan=None, cancel=None) -> tuple[Path, int, int, list[float], str]:
+         """-> (embeddings file - one SVE1 record per native frame group, in group order -, number of frame groups,
+         frame_seqlen, timestamps, content key).  `source`: what load() reads for a video: a local path, an http(s)
+         URL or a data: URL.  One VID request runs the reader's whole video session (probe, plan, decode, per-group
+         encode); the video's bytes are written once and the reader caches nothing across requests but the result."""
+-        data = self.load(source)
+-        key = hashlib.sha256(data).hexdigest()[:32]
+         with self.lock:
+             if self._ensure_dir() and self.alive():
+                 self.restart()              # #5755: same as encode(): a removed folder hides the files below from the reader
++            staging = self.dir / "enc_staging.vid"
++            key = self._video_stage(source, staging)[:32]
+             if key in self.vcache:
++                staging.unlink(missing_ok=True)
+                 self.vcache[key] = self.vcache.pop(key)
+                 return self.vcache[key]
+             if self.proc is None or self.proc.stdin is None:
++                staging.unlink(missing_ok=True)
+                 raise ValueError("the video reader is not running")
+             vid, out = self.dir / f"{key}.vid", self.dir / f"{key}.vidsve"
+-            vid.write_bytes(data)
++            staging.replace(vid)
+             try:
+                 self.proc.stdin.write(f"VID {vid.name} {out.name}\n")   # relative to the encoder's cwd (#480)
+                 self.proc.stdin.flush()
++                # A cancelled client must not wait out VISION_VIDEO_S on a silent reader: a watcher kills the reader
++                # when `cancel` fires; the readline below then fails and ClientGone is raised (review fix).
++                stop = threading.Event()
++                def _watch():
++                    while not stop.wait(0.5):
++                        if cancel is not None and cancel.is_set():
++                            try:
++                                self.proc.kill()
++                            except Exception:
++                                pass
++                            return
++                watcher = threading.Thread(target=_watch, daemon=True)
++                watcher.start()
+                 try:
+                     line = self._readline(VISION_VIDEO_S, "the video could not be read").strip()
+                 except RuntimeError as e:                 # silent for VISION_VIDEO_S: the encoder was ended (#1317)
+                     self.stopped = True
++                    if cancel is not None and cancel.is_set():
++                        raise ClientGone() from None
+                     raise ValueError(str(e)) from None
++                finally:
++                    stop.set()
+             finally:
+                 vid.unlink(missing_ok=True)
+             if not line.startswith("OK"):
+@@ -3859,18 +3914,26 @@ class Vision:
+                                                                       "the vision encoder stopped"))
+             words = line.split()
+             n_groups, grid_h, grid_w = int(words[1]), int(words[2]), int(words[3])
++            if plan is not None and (n_groups != plan["n_groups"] or grid_h != plan["grid_h"] or grid_w != plan["grid_w"]):
++                raise ValueError("the video reader's encode plan disagrees with its plan: "
++                                 f"{n_groups}x{grid_h}x{grid_w} vs {plan['n_groups']}x{plan['grid_h']}x{plan['grid_w']}")
+             meta = Path(str(out) + ".meta").read_text().splitlines()
+             timestamps = [float(x) for x in meta[1:]]
+             if len(timestamps) != n_groups:
+                 raise ValueError("the video reader's plan sidecar and its OK line disagree")
+             self.vcache[key] = (out, n_groups, grid_h * grid_w // 4, timestamps, key)
++            self.vcache_bytes = getattr(self, "vcache_bytes", 0) + out.stat().st_size
+             if not self.cache_batches:
+                 held = {str(p) for p in keep} | {str(out)}
+                 for old in list(self.vcache):                           # oldest first, but never one still in use
+-                    if len(self.vcache) <= 16:
++                    if len(self.vcache) <= 16 and self.vcache_bytes <= VIDEO_CACHE_MAX_BYTES:
+                         break
+                     if str(self.vcache[old][0]) not in held:
+                         vout, _, _, _, _ = self.vcache.pop(old)
++                        try:
++                            self.vcache_bytes -= vout.stat().st_size
++                        except OSError:
++                            pass
+                         vout.unlink(missing_ok=True)
+                         Path(str(vout) + ".meta").unlink(missing_ok=True)
+             return self.vcache[key]
+@@ -5254,6 +5317,19 @@ class Service:
+         has no such command: it answered "VRAM n" with its usage text ("expected: GEN <max_new> ..."), 0.2.15 release test."""
+         return "vram_elastic" in (getattr(self.engine, "info", None) or {})
+ 
++    def _vision_reader_up(self):
++        """The reader process up without asking the expert cache for VRAM (video planning runs before the vision
++        ""turn's resource borrow; review fix).  The borrow happens in _vision_up() once the plan is known."""
++        v = self.vision
++        if v.alive():
++            return
++        t0 = time.time()
++        try:
++            v.restart()
++        except Exception as e:
++            raise EngineDied(f"the image encoder failed to start: {e}") from e
++        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s for video planning", flush=True)
++
+     def _vision_up(self):
+         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
+         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
+@@ -5261,9 +5337,12 @@ class Service:
+         the encoder starts anyway, as a non-elastic one would.  A CPU reader (no "gpu" in the vision section) uses no VRAM:
+         it just starts, and the cache is not asked."""
+         v = self.vision
+-        if not getattr(v, "elastic", False) or v.alive():
++        if not getattr(v, "elastic", False) or (v.alive() and self.vision_held):
+             return
++        on_cpu = getattr(v, "on_cpu", False)
+         if getattr(v, "cpu_only", False):               # a CPU reader needs no VRAM, so the cache is not asked
++            if v.alive():
++                return
+             t0 = time.time()
+             try:
+                 v.restart()
+@@ -5273,30 +5352,31 @@ class Service:
+             return
+         if self.loaded() and not self._engine_has_vram_command():
+             self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+-        if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
+-            try:
+-                out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
+-                self.vision_held = True
+-                print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
+-                      f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
+-            except ValueError as e:
+-                self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
+-                note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
+-                self.vision_no_shrink_said = True
+-                self._vision_room_check(v, note)
+-        elif self.vision_no_shrink:
+-            self._vision_room_check(v, "")
++        if not self.vision_held:                          # a video request may already have started the reader: borrow once
++            if hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
++                try:
++                    out = self.engine.vram((self._engine_reserve() or 0) + v.elastic_mib)
++                    self.vision_held = True
++                    print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
++                          f"({out.get('expert_cache_mib')} of {out.get('expert_cache_full_mib')} MiB left)", flush=True)
++                except ValueError as e:
++                    self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
++                    note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
++                    self.vision_no_shrink_said = True
++                    self._vision_room_check(v, note)
++            elif self.vision_no_shrink:
++                self._vision_room_check(v, "")
+         if self.vision_held:
+             time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
+-        free0, t0 = self.free_vram_mib(), time.time()
+-        try:
+-            v.restart()
+-        except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+-            raise EngineDied(f"the image encoder failed to start: {e}") from e
+-        free1 = self.free_vram_mib()
+-        took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+-        on_cpu = getattr(v, "on_cpu", False)
+-        print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
++        if not v.alive():
++            free0, t0 = self.free_vram_mib(), time.time()
++            try:
++                v.restart()
++            except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
++                raise EngineDied(f"the image encoder failed to start: {e}") from e
++            free1 = self.free_vram_mib()
++            took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
++            print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+         if on_cpu and self.vision_held and hasattr(self.engine, "vram") and self.loaded():
+             # the CPU reader needs no VRAM: the cache takes back what it made room for
+             try:
+@@ -5342,6 +5422,25 @@ class Service:
+         finally:
+             self.fifo.release()
+ 
++    def _vision_release_now(self):
++        """The video turn's end: the encoder stops and the expert cache takes its VRAM back right away, not after
++        ""elastic_idle_s (review fix): the language model's prefill follows and must not find the vision weights and
++        ""work buffers still resident.  The caller holds self.fifo (prepare's vision turn), so no acquire here."""
++        v = self.vision
++        if not getattr(v, "elastic", False) or not (self.vision_held or v.alive()):
++            return
++        try:
++            v.unload()
++            back = ""
++            if self.vision_held and hasattr(self.engine, "vram") and self.loaded():
++                out = self.engine.vram(self._engine_reserve())
++                back = (f"; the expert cache took its VRAM back ({out.get('expert_cache_mib')} of "
++                        f"{out.get('expert_cache_full_mib')} MiB)")
++            print(f"[strata] images: the video is encoded; the image encoder stopped{back}", flush=True)
++            self.vision_held = False
++        except Exception as e:
++            print(f"[strata] images: stopping the image encoder after the video: {e}", flush=True)
++
+     def start_vision_idle(self):
+         v = self.vision
+         if not getattr(v, "elastic", False):
+@@ -6275,8 +6374,10 @@ class Service:
+                 start = self.tok.encode(VISION_START, parse_special=True)[0]
+                 vpad_id = self.tok.encode(VIDEO_PAD, parse_special=True)[0]
+                 vend_id = self.tok.encode(VISION_END, parse_special=True)[0]
+-                if videos or (images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images))):
+-                    self._vision_up()          # a video always needs the reader up (its plan comes from the reader)
++                if videos:
++                    self._vision_reader_up()   # the plan comes from the reader: it starts before any VRAM is borrowed
++                elif images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
++                    self._vision_up()
+                 if videos and not getattr(self.vision, "video", False):
+                     raise ValueError("the vision reader cannot read video: this strata-vision build has no FFmpeg "
+                                      "(STRATA_VIT_OWN_FFMPEG), or an older reader does not say \"vid\" in READY")
+@@ -6300,7 +6401,9 @@ class Service:
+                             raise ContextOverflow("request exceeds the context window: the video prompt would be "
+                                                   f"({projected} tokens) in the context ({ctx0}); requests are never "
+                                                   "truncated", prompt=projected, context=ctx0)
+-                        video_encoded = self.vision.encode_video_all(videos, cancel)
++                        self._vision_up()               # the plan and the context budget are known: borrow the VRAM now
++                        video_encoded = self.vision.encode_video_all(videos, cancel, plans=plans)
++                        self._vision_release_now()     # the LM prefill follows: give the vision VRAM back at once
+                 finally:
+                     self.last_image_at = time.time()
+                 # one <|image_pad|> per image -> one per image token; one <|video_pad|> per video -> one timestamped
+@@ -6310,14 +6413,12 @@ class Service:
+                 literal_img = self.tok.encode(IMAGE_PAD, parse_special=False)
+                 literal_vid = self.tok.encode(VIDEO_PAD, parse_special=False)
+                 out, ki, kv = [], 0, 0
+-                for j, t in enumerate(ids):
+-                    if t == pad and j > 0 and ids[j - 1] == start:
+-                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+-                        if ki == len(encoded):
+-                            raise ValueError("the prompt and its images do not match")
+-                        out += [pad] * encoded[ki][1]
+-                        ki += 1
+-                    elif t == vpad_id and j > 0 and ids[j - 1] == start and j + 1 < len(ids) and ids[j + 1] == vend_id:
++                j = 0
++                while j < len(ids):
++                    t = ids[j]
++                    if t == start and j + 2 < len(ids) and ids[j + 1] == vpad_id and ids[j + 2] == vend_id:
++                        # one native frame-group triple (start, video_pad, end) as the template wrote it: the group's
++                        # timestamped runs replace the whole triple, so no marker of the template is left behind
+                         if kv == len(video_encoded):
+                             raise ValueError("the prompt and its videos do not match")
+                         _vout, n_groups, fsl, timestamps, _vkey = video_encoded[kv]
+@@ -6325,12 +6426,21 @@ class Service:
+                             out += self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)
+                             out += [start] + [vpad_id] * fsl + [vend_id]
+                         kv += 1
++                        j += 3
++                        continue
++                    if t == pad and j > 0 and ids[j - 1] == start:
++                        # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
++                        if ki == len(encoded):
++                            raise ValueError("the prompt and its images do not match")
++                        out += [pad] * encoded[ki][1]
++                        ki += 1
+                     elif t == vpad_id:
+                         out += literal_vid
+                     elif t == pad:
+                         out += literal_img
+                     else:
+                         out.append(t)
++                    j += 1
+                 if ki != len(encoded) or kv != len(video_encoded):
+                     raise ValueError("the prompt and its media do not match")
+                 ids = out
+@@ -6430,9 +6540,14 @@ class Service:
+                         for p, off, sz in ordered:
+                             with open(p, "rb") as fh:
+                                 fh.seek(off)
++                                if fh.read(4) != b"SVE1":
++                                    raise ValueError(f"{p} is not an SVE1 embeddings file (its first record's magic is wrong)")
++                                fh.seek(off)                     # the magic check consumed 4 bytes: write the record whole
+                                 left = sz
+                                 while left:
+                                     chunk = fh.read(min(1 << 20, left))
++                                    if not chunk:
++                                        raise ValueError(f"{p} ended after {sz - left} of {sz} bytes (truncated)")
+                                     dst.write(chunk)
+                                     left -= len(chunk)
+         auto_prefix = False
+diff --git a/upstream/strata-v0.2.29/terminal/serve/test_video_input.py b/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
+index 5087bb0..3a47e0a 100644
+--- a/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
++++ b/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
+@@ -59,11 +59,11 @@ class VideoVision:
+             self.images.append(s)
+         return out
+ 
+-    def encode_video_all(self, sources, cancel=None):
++    def encode_video_all(self, sources, cancel=None, plans=None):
+         out = []
+         for i, s in enumerate(sources):
+             p = self.dir / f"vid{i}.vidsve"
+-            p.write_bytes(sve_records(2, 4, 8))
++            p.write_bytes(sve_records(2, 64, 8))        # the real reader writes frame_seqlen rows per record
+             out.append((p, 2, self.grid_h * self.grid_w // 4, [0.2833333333, 1.4166666667], f"vkey{i}"))
+             self.encoded_videos.append(s)
+         return out
+@@ -129,6 +129,11 @@ class VideoPrompt(unittest.TestCase):
+         self.assertEqual(ids[at0:at0 + len(first)], first)
+         at1 = runs[1][0] - 1 - len(second)
+         self.assertEqual(ids[at1:at1 + len(second)], second)
++        # the outer boundaries of the video's expansion: the template's own markers were consumed, not left behind
++        self.assertEqual(ids.count(start), 2)                    # exactly the two frame groups' vision_start
++        self.assertEqual(ids.count(vend), 2)                     # exactly the two frame groups' vision_end
++        self.assertNotEqual(ids[at0 - 1], start)                 # no stray marker before the first timestamp
++        self.assertGreater(ids.index(vend, runs[1][0]), runs[1][0])   # the last group's vision_end follows its run
+         self.assertEqual(self.vision.plans, ["clip.mp4"])           # planned before any encoding
+         self.assertEqual(self.vision.encoded_videos, ["clip.mp4"])
+ 
+@@ -201,4 +206,4 @@ class VideoFrontend(unittest.TestCase):
+ 
+ 
+ if __name__ == "__main__":
+-    unittest.main()
+\ No newline at end of file
++    unittest.main()
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp
+index 4fd5dd4..47d00fe 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp
+@@ -149,7 +149,12 @@ int own_reader_run(const OwnReaderOptions& o) {
+     }
+ #endif
+ #ifdef STRATA_VIT_OWN_FFMPEG
+-    std::printf("READY %d own vid\n", geo.out_dim);   // the third word names the reader, a fourth "vid" says it can read video (a server reads only the start: "READY")
++    // A fourth word "vid" says the reader can read video (a server reads only the start: "READY").  Video needs the
++    // model's two temporal patch weights: a single-tap tower cannot form a native frame group (encode_pair refuses it).
++    if (geo.patch_taps == 2)
++        std::printf("READY %d own vid\n", geo.out_dim);
++    else
++        std::printf("READY %d own\n", geo.out_dim);
+ #else
+     std::printf("READY %d own\n", geo.out_dim);
+ #endif
+@@ -209,7 +214,7 @@ int own_reader_run(const OwnReaderOptions& o) {
+             std::deque<PairMsg> queue;
+             std::mutex mq;
+             std::condition_variable cv_fill, cv_drain;
+-            bool consumer_gone = false;
++            bool consumer_gone = false, producer_done = false;
+             std::thread producer([&] {
+                 PreparedImage even;
+                 bool have_even = false;
+@@ -227,11 +232,12 @@ int own_reader_run(const OwnReaderOptions& o) {
+                 }, perr);
+                 std::unique_lock<std::mutex> lk(mq);
+                 if (!perr.empty()) queue.push_back({{}, {}, perr});
++                producer_done = true;
+                 cv_drain.notify_all();
+             });
+             const int gnx = plan.grid_w / geo.merge, gny = plan.grid_h / geo.merge;
+             FILE* f = std::fopen(out.c_str(), "wb");
+-            if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; } cv_drain.notify_all(); producer.join(); continue; }
++            if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; } cv_fill.notify_all(); cv_drain.notify_all(); producer.join(); continue; }
+             bool ok = true;
+             std::vector<float> rows;
+             int produced = 0;
+@@ -239,7 +245,8 @@ int own_reader_run(const OwnReaderOptions& o) {
+                 PairMsg msg;
+                 {
+                     std::unique_lock<std::mutex> lk(mq);
+-                    cv_drain.wait(lk, [&] { return !queue.empty(); });
++                    cv_drain.wait(lk, [&] { return !queue.empty() || producer_done; });
++                    if (queue.empty()) { ok = false; err = "the video stream ended after " + std::to_string(produced) + " of " + std::to_string(plan.n_groups) + " frame groups"; break; }
+                     msg = std::move(queue.front());
+                     queue.pop_front();
+                     cv_fill.notify_one();
+@@ -248,20 +255,22 @@ int own_reader_run(const OwnReaderOptions& o) {
+                 int nx = 0, ny = 0;
+                 err.clear();
+                 if (!encode_pair(msg.a, msg.b, rows, nx, ny, err)) { ok = false; break; }
++                if (nx != gnx || ny != gny) { ok = false; err = "the encoder's grid (" + std::to_string(nx) + "x" + std::to_string(ny) + ") is not the plan's (" + std::to_string(gnx) + "x" + std::to_string(gny) + ")"; break; }
+                 const int32_t hdr[5] = {0x31455653, plan.frame_seqlen, gnx, gny, geo.out_dim};
+                 if (std::fwrite(hdr, sizeof hdr, 1, f) != 1 || std::fwrite(rows.data(), sizeof(float) * (size_t) geo.out_dim, (size_t) plan.frame_seqlen, f) != (size_t) plan.frame_seqlen) { ok = false; break; }
+                 ++produced;
+             }
+             std::fclose(f);
+             { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; }
++            cv_fill.notify_all();
+             cv_drain.notify_all();
+             producer.join();
+             if (produced < plan.n_groups && ok) { ok = false; err = "the video stream ended after " + std::to_string(produced) + " of " + std::to_string(plan.n_groups) + " frame groups"; }
+-            if (!ok) { std::printf("ERR the video encoding failed (%s)\n", err.empty() ? "short write" : err.c_str()); std::fflush(stdout); continue; }
++            if (!ok) { std::remove(out.c_str()); std::printf("ERR the video encoding failed (%s)\n", err.empty() ? "short write" : err.c_str()); std::fflush(stdout); continue; }
+             // the sidecar the server reads to build the prompt: the plan's numbers, then one timestamp per frame group (seconds)
+             {
+                 FILE* mf = std::fopen((out + ".meta").c_str(), "wb");
+-                if (!mf) { std::printf("ERR cannot write %s.meta\n", out.c_str()); std::fflush(stdout); continue; }
++                if (!mf) { std::remove(out.c_str()); std::printf("ERR cannot write %s.meta\n", out.c_str()); std::fflush(stdout); continue; }
+                 std::fprintf(mf, "VIDMETA %d %d %d %d %.6f %.6f\n", plan.nf_padded, plan.grid_t, plan.grid_h, plan.grid_w, probe.src_fps, o.video_fps);
+                 for (double s : plan.group_seconds) std::fprintf(mf, "%.6f\n", s);
+                 std::fclose(mf);
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp
+index bee64e6..e04e4d3 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp
+@@ -191,7 +191,12 @@ int main() {
+     CHECK(rows_1tap.size() == rows_static.size());
+     CHECK(max_abs_diff(rows_1tap, rows_1tap) == 0.0);   // self, just to prove the vector is filled
+ 
++    // 5. a taps == 1 tower refuses a frame group: the pair GEMM needs the second temporal weight
++    std::vector<float> rows_pair1;
++    CHECK(!r3.encode_pair(A, B, 1, rows_pair1, nx, ny, err));
++    CHECK(err.find("temporal") != std::string::npos);
++
+     std::remove(p1.c_str()); std::remove(p2.c_str()); std::remove(p3.c_str());
+     std::printf("%s\n", g_fail ? "FAILURES" : "all checks passed");
+     return g_fail ? 1 : 0;
+-}
+\ No newline at end of file
++}
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp
+index 7f29aa1..bb9a841 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp
+@@ -11,6 +11,7 @@ extern "C" {
+ #include <libavformat/avformat.h>
+ #include <libavcodec/avcodec.h>
+ #include <libavutil/opt.h>
++#include <libavutil/display.h>
+ #include <libavutil/rational.h>
+ #include <libswscale/swscale.h>
+ }
+@@ -170,7 +171,13 @@ struct Ffmpeg {
+ 
+ // the rotation a stream asks for, in clockwise degrees (0, 90, 180, 270), from the display matrix
+ int stream_rotation(AVStream* s) {
++#if LIBAVCODEC_VERSION_MAJOR >= 62   // FFmpeg 8 removed av_stream_get_side_data: the codec parameters carry the side data
++    const uint8_t* m = nullptr;
++    for (int i = 0; i < s->codecpar->nb_coded_side_data; ++i)
++        if (s->codecpar->coded_side_data[i].type == AV_PKT_DATA_DISPLAYMATRIX) { m = s->codecpar->coded_side_data[i].data; break; }
++#else
+     uint8_t* m = av_stream_get_side_data(s, AV_PKT_DATA_DISPLAYMATRIX, nullptr);
++#endif
+     if (!m) return 0;
+     const double rot = -av_display_rotation_get((const int32_t*) m);   // av_display_rotation_get is counter-clockwise
+     int deg = (int) std::llround(rot);
+@@ -270,12 +277,14 @@ bool video_decode_sampled(const std::string& path, const VideoProbe& probe, cons
+     const int total = probe.total_frames;
+     std::vector<uint8_t> want((size_t) total + 1, 0);
+     for (int i : plan.indices) want[i] = 1;
+-    SwsContext* sws = sws_getContext(f.dec->width, f.dec->height, f.dec->pix_fmt, f.dec->width, f.dec->height, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
++    int sw_w = f.dec->width, sw_h = f.dec->height;
++    AVPixelFormat sw_fmt = f.dec->pix_fmt;
++    SwsContext* sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
+     if (!sws) {
+         err = "sws could not start for " + path;
+         return false;
+     }
+-    std::vector<uint8_t> rgb((size_t) f.dec->width * f.dec->height * 3);
++    std::vector<uint8_t> rgb((size_t) sw_w * sw_h * 3);
+     std::vector<ImageU8> frames;
+     frames.reserve(plan.nf);
+     int got = 0;
+@@ -301,6 +310,13 @@ bool video_decode_sampled(const std::string& path, const VideoProbe& probe, cons
+         while (got < plan.nf && avcodec_receive_frame(f.dec, f.frame) == 0) {
+             const int fi = frame_no++;   // presentation order: the index is the position
+             if (fi < total && want[fi]) {
++                if (f.dec->width != sw_w || f.dec->height != sw_h || f.dec->pix_fmt != sw_fmt) {   // a stream that changes size or pixel format mid-way (VFR, concatenated segments)
++                    sws_freeContext(sws);
++                    sw_w = f.dec->width; sw_h = f.dec->height; sw_fmt = f.dec->pix_fmt;
++                    sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
++                    rgb.assign((size_t) sw_w * sw_h * 3, 0);
++                    if (!sws) { err = "sws could not restart for " + path + " (the video changed format mid-way)"; got = plan.nf; break; }
++                }
+                 uint8_t* out_ptrs[4] = {rgb.data(), nullptr, nullptr, nullptr};
+                 int out_linesize[4] = {f.dec->width * 3, 0, 0, 0};
+                 sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.dec->height, out_ptrs, out_linesize);
+@@ -351,12 +367,14 @@ bool video_decode_streamed(const std::string& path, const VideoProbe& probe, con
+     const int total = probe.total_frames;
+     std::vector<uint8_t> want((size_t) total + 1, 0);
+     for (int i : plan.indices) want[i] = 1;
+-    SwsContext* sws = sws_getContext(f.dec->width, f.dec->height, f.dec->pix_fmt, f.dec->width, f.dec->height, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
++    int sw_w = f.dec->width, sw_h = f.dec->height;
++    AVPixelFormat sw_fmt = f.dec->pix_fmt;
++    SwsContext* sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
+     if (!sws) {
+         err = "sws could not start for " + path;
+         return false;
+     }
+-    std::vector<uint8_t> rgb((size_t) f.dec->width * f.dec->height * 3);
++    std::vector<uint8_t> rgb((size_t) sw_w * sw_h * 3);
+     ImageU8 frames;                       // only the last sampled frame matters here: the temporal pad repeats it
+     PreparedImage prep;
+     int got = 0;
+@@ -379,6 +397,13 @@ bool video_decode_streamed(const std::string& path, const VideoProbe& probe, con
+         while (got < plan.nf && avcodec_receive_frame(f.dec, f.frame) == 0) {
+             const int fi = frame_no++;   // presentation order: the index is the position
+             if (fi < total && want[fi]) {
++                if (f.dec->width != sw_w || f.dec->height != sw_h || f.dec->pix_fmt != sw_fmt) {   // a stream that changes size or pixel format mid-way (VFR, concatenated segments)
++                    sws_freeContext(sws);
++                    sw_w = f.dec->width; sw_h = f.dec->height; sw_fmt = f.dec->pix_fmt;
++                    sws = sws_getContext(sw_w, sw_h, sw_fmt, sw_w, sw_h, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
++                    rgb.assign((size_t) sw_w * sw_h * 3, 0);
++                    if (!sws) { err = "sws could not restart for " + path + " (the video changed format mid-way)"; got = plan.nf; break; }
++                }
+                 uint8_t* out_ptrs[4] = {rgb.data(), nullptr, nullptr, nullptr};
+                 int out_linesize[4] = {f.dec->width * 3, 0, 0, 0};
+                 sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.dec->height, out_ptrs, out_linesize);
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp
+index 3b29b65..1a8811d 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp
+@@ -212,6 +212,7 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
+ }
+ 
+ bool VitCpu::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    if (impl_->g.patch_taps != 2) { err = "this mmproj has one temporal patch weight (v.patch_embd.weight.1 is missing); a native video frame group needs two"; return false; }
+     return encode_run(img0, &img1, threads, rows, nx, ny, err);
+ }
+ 
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
+index 7da3472..3bc1632 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
+@@ -34,6 +34,15 @@
+ #define cudaMemcpy hipMemcpy
+ #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
+ #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
++#define cudaMemcpyAsync hipMemcpyAsync
++#define cudaStream_t hipStream_t
++#define cudaStreamCreateWithFlags hipStreamCreateWithFlags
++#define cudaStreamSynchronize hipStreamSynchronize
++#define cudaStreamDestroy hipStreamDestroy
++#define cudaStreamBlockingSync hipStreamBlockingSync
++#define cudaHostAlloc hipHostAlloc
++#define cudaFreeHost hipFreeHost
++#define cudaHostAllocDefault hipHostAllocDefault
+ #define cudaMemset hipMemset
+ #define cudaGetLastError hipGetLastError
+ #define cudaDeviceSynchronize hipDeviceSynchronize
+@@ -660,6 +669,13 @@ struct VitGpuImpl {
+     size_t y16_elems = 0, pv16_elems = 0;
+ #endif
+ 
++    // Pinned staging for the frame-group path (review fix): the patch matrix and the output rows live in host-pinned
++    // memory and move on their own blocking stream, so the copies use the DMA engine and the buffers are reused
++    // across groups; the stream is destroyed with the impl.
++    void* h_pin_pm = nullptr; size_t h_pin_pm_bytes = 0;
++    void* h_pin_rows = nullptr; size_t h_pin_rows_bytes = 0;
++    cudaStream_t pin_stream = nullptr;
++
+     // C = alpha * op(A) * op(B), batched, column-major as the BLAS wants it
+     bool bgemm(bool ta, bool tb, int m, int n, int k, const void* A, cudaDataType_t at, int lda, long long sa, const void* B, cudaDataType_t bt, int ldb,
+                long long sb, void* C, cudaDataType_t ct, int ldc, long long sc, int batch, std::string& err) {
+@@ -692,6 +708,9 @@ struct VitGpuImpl {
+         lt_close();
+ #endif
+         for (void* p : allocs) (void) cudaFree(p);
++        if (h_pin_pm) (void) cudaFreeHost(h_pin_pm);
++        if (h_pin_rows) (void) cudaFreeHost(h_pin_rows);
++        if (pin_stream) (void) cudaStreamDestroy(pin_stream);
+         if (blas) cublasDestroy(blas);
+     }
+     template <class T> bool alloc(T*& p, size_t n, std::string& err, bool weight) {
+@@ -704,6 +723,18 @@ struct VitGpuImpl {
+         if (!weight) work_bytes += n * sizeof(T);
+         return true;
+     }
++    // A host-pinned float buffer of at least n floats, grown on demand and kept for the next encode (pinned memory
++    // lets cudaMemcpyAsync use the DMA engine; the destructor frees it).
++    bool pin_alloc(void*& p, size_t& cap, size_t n, std::string& err) {
++        if (cap >= n) return true;
++        if (p) (void) cudaFreeHost(p);
++        void* q = nullptr;
++        const cudaError_t e = cudaHostAlloc(&q, n * sizeof(float), cudaHostAllocDefault);
++        if (e != cudaSuccess) { err = std::string("pinned memory: ") + cudaGetErrorString(e); (void) cudaGetLastError(); return false; }
++        p = q;
++        cap = n;
++        return true;
++    }
+     bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
+         const GgufTensorInfo* t = gg.tensor(name);
+         if (!t) { err = "the mmproj file lacks the tensor " + name; return false; }
+@@ -1063,6 +1094,7 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
+ }
+ 
+ bool VitGpu::encode_pair(const PreparedImage& img0, const PreparedImage& img1, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    if (impl_->g.patch_taps != 2) { err = "this mmproj has one temporal patch weight (v.patch_embd.weight.1 is missing); a native video frame group needs two"; return false; }
+     return impl_->encode_run(img0, &img1, rows, nx, ny, err);
+ }
+ 
+@@ -1101,7 +1133,10 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
+     const int K0 = 3 * P * P;
+     const int K = img2 ? 2 * K0 : K0;   // the pair GEMM's column count: the two temporal taps side by side
+     {   // the patch matrix [N][K], channel-major per patch (a frame group's features are [c][tap][ky][kx]), tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
+-        std::vector<float> pm((size_t) N * K);
++        const size_t pm_need = (size_t) N * K;
++        void* pmv = nullptr;
++        if (!m.pin_alloc(pmv, m.h_pin_pm_bytes, pm_need, err)) return false;
++        float* pm = (float*) pmv;
+         const size_t plane = (size_t) img.w * img.h;
+         const size_t K1 = (size_t) P * P;
+         for (int t = 0; t < N; ++t) {
+@@ -1120,7 +1155,16 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
+                     }
+             }
+         }
+-        if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
++        // The copy runs on the pinned stream: the DMA engine moves the group's patches, and the sync here keeps this
++        // group's kernels (default stream) ordered after it; the pinned buffer is reused by the next group.
++        if (!m.pin_stream) {
++            cudaStream_t s = nullptr;
++            if (cudaStreamCreateWithFlags(&s, cudaStreamBlockingSync) == cudaSuccess) m.pin_stream = s;
++        }
++        if (m.pin_stream) {
++            if (cudaMemcpyAsync(m.d_ctx, pm, pm_need * 4, cudaMemcpyHostToDevice, m.pin_stream) != cudaSuccess) { err = "GPU copy failed"; return false; }
++            if (cudaStreamSynchronize(m.pin_stream) != cudaSuccess) { err = "GPU copy failed"; return false; }
++        } else if (cudaMemcpy(m.d_ctx, pm, pm_need * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+     }
+     stage(0);
+     // patch embedding (float32 GEMM), then bias + position.  A frame group's GEMM meets the interleaved pair weight; bias and
+@@ -1220,7 +1264,16 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
+     if (!sync_err("the projector")) return false;
+     stage(6);
+     rows.resize((size_t) M * g.out_dim);
+-    if (cudaMemcpy(rows.data(), m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
++    // The rows land in pinned memory and move back on the pinned stream; the sync before the assign keeps the result
++    // ordered, and the pinned buffer is reused by the next group.
++    void* rowsv = nullptr;
++    if (!m.pin_alloc(rowsv, m.h_pin_rows_bytes, rows.size(), err)) return false;
++    float* rows_p = (float*) rowsv;
++    if (m.pin_stream) {
++        if (cudaMemcpyAsync(rows_p, m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost, m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
++        if (cudaStreamSynchronize(m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
++    } else if (cudaMemcpy(rows_p, m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
++    rows.assign(rows_p, rows_p + rows.size());
+     stage(7);
+     if (prof)
+         std::fprintf(stderr, "vit-prof N=%d: patch-matrix %.2f, patch-embed %.2f, ln+qkv %.2f, attention %.2f (S product %.2f, softmax %.2f), o-proj %.2f, ffn %.2f, merger %.2f, copy-out %.2f ms\n", N, pt[0], pt[1], pt[2],
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp
+index 73e7694..075dd53 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp
+@@ -226,6 +226,7 @@ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& r
+ }
+ 
+ bool VitRef::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
++    if (g_.patch_taps != 2) { err = "this mmproj has one temporal patch weight (v.patch_embd.weight.1 is missing); a native video frame group needs two"; return false; }
+     return encode_run(img0, &img1, threads, rows, nx, ny, err);
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

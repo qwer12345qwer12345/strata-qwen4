@@ -71,10 +71,19 @@ endif()
 
 set(STB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/third_party/stb" CACHE PATH "stb_image.h (third_party/stb)")
 
-add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp vit_ref.cpp own_reader.cpp
+add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp vit_ref.cpp own_reader.cpp video_prep.cpp
             vit_cpu.cpp cpu_ops.cpp cpu_kernels_scalar.cpp cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp cpu_kernels_avx512.cpp cpu_kernels_neon.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(strata_vit_own PUBLIC Threads::Threads)
+# native video input: FFmpeg (libavformat / libavcodec / libswscale) for probing and decoding.  Off by default: the planning maths
+# stays built and testable without it, and a build without it refuses video requests with a clear error.
+option(STRATA_VIT_OWN_FFMPEG "native video input in the own tower (FFmpeg)" OFF)
+if(STRATA_VIT_OWN_FFMPEG)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
+  target_link_libraries(strata_vit_own PUBLIC PkgConfig::FFMPEG)
+  target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_OWN_FFMPEG)
+endif()
 # the resize weights are double expressions whose last bit can decide a fixed-point rounding: no float contraction in this file
 if(MSVC)
   set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
@@ -179,6 +188,12 @@ add_executable(strata-vision-own-cpu-test test_cpu_kernels.cpp)
 target_link_libraries(strata-vision-own-cpu-test PRIVATE strata_vit_own)
 add_executable(strata-vision-own-prep-check test_image_prep.cpp)
 target_link_libraries(strata-vision-own-prep-check PRIVATE strata_vit_own)
+# the native video planning against the pinned official processor's golden fixtures (argv[1]: plan_fixture.txt)
+add_executable(strata-vision-own-video-test test_video_prep.cpp)
+target_link_libraries(strata-vision-own-video-test PRIVATE strata_vit_own)
+# the native temporal patch against the folded still weights, on a synthetic tower (VitRef oracle)
+add_executable(strata-vision-own-video-pair-test test_video_pair.cpp)
+target_link_libraries(strata-vision-own-video-pair-test PRIVATE strata_vit_own)
 add_executable(strata-vision-own-compare compare_sve.cpp)
 # the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
 add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)
@@ -188,5 +203,5 @@ else()
   target_compile_options(strata-vision-own-resize-vectors PRIVATE /fp:precise)
 endif()
 if(NOT STRATA_VIT_OWN_STANDALONE)
-  set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-compare strata-vision-own-resize-vectors PROPERTIES EXCLUDE_FROM_ALL ON)
+  set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-video-test strata-vision-own-video-pair-test strata-vision-own-compare strata-vision-own-resize-vectors PROPERTIES EXCLUDE_FROM_ALL ON)
 endif()

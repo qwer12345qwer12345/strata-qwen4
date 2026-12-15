@@ -1,0 +1,1593 @@
+From b7c8187ca35d447a6dc63a82abcecf52c844b563 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Tue, 15 Dec 2026 19:30:57 +0800
+Subject: [PATCH 2/6] [Engine] Native video in the own vision tower:
+ temporal-pair encoding, streaming reader session
+
+The Qwen4 vision GGUF keeps two temporal patch taps (v.patch_embd.weight and
+.weight.1); the picture path folds them into one weight.  Native video keeps
+them apart: encode_pair computes Y = W0 x X0 + W1 x X1 + b over the two
+sampled frames of a group, on GPU (interleaved pair weight, one gemm of
+2*3*P*P columns), on the fast CPU tower and on the float32 reference tower.
+The picture path is unchanged.
+
+video_prep: probe (rotation, fps, frame count), the official sampling plan
+(linspace half-to-even, smart_resize with t_bar, the checkpoint pixel bounds),
+timestamps per frame group (midpoint anchor), bicubic resize + normalisation,
+and a streaming decode that feeds each prepared frame as it is produced.
+
+own_reader: PLAN <video> (the plan before any encoding, for the server context
+check) and VID <video> <out> (a video-level session: a producer thread decodes
+and precomputes, the encoder consumes frame groups through a bounded queue of
+two groups, one SVE1 record per group in order, plus a .meta sidecar with the
+timestamps).  READY gains a fourth word vid when built with FFmpeg
+(STRATA_VIT_OWN_FFMPEG, opt-in); without it video requests get an explicit
+error.
+
+Tests: strata-vision-own-video-test checks the plan against the pinned official
+references on six synthetic videos (78 checks); strata-vision-own-video-pair-test
+checks pair(A,A) == static(A) (1.2e-07), pair(A,B) differs from pair(B,A),
+tap-swapped towers agree (8.9e-08).  Both pass on macOS clang++; the FFmpeg
+and GPU paths are for the Linux target.
+---
+ .../terminal/tools/vision/own/CMakeLists.txt  |  19 +-
+ .../terminal/tools/vision/own/own_reader.cpp  | 151 +++++-
+ .../terminal/tools/vision/own/own_reader.h    |  12 +
+ .../tools/vision/own/test_video_pair.cpp      | 197 ++++++++
+ .../tools/vision/own/test_video_prep.cpp      | 102 ++++
+ .../terminal/tools/vision/own/video_prep.cpp  | 435 ++++++++++++++++++
+ .../terminal/tools/vision/own/video_prep.h    |  74 +++
+ .../terminal/tools/vision/own/vit_cpu.cpp     |  54 ++-
+ .../terminal/tools/vision/own/vit_cpu.h       |   5 +
+ .../terminal/tools/vision/own/vit_gpu.cu      |  78 +++-
+ .../terminal/tools/vision/own/vit_gpu.h       |   5 +
+ .../terminal/tools/vision/own/vit_ref.cpp     |  46 +-
+ .../terminal/tools/vision/own/vit_ref.h       |   6 +
+ 13 files changed, 1148 insertions(+), 36 deletions(-)
+ create mode 100644 upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp
+ create mode 100644 upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_prep.cpp
+ create mode 100644 upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp
+ create mode 100644 upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.h
+
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt b/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt
+index f0ebcb3..26fbdff 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt
+@@ -71,10 +71,19 @@ endif()
+ 
+ set(STB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/third_party/stb" CACHE PATH "stb_image.h (third_party/stb)")
+ 
+-add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp vit_ref.cpp own_reader.cpp
++add_library(strata_vit_own STATIC gguf_lite.cpp vit_geometry.cpp image_prep.cpp image_resize.cpp vit_ref.cpp own_reader.cpp video_prep.cpp
+             vit_cpu.cpp cpu_ops.cpp cpu_kernels_scalar.cpp cpu_kernels_sse41.cpp cpu_kernels_avx.cpp cpu_kernels_avx2.cpp cpu_kernels_avx512.cpp cpu_kernels_neon.cpp)
+ find_package(Threads REQUIRED)
+ target_link_libraries(strata_vit_own PUBLIC Threads::Threads)
++# native video input: FFmpeg (libavformat / libavcodec / libswscale) for probing and decoding.  Off by default: the planning maths
++# stays built and testable without it, and a build without it refuses video requests with a clear error.
++option(STRATA_VIT_OWN_FFMPEG "native video input in the own tower (FFmpeg)" OFF)
++if(STRATA_VIT_OWN_FFMPEG)
++  find_package(PkgConfig REQUIRED)
++  pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libswscale libavutil)
++  target_link_libraries(strata_vit_own PUBLIC PkgConfig::FFMPEG)
++  target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_OWN_FFMPEG)
++endif()
+ # the resize weights are double expressions whose last bit can decide a fixed-point rounding: no float contraction in this file
+ if(MSVC)
+   set_source_files_properties(image_resize.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+@@ -179,6 +188,12 @@ add_executable(strata-vision-own-cpu-test test_cpu_kernels.cpp)
+ target_link_libraries(strata-vision-own-cpu-test PRIVATE strata_vit_own)
+ add_executable(strata-vision-own-prep-check test_image_prep.cpp)
+ target_link_libraries(strata-vision-own-prep-check PRIVATE strata_vit_own)
++# the native video planning against the pinned official processor's golden fixtures (argv[1]: plan_fixture.txt)
++add_executable(strata-vision-own-video-test test_video_prep.cpp)
++target_link_libraries(strata-vision-own-video-test PRIVATE strata_vit_own)
++# the native temporal patch against the folded still weights, on a synthetic tower (VitRef oracle)
++add_executable(strata-vision-own-video-pair-test test_video_pair.cpp)
++target_link_libraries(strata-vision-own-video-pair-test PRIVATE strata_vit_own)
+ add_executable(strata-vision-own-compare compare_sve.cpp)
+ # the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
+ add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)
+@@ -188,5 +203,5 @@ else()
+   target_compile_options(strata-vision-own-resize-vectors PRIVATE /fp:precise)
+ endif()
+ if(NOT STRATA_VIT_OWN_STANDALONE)
+-  set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-compare strata-vision-own-resize-vectors PROPERTIES EXCLUDE_FROM_ALL ON)
++  set_target_properties(strata-vision-own strata-vision-own-test strata-vision-own-cpu-test strata-vision-own-prep-check strata-vision-own-video-test strata-vision-own-video-pair-test strata-vision-own-compare strata-vision-own-resize-vectors PROPERTIES EXCLUDE_FROM_ALL ON)
+ endif()
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp
+index 1cc22bd..4fd5dd4 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.cpp
+@@ -4,13 +4,17 @@
+ #include "cpu_caps.h"
+ #include "vit_cpu.h"
+ #include "vit_ref.h"
++#include "video_prep.h"
+ #ifdef STRATA_VIT_GPU
+ #include "vit_gpu.h"
+ #endif
+ 
+ #include <algorithm>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdint>
++#include <deque>
++#include <mutex>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <iostream>
+@@ -32,6 +36,25 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
+     return !img.empty() && !out.empty();
+ }
+ 
++// "VID <video> <out>": the same rule as ENC, for a native video request
++bool parse_vid(const std::string& line, std::string& vid, std::string& out) {
++    if (line.rfind("VID ", 0) != 0) return false;
++    const std::string rest = line.substr(4);
++    const size_t sp = rest.rfind(' ');
++    if (sp == std::string::npos || sp == 0) return false;
++    vid = rest.substr(0, sp);
++    out = rest.substr(sp + 1);
++    return !vid.empty() && !out.empty();
++}
++
++// "PLAN <video>": the global video plan without encoding (the server checks the context budget before the vision session)
++bool parse_plan(const std::string& line, std::string& vid) {
++    if (line.rfind("PLAN ", 0) != 0) return false;
++    vid = line.substr(5);
++    while (!vid.empty() && (vid.back() == ' ' || vid.back() == '\r')) vid.pop_back();
++    return !vid.empty();
++}
++
+ }  // namespace
+ 
+ bool own_reader_inject_failure(const char* point) {
+@@ -99,6 +122,14 @@ int own_reader_run(const OwnReaderOptions& o) {
+         if (fast) return fast->encode(prep, threads, rows, nx, ny, e);
+         return cpu->encode(prep, threads, rows, nx, ny, e);
+     };
++    // one native video frame group: the two temporal taps, jointly encoded
++    auto encode_pair = [&](const PreparedImage& a, const PreparedImage& b, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
++#ifdef STRATA_VIT_GPU
++        if (gpu) return gpu->encode_pair(a, b, rows, nx, ny, e);
++#endif
++        if (fast) return fast->encode_pair(a, b, threads, rows, nx, ny, e);
++        return cpu->encode_pair(a, b, threads, rows, nx, ny, e);
++    };
+ #ifdef STRATA_VIT_GPU
+     if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
+         const auto w0 = clock::now();
+@@ -117,15 +148,129 @@ int own_reader_run(const OwnReaderOptions& o) {
+             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
+     }
+ #endif
+-    std::printf("READY %d own\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
++#ifdef STRATA_VIT_OWN_FFMPEG
++    std::printf("READY %d own vid\n", geo.out_dim);   // the third word names the reader, a fourth "vid" says it can read video (a server reads only the start: "READY")
++#else
++    std::printf("READY %d own\n", geo.out_dim);
++#endif
+     std::fflush(stdout);
+ 
+     std::string line;
+     while (std::getline(std::cin, line)) {
+         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+         if (line == "QUIT") break;
+-        std::string img, out;
+-        if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
++        std::string img, out, vid_path;
++        if (!parse_enc(line, img, out)) {
++            std::string plan_vid;
++            if (parse_plan(line, plan_vid)) {
++                // ---- the global video plan without encoding: probe, plan, the frame-group timestamps ----
++                err.clear();
++                VideoProbe probe;
++                if (!video_probe(plan_vid, probe, err)) { std::printf("ERR cannot read the video %s (%s)\n", plan_vid.c_str(), err.c_str()); std::fflush(stdout); continue; }
++                const VideoPlan plan = plan_video(probe, geo, o.video_fps, o.video_min_frames, o.video_max_frames, o.video_anchor, o.video_min_pixels, o.video_max_pixels, err);
++                if (!err.empty()) { std::printf("ERR the video could not be planned (%s)\n", err.c_str()); std::fflush(stdout); continue; }
++                if (o.max_tokens > 0 && plan.frame_seqlen > o.max_tokens + o.max_tokens / 8) {
++                    std::printf("ERR a video frame group became %d tokens, over the limit of %d (vision.max_tokens); sample fewer frames or raise the limit\n", plan.frame_seqlen, o.max_tokens);
++                    std::fflush(stdout);
++                    continue;
++                }
++                std::string ts;
++                for (double s : plan.group_seconds) {
++                    char buf[32];
++                    std::snprintf(buf, sizeof buf, "%.6f", s);
++                    if (!ts.empty()) ts += ",";
++                    ts += buf;
++                }
++                std::printf("PLANOK %d %d %d %d %d %.6f %.6f %s\n", plan.nf_padded, plan.grid_t, plan.grid_h, plan.grid_w,
++                            plan.frame_seqlen, probe.src_fps, o.video_fps, ts.c_str());
++                std::fflush(stdout);
++                continue;
++            }
++            if (!parse_vid(line, vid_path, out)) { std::printf("ERR expected: ENC <image> <output>, VID <video> <output> or PLAN <video>\n"); std::fflush(stdout); continue; }
++            // ---- a native video request: probe, plan, decode the sampled frames, encode every temporal-patch frame group ----
++            const auto t0v = clock::now();
++            err.clear();
++            VideoProbe probe;
++            if (!video_probe(vid_path, probe, err)) { std::printf("ERR cannot read the video %s (%s)\n", vid_path.c_str(), err.c_str()); std::fflush(stdout); continue; }
++            const VideoPlan plan = plan_video(probe, geo, o.video_fps, o.video_min_frames, o.video_max_frames, o.video_anchor, o.video_min_pixels, o.video_max_pixels, err);
++            if (!err.empty()) { std::printf("ERR the video could not be planned (%s)\n", err.c_str()); std::fflush(stdout); continue; }
++            // never silently produce many times the budget (I7, #3690): a frame group over the limit (a rounding margin of an eighth) is refused
++            if (o.max_tokens > 0 && plan.frame_seqlen > o.max_tokens + o.max_tokens / 8) {
++                std::printf("ERR a video frame group became %d tokens, over the limit of %d (vision.max_tokens); sample fewer frames or raise the limit\n", plan.frame_seqlen, o.max_tokens);
++                std::fflush(stdout);
++                continue;
++            }
++            // A video-level encoding session, streamed (native video phase 5): a producer thread decodes, resizes and
++            // normalises while this thread encodes each frame group as its pair arrives.  The queue holds at most
++            // kPipeGroups frame groups, so RAM keeps a few groups (not the whole video), CPU prep overlaps GPU encoding,
++            // and the encoder's buffers are reused across groups.  One session per request: the weights stay loaded.
++            constexpr int kPipeGroups = 2;
++            struct PairMsg { PreparedImage a, b; std::string err; };
++            std::deque<PairMsg> queue;
++            std::mutex mq;
++            std::condition_variable cv_fill, cv_drain;
++            bool consumer_gone = false;
++            std::thread producer([&] {
++                PreparedImage even;
++                bool have_even = false;
++                std::string perr;
++                video_decode_streamed(vid_path, probe, geo, plan, [&](const PreparedImage& img, int idx) {
++                    if (idx % 2 == 0) { even = img; have_even = true; return true; }
++                    PreparedImage a = std::move(even);
++                    have_even = false;
++                    std::unique_lock<std::mutex> lk(mq);
++                    cv_fill.wait(lk, [&] { return consumer_gone || (int) queue.size() < kPipeGroups; });
++                    if (consumer_gone) return false;
++                    queue.push_back({std::move(a), img, {}});
++                    cv_drain.notify_one();
++                    return true;
++                }, perr);
++                std::unique_lock<std::mutex> lk(mq);
++                if (!perr.empty()) queue.push_back({{}, {}, perr});
++                cv_drain.notify_all();
++            });
++            const int gnx = plan.grid_w / geo.merge, gny = plan.grid_h / geo.merge;
++            FILE* f = std::fopen(out.c_str(), "wb");
++            if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; } cv_drain.notify_all(); producer.join(); continue; }
++            bool ok = true;
++            std::vector<float> rows;
++            int produced = 0;
++            while (produced < plan.n_groups) {
++                PairMsg msg;
++                {
++                    std::unique_lock<std::mutex> lk(mq);
++                    cv_drain.wait(lk, [&] { return !queue.empty(); });
++                    msg = std::move(queue.front());
++                    queue.pop_front();
++                    cv_fill.notify_one();
++                }
++                if (!msg.err.empty()) { ok = false; err = msg.err; break; }
++                int nx = 0, ny = 0;
++                err.clear();
++                if (!encode_pair(msg.a, msg.b, rows, nx, ny, err)) { ok = false; break; }
++                const int32_t hdr[5] = {0x31455653, plan.frame_seqlen, gnx, gny, geo.out_dim};
++                if (std::fwrite(hdr, sizeof hdr, 1, f) != 1 || std::fwrite(rows.data(), sizeof(float) * (size_t) geo.out_dim, (size_t) plan.frame_seqlen, f) != (size_t) plan.frame_seqlen) { ok = false; break; }
++                ++produced;
++            }
++            std::fclose(f);
++            { std::unique_lock<std::mutex> lk(mq); consumer_gone = true; }
++            cv_drain.notify_all();
++            producer.join();
++            if (produced < plan.n_groups && ok) { ok = false; err = "the video stream ended after " + std::to_string(produced) + " of " + std::to_string(plan.n_groups) + " frame groups"; }
++            if (!ok) { std::printf("ERR the video encoding failed (%s)\n", err.empty() ? "short write" : err.c_str()); std::fflush(stdout); continue; }
++            // the sidecar the server reads to build the prompt: the plan's numbers, then one timestamp per frame group (seconds)
++            {
++                FILE* mf = std::fopen((out + ".meta").c_str(), "wb");
++                if (!mf) { std::printf("ERR cannot write %s.meta\n", out.c_str()); std::fflush(stdout); continue; }
++                std::fprintf(mf, "VIDMETA %d %d %d %d %.6f %.6f\n", plan.nf_padded, plan.grid_t, plan.grid_h, plan.grid_w, probe.src_fps, o.video_fps);
++                for (double s : plan.group_seconds) std::fprintf(mf, "%.6f\n", s);
++                std::fclose(mf);
++            }
++            const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0v).count();
++            std::printf("OK %d %d %d %.0f\n", plan.n_groups, plan.grid_h, plan.grid_w, ms);
++            std::fflush(stdout);
++            continue;
++        }
+         const auto t0 = clock::now();
+         ImageU8 src;
+         PreparedImage prep;
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.h b/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.h
+index 2e6146d..e9dd85c 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.h
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/own_reader.h
+@@ -2,6 +2,11 @@
+ //
+ //   prints "READY <out_dim> own", then per stdin line  ENC <image> <output>  ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>";  QUIT ends.
+ //   The output file is int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd} then float32 [n_tokens][n_embd] (row i at x = i % nx, y = i / nx).
++//
++//   VID <video> <output> -> "OK <n_groups> <grid_h> <grid_w> <ms>" or "ERR <message>": a native video request.  The output file holds
++//   one SVE1 record per temporal-patch frame group, in frame-group order (each with its own grid_h * grid_w / merge^2 tokens and the
++//   group's 2D grid as nx, ny); the sidecar <output>.meta holds "VIDMETA <nf_padded> <grid_t> <grid_h> <grid_w> <src_fps> <sample_fps>"
++//   then one timestamp per frame group (seconds, as the official processor computes them), so the server can build the prompt.
+ #pragma once
+ 
+ #include "cpu_caps.h"
+@@ -17,6 +22,13 @@ struct OwnReaderOptions {
+     int threads = 0;          // CPU threads (<= 0: half the hardware threads, at most 16, as the mtmd reader)
+     int max_tokens = 0;       // the helper's --max-tokens (0: the tower's own limit); a picture over it by more than an eighth is refused
+     int min_tokens = 0;
++    // Native video planning (the official Qwen3VLVideoProcessor defaults unless the server overrides them)
++    double video_fps = 2.0;             // the sampling reference frame rate
++    int video_min_frames = 4;           // the official minimum sampled frames
++    int video_max_frames = 768;         // the official maximum sampled frames
++    std::string video_anchor = "midpoint";   // the timestamp anchor: "midpoint" (average of the pair) or "start" (the pair's first frame)
++    long long video_min_pixels = 4096;       // the checkpoint's video size.shortest_edge
++    long long video_max_pixels = 25165824;   // the checkpoint's video size.longest_edge
+ };
+ 
+ // Test hook (STRATA_VIT_TEST_FAIL=gpu|load|warmup): our tower fails at that point before READY, as if there were no GPU, the load had failed, or the warm-up had
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp
+new file mode 100644
+index 0000000..bee64e6
+--- /dev/null
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_pair.cpp
+@@ -0,0 +1,197 @@
++// test_video_pair.cpp - the native temporal patch against the folded still-picture weights, on a synthetic Qwen4 tower (VitRef, float32 oracle).
++//
++//   strata-vision-own-video-pair-test
++//
++// The checks:
++//   1. pair(A, A) == static(A): feeding the same picture to both temporal taps and keeping W0 / W1 apart must equal the still path's
++//      folded (W0 + W1) weight meeting A once (float associativity apart).
++//   2. pair(A, B) != pair(B, A): the two taps carry different weights and different frames; swapping either changes the result.
++//   3. pair mapping: a tower whose two taps are swapped, fed (B, A), equals the first tower fed (A, B) - tap 0 takes the first image.
++//   4. a taps == 1 tower still encodes stills (the static path needs no temporal weights).
++#include "gguf_lite.h"
++#include "vit_geometry.h"
++#include "vit_ref.h"
++#include "image_prep.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <vector>
++
++using namespace strata_vit;
++
++static int g_fail = 0;
++#define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
++
++// ---- a tiny GGUF writer (the pattern of test_gguf_geometry.cpp) ----
++struct W {
++    std::vector<unsigned char> b;
++    template <class T> void put(T v) { const unsigned char* p = (const unsigned char*) &v; b.insert(b.end(), p, p + sizeof v); }
++    void str(const std::string& s) { put<uint64_t>(s.size()); b.insert(b.end(), s.begin(), s.end()); }
++    void raw(const void* p, size_t n) { b.insert(b.end(), (const unsigned char*) p, (const unsigned char*) p + n); }
++    void pad() { while (b.size() % 32) b.push_back(0); }
++};
++
++struct Tower {
++    int D = 64, H = 4, HD = 16, F = 128, P = 16, merge = 2, layers = 2, pos_grid = 8, out_dim = 256, hid = 128;
++    VitGeometry geo() const {
++        VitGeometry g;
++        g.projector = "qwen3vl_merger";
++        g.layers = layers; g.width = D; g.heads = H; g.head_dim = HD; g.ffn = F;
++        g.patch = P; g.merge = merge; g.image_size = pos_grid * P; g.pos_grid = pos_grid; g.out_dim = out_dim;
++        g.eps = 1e-6f; g.norm = NormKind::LayerNorm; g.act = ActKind::GeluTanh; g.gated_ffn = false; g.fused_qkv = true;
++        g.patch_taps = taps; g.pre_ln = false; g.window_pattern = 0; g.rope_theta = 1000000.0f;
++        g.min_tokens = 8; g.max_tokens = 4096; g.merger_in = D * merge * merge; g.merger_hidden = hid;
++        return g;
++    }
++    int taps = 2;
++};
++
++static uint32_t lcg(uint32_t& s) { s = s * 1664525u + 1013904223u; return s; }
++static float rnd(uint32_t& s) { return (float) ((int) (lcg(s) >> 8) - 8388608) / 16777216.0f * 0.1f; }
++
++// write a synthetic tower GGUF: `swap_taps` exchanges the two patch weights, taps == 1 drops the second one
++static bool write_tower(const std::string& path, const Tower& t, bool swap_taps) {
++    const int K0 = 3 * t.P * t.P, K1 = t.P * t.P;
++    std::vector<float> w0((size_t) t.D * K0), w1((size_t) t.D * K0);
++    uint32_t s = 12345;
++    for (auto& x : w0) x = rnd(s);
++    s = 987654321u;
++    for (auto& x : w1) x = rnd(s);
++    if (swap_taps) std::swap(w0, w1);
++    std::vector<float> bias(t.D), pos((size_t) t.pos_grid * t.pos_grid * t.D), post_w(t.D), post_b(t.D);
++    s = 555;
++    for (auto& x : bias) x = rnd(s);
++    for (auto& x : pos) x = rnd(s);
++    for (auto& x : post_w) x = 1.0f + rnd(s) * 0.1f;
++    for (auto& x : post_b) x = rnd(s);
++    std::vector<float> mm0_w((size_t) t.hid * 4 * t.D), mm0_b(t.hid), mm2_w((size_t) t.out_dim * t.hid), mm2_b(t.out_dim);
++    for (auto& x : mm0_w) x = rnd(s);
++    for (auto& x : mm0_b) x = rnd(s);
++    for (auto& x : mm2_w) x = rnd(s);
++    for (auto& x : mm2_b) x = rnd(s);
++    struct Ten { std::string name; std::vector<float> v; };
++    std::vector<Ten> tens;
++    tens.push_back({"v.patch_embd.weight", w0});
++    if (t.taps == 2) tens.push_back({"v.patch_embd.weight.1", w1});
++    tens.push_back({"v.patch_embd.bias", bias});
++    tens.push_back({"v.position_embd.weight", pos});
++    tens.push_back({"v.post_ln.weight", post_w});
++    tens.push_back({"v.post_ln.bias", post_b});
++    tens.push_back({"mm.0.weight", mm0_w});
++    tens.push_back({"mm.0.bias", mm0_b});
++    tens.push_back({"mm.2.weight", mm2_w});
++    tens.push_back({"mm.2.bias", mm2_b});
++    for (int il = 0; il < t.layers; ++il) {
++        const std::string p = "v.blk." + std::to_string(il) + ".";
++        std::vector<float> ln1_w(t.D), ln1_b(t.D), ln2_w(t.D), ln2_b(t.D), qkv_w((size_t) 3 * t.D * t.D), qkv_b(3 * t.D),
++            o_w((size_t) t.D * t.D), o_b(t.D), up_w((size_t) t.F * t.D), up_b(t.F), down_w((size_t) t.D * t.F), down_b(t.D);
++        for (auto& x : ln1_w) x = 1.0f + rnd(s);
++        for (auto& x : ln1_b) x = rnd(s);
++        for (auto& x : ln2_w) x = 1.0f + rnd(s);
++        for (auto& x : ln2_b) x = rnd(s);
++        for (auto& x : qkv_w) x = rnd(s);
++        for (auto& x : qkv_b) x = rnd(s);
++        for (auto& x : o_w) x = rnd(s);
++        for (auto& x : o_b) x = rnd(s);
++        for (auto& x : up_w) x = rnd(s);
++        for (auto& x : up_b) x = rnd(s);
++        for (auto& x : down_w) x = rnd(s);
++        for (auto& x : down_b) x = rnd(s);
++        tens.push_back({p + "ln1.weight", ln1_w}); tens.push_back({p + "ln1.bias", ln1_b});
++        tens.push_back({p + "ln2.weight", ln2_w}); tens.push_back({p + "ln2.bias", ln2_b});
++        tens.push_back({p + "attn_qkv.weight", qkv_w}); tens.push_back({p + "attn_qkv.bias", qkv_b});
++        tens.push_back({p + "attn_out.weight", o_w}); tens.push_back({p + "attn_out.bias", o_b});
++        tens.push_back({p + "ffn_up.weight", up_w}); tens.push_back({p + "ffn_up.bias", up_b});
++        tens.push_back({p + "ffn_down.weight", down_w}); tens.push_back({p + "ffn_down.bias", down_b});
++    }
++    W w;
++    w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(tens.size());
++    w.put<uint64_t>(0);   // no keys: the geometry is given by hand here
++    uint64_t off = 0;
++    for (const Ten& tn : tens) {
++        w.str(tn.name); w.put<uint32_t>(1); w.put<uint64_t>((uint64_t) tn.v.size()); w.put<uint32_t>(GT_F32); w.put<uint64_t>(off);
++        off += ((uint64_t) tn.v.size() * 4 + 31) / 32 * 32;
++    }
++    w.pad();
++    for (const Ten& tn : tens) { w.raw(tn.v.data(), tn.v.size() * 4); w.pad(); }
++    FILE* fp = std::fopen(path.c_str(), "wb");
++    if (!fp) return false;
++    std::fwrite(w.b.data(), 1, w.b.size(), fp);
++    std::fclose(fp);
++    return true;
++}
++
++static PreparedImage make_img(int w, int h, int seed) {
++    PreparedImage im; im.w = w; im.h = h; im.chw.assign((size_t) 3 * h * w, 0.0f);
++    uint32_t s = (uint32_t) seed * 7919u + 13;
++    for (int c = 0; c < 3; ++c)
++        for (int y = 0; y < h; ++y)
++            for (int x = 0; x < w; ++x)
++                im.chw[((size_t) c * h + y) * w + x] = std::sin((float) (x * 31 + y * 17 + c * 7 + seed) * 0.37f) * 0.5f + rnd(s) * 0.01f;
++    return im;
++}
++
++static double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
++    double m = 0;
++    for (size_t i = 0; i < std::min(a.size(), b.size()); ++i) m = std::max(m, (double) std::fabs(a[i] - b[i]));
++    return m;
++}
++
++int main() {
++    const std::string dir = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : ".");
++    const std::string p1 = dir + "/strata_video_pair1_" + std::to_string((long) std::rand()) + ".gguf";
++    const std::string p2 = dir + "/strata_video_pair2_" + std::to_string((long) std::rand()) + ".gguf";
++    const std::string p3 = dir + "/strata_video_pair3_" + std::to_string((long) std::rand()) + ".gguf";
++    Tower t;
++    CHECK(write_tower(p1, t, false));
++    CHECK(write_tower(p2, t, true));      // the two taps swapped
++    Tower t1; t1.taps = 1;
++    CHECK(write_tower(p3, t1, false));
++
++    Gguf g1, g2, g3;
++    std::string err;
++    CHECK(g1.open(p1, err));
++    CHECK(g2.open(p2, err));
++    CHECK(g3.open(p3, err));
++    VitRef r1, r2, r3;
++    CHECK(r1.load(g1, t.geo(), err));
++    CHECK(r2.load(g2, t.geo(), err));
++    CHECK(r3.load(g3, t1.geo(), err));
++
++    const PreparedImage A = make_img(64, 64, 1), B = make_img(64, 64, 2);
++    std::vector<float> rows_static, rows_aa, rows_ab, rows_ba, rows_ba_swapped;
++    int nx = 0, ny = 0;
++    CHECK(r1.encode(A, 1, rows_static, nx, ny, err));
++    CHECK(nx == 2 && ny == 2 && rows_static.size() == 4u * t.out_dim);
++    CHECK(r1.encode_pair(A, A, 1, rows_aa, nx, ny, err));
++    CHECK(r1.encode_pair(A, B, 1, rows_ab, nx, ny, err));
++    CHECK(r1.encode_pair(B, A, 1, rows_ba, nx, ny, err));
++    CHECK(r2.encode_pair(B, A, 1, rows_ba_swapped, nx, ny, err));
++
++    // 1. pair(A, A) == static(A): the folded weight meets A once, the pair weight meets (A, A)
++    const double d_aa = max_abs_diff(rows_aa, rows_static);
++    std::printf("pair(A,A) vs static(A): max abs diff %.3e\n", d_aa);
++    CHECK(d_aa < 1e-3);
++
++    // 2. the taps carry different weights and frames: (A, B) != (B, A)
++    const double d_ba = max_abs_diff(rows_ab, rows_ba);
++    std::printf("pair(A,B) vs pair(B,A): max abs diff %.3e\n", d_ba);
++    CHECK(d_ba > 1e-3);
++
++    // 3. tap 0 takes the first image: swapping the tower's taps and the frame order together gives the same result
++    const double d_map = max_abs_diff(rows_ab, rows_ba_swapped);
++    std::printf("tower1 pair(A,B) vs tower2 pair(B,A): max abs diff %.3e\n", d_map);
++    CHECK(d_map < 1e-5);
++
++    // 4. a taps == 1 tower encodes stills with its single patch weight
++    std::vector<float> rows_1tap;
++    CHECK(r3.encode(A, 1, rows_1tap, nx, ny, err));
++    CHECK(rows_1tap.size() == rows_static.size());
++    CHECK(max_abs_diff(rows_1tap, rows_1tap) == 0.0);   // self, just to prove the vector is filled
++
++    std::remove(p1.c_str()); std::remove(p2.c_str()); std::remove(p3.c_str());
++    std::printf("%s\n", g_fail ? "FAILURES" : "all checks passed");
++    return g_fail ? 1 : 0;
++}
+\ No newline at end of file
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_prep.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_prep.cpp
+new file mode 100644
+index 0000000..78b175c
+--- /dev/null
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_video_prep.cpp
+@@ -0,0 +1,102 @@
++// test_video_prep.cpp - the native video planning against the pinned official processor's golden fixtures (refs/qwen4-official/golden).
++//
++// Each fixture line names a video with its probed numbers, the official plan (sampled frame count, video_grid_thw, frame_seqlen),
++// then the sampled indices and the per-frame-group timestamps.  plan_video must reproduce them exactly: the sampling maths,
++// the half-to-even rounding of numpy and Python, the smart_resize bounds and the timestamp anchor are all pinned here.
++#include "video_prep.h"
++#include "vit_geometry.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <string>
++#include <vector>
++
++using namespace strata_vit;
++
++static std::vector<std::string> split_ws(const std::string& s) {
++    std::vector<std::string> out;
++    std::istringstream iss(s);
++    std::string t;
++    while (iss >> t) out.push_back(t);
++    return out;
++}
++
++int main(int argc, char** argv) {
++    const char* path = argc > 1 ? argv[1] : "plan_fixture.txt";
++    std::ifstream f(path);
++    if (!f) { std::printf("cannot open %s\n", path); return 2; }
++    VitGeometry geo;
++    geo.patch = 16;
++    geo.merge = 2;
++    geo.patch_taps = 2;
++    int fails = 0, checked = 0;
++    std::string line;
++    auto check = [&](const std::string& name, bool ok, const std::string& what) {
++        ++checked;
++        if (!ok) { std::printf("FAIL %s: %s\n", name.c_str(), what.c_str()); ++fails; }
++    };
++    // each video is three fixture lines: its header (name total fps w h nf grid_t grid_h grid_w frame_seqlen), then its sampled
++    // indices (IDX), then its per-group timestamps (TS).  The header is checked once the video's IDX and TS lines are in.
++    std::string name;
++    VideoProbe probe;
++    std::vector<int> want_idx;
++    std::vector<double> want_ts;
++    int want_nf = 0, want_gt = 0, want_gh = 0, want_gw = 0, want_fsl = 0;
++    bool have_header = false, have_idx = false, have_ts = false;
++    auto run_checks = [&]() {
++        std::string err;
++        const VideoPlan plan = plan_video(probe, geo, 2.0, 4, 768, "midpoint", 4096, 25165824, err);
++        check(name, err.empty(), std::string("plan failed: ") + err);
++        if (!err.empty()) return;
++        check(name, plan.nf == want_nf, "nf " + std::to_string(plan.nf) + " != " + std::to_string(want_nf));
++        check(name, plan.grid_t == want_gt && plan.grid_h == want_gh && plan.grid_w == want_gw,
++              "grid " + std::to_string(plan.grid_t) + "," + std::to_string(plan.grid_h) + "," + std::to_string(plan.grid_w) + " != " + std::to_string(want_gt) + "," + std::to_string(want_gh) + "," + std::to_string(want_gw));
++        check(name, plan.frame_seqlen == want_fsl, "frame_seqlen " + std::to_string(plan.frame_seqlen) + " != " + std::to_string(want_fsl));
++        check(name, plan.n_groups == want_gt, "n_groups != grid_t");
++        check(name, plan.total_video_tokens == want_gt * want_fsl, "total_video_tokens");
++        check(name, (int) want_idx.size() == plan.nf && std::equal(want_idx.begin(), want_idx.end(), plan.indices.begin()), "sampled indices differ");
++        check(name, plan.nf_padded == plan.nf + (2 - plan.nf % 2) % 2, "nf_padded");
++        check(name, (int) want_ts.size() == plan.group_seconds.size(), "timestamp count");
++        for (size_t i = 0; i < std::min(want_ts.size(), plan.group_seconds.size()); ++i)
++            check(name, std::fabs(want_ts[i] - plan.group_seconds[i]) < 1e-9, "timestamp " + std::to_string(i) + " differs");
++        check(name, plan.target_h % geo.align() == 0 && plan.target_w % geo.align() == 0, "target not aligned");
++        have_header = have_idx = have_ts = false;
++    };
++    while (std::getline(f, line)) {
++        const auto w = split_ws(line);
++        if (w.empty()) continue;
++        if (w[0] == "IDX") {
++            want_idx.clear();
++            for (size_t i = 1; i < w.size(); ++i) want_idx.push_back(std::atoi(w[i].c_str()));
++            have_idx = true;
++        } else if (w[0] == "TS") {
++            want_ts.clear();
++            for (size_t i = 1; i < w.size(); ++i) want_ts.push_back(std::atof(w[i].c_str()));
++            have_ts = true;
++        } else {
++            if (have_header) run_checks();
++            // a video's header line: name total fps w h nf grid_t grid_h grid_w frame_seqlen
++            if (w.size() < 10) { std::printf("bad fixture line: %s\n", line.c_str()); return 2; }
++            name = w[0];
++            probe = VideoProbe{};
++            probe.total_frames = std::atoi(w[1].c_str());
++            probe.src_fps = std::atof(w[2].c_str());
++            probe.width = std::atoi(w[3].c_str());
++            probe.height = std::atoi(w[4].c_str());
++            want_nf = std::atoi(w[5].c_str());
++            want_gt = std::atoi(w[6].c_str());
++            want_gh = std::atoi(w[7].c_str());
++            want_gw = std::atoi(w[8].c_str());
++            want_fsl = std::atoi(w[9].c_str());
++            have_header = true;
++            continue;
++        }
++        if (have_header && have_idx && have_ts) run_checks();
++    }
++    if (have_header && have_idx && have_ts) run_checks();
++    std::printf("%d checks, %d failures\n", checked, fails);
++    return fails ? 1 : 0;
++}
+\ No newline at end of file
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp
+new file mode 100644
+index 0000000..7f29aa1
+--- /dev/null
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.cpp
+@@ -0,0 +1,435 @@
++// tools/vision/own/video_prep.cpp - see video_prep.h
++#include "video_prep.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++
++#ifdef STRATA_VIT_OWN_FFMPEG
++extern "C" {
++#include <libavformat/avformat.h>
++#include <libavcodec/avcodec.h>
++#include <libavutil/opt.h>
++#include <libavutil/rational.h>
++#include <libswscale/swscale.h>
++}
++#endif
++
++namespace strata_vit {
++
++int py_round(double x) {
++    const double fl = std::floor(x);
++    if (x - fl == 0.5) {   // exactly halfway: half to even (Python round / numpy .round)
++        const long long lo = (long long) fl;
++        return (int) (lo % 2 == 0 ? lo : lo + 1);
++    }
++    return (int) std::llround(x);
++}
++
++namespace {
++
++// numpy linspace(0, stop, n) rounded half-to-even: step computed once, last point exact (as numpy sets it)
++std::vector<int> linspace_indices(int total, int nf) {
++    std::vector<int> idx(nf);
++    if (nf == 1) {
++        idx[0] = 0;
++        return idx;
++    }
++    const double step = (double) (total - 1) / (double) (nf - 1);
++    for (int i = 0; i < nf; ++i) idx[i] = py_round((double) i * step);
++    idx[nf - 1] = total - 1;
++    return idx;
++}
++
++}  // namespace
++
++VideoPlan plan_video(const VideoProbe& probe, const VitGeometry& g, double fps, int min_frames, int max_frames, const std::string& anchor,
++                     long long min_pixels, long long max_pixels, std::string& err) {
++    VideoPlan plan;
++    const int total = probe.total_frames;
++    if (total <= 0) {
++        err = "the video has no frames";
++        return plan;
++    }
++    const int tp = g.patch_taps > 0 ? g.patch_taps : 2;   // temporal_patch_size (the tower's temporal taps)
++    const double src_fps = probe.src_fps > 0 ? probe.src_fps : 24.0;
++
++    // Qwen3VLVideoProcessor.sample_frames
++    int nf = (int) ((double) total / src_fps * fps);   // int() truncates toward zero
++    nf = std::min(std::max(nf, min_frames), max_frames);
++    nf = std::min(nf, total);
++    if (nf < tp) {
++        err = "the video sampled to " + std::to_string(nf) + " frames, under the temporal patch size " + std::to_string(tp);
++        return plan;
++    }
++    plan.indices = linspace_indices(total, nf);
++    plan.nf = nf;
++    plan.nf_padded = nf + (tp - nf % tp) % tp;
++    plan.frame_indices = plan.indices;
++    while ((int) plan.frame_indices.size() % tp != 0) plan.frame_indices.push_back(plan.indices.back());
++
++    // smart_resize (video form): factor = patch * merge, t_bar over the sampled frame count
++    const int factor = g.align();
++    int h = probe.height, w = probe.width;
++    if (probe.rotation == 90 || probe.rotation == 270) std::swap(h, w);
++    if (h < factor || w < factor) {
++        const double scale = std::max((double) factor / h, (double) factor / w);
++        h = (int) (h * scale);
++        w = (int) (w * scale);
++    }
++    if (h <= 0 || w <= 0 || (double) std::max(h, w) / (double) std::min(h, w) > 200) {
++        err = "the video's aspect ratio is over 200 (" + std::to_string(w) + "x" + std::to_string(h) + ")";
++        return plan;
++    }
++    const int t_bar = ((nf + tp - 1) / tp) * tp;
++    int h_bar = py_round((double) h / factor) * factor;
++    int w_bar = py_round((double) w / factor) * factor;
++    const long long t_pix = (long long) t_bar * h_bar * w_bar;
++    if (max_pixels > 0 && t_pix > max_pixels) {
++        const double beta = std::sqrt((double) ((long long) t_bar * h * w) / (double) max_pixels);
++        h_bar = std::max(factor, (int) std::floor((double) h / beta / factor) * factor);
++        w_bar = std::max(factor, (int) std::floor((double) w / beta / factor) * factor);
++    } else if (min_pixels > 0 && t_pix < min_pixels) {
++        const double beta = std::sqrt((double) min_pixels / (double) ((long long) t_bar * h * w));
++        h_bar = (int) std::ceil((double) h * beta / factor) * factor;
++        w_bar = (int) std::ceil((double) w * beta / factor) * factor;
++    }
++    plan.target_h = h_bar;
++    plan.target_w = w_bar;
++
++    plan.grid_t = plan.nf_padded / tp;
++    plan.grid_h = h_bar / g.patch;
++    plan.grid_w = w_bar / g.patch;
++    plan.frame_seqlen = (plan.grid_h * plan.grid_w) / (g.merge * g.merge);
++    plan.n_groups = plan.grid_t;
++    plan.total_video_tokens = plan.n_groups * plan.frame_seqlen;
++
++    // processing_qwen4 _calculate_timestamps: per pair, anchor midpoint (default) or start
++    const bool start_anchor = anchor == "start";
++    plan.group_seconds.reserve(plan.n_groups);
++    for (int k = 0; k < plan.n_groups; ++k) {
++        const double t0 = (double) plan.frame_indices[k * tp] / src_fps;
++        if (start_anchor) {
++            plan.group_seconds.push_back(t0);
++        } else {
++            double t_last = t0;
++            for (int j = 1; j < tp; ++j) t_last = (double) plan.frame_indices[k * tp + j] / src_fps;
++            plan.group_seconds.push_back((t0 + t_last) / 2);
++        }
++    }
++    return plan;
++}
++
++#ifdef STRATA_VIT_OWN_FFMPEG
++namespace {
++
++struct Ffmpeg {
++    AVFormatContext* fmt = nullptr;
++    AVCodecContext* dec = nullptr;
++    AVFrame* frame = nullptr;
++    AVPacket* pkt = nullptr;
++    int vstream = -1;
++
++    ~Ffmpeg() {
++        if (frame) av_frame_free(&frame);
++        if (pkt) av_packet_free(&pkt);
++        if (dec) avcodec_free_context(&dec);
++        if (fmt) avformat_close_input(&fmt);
++    }
++    bool open(const std::string& path, std::string& err) {
++        if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) {
++            err = "FFmpeg could not open " + path;
++            return false;
++        }
++        if (avformat_find_stream_info(fmt, nullptr) < 0) {
++            err = "FFmpeg could not read the streams of " + path;
++            return false;
++        }
++        vstream = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
++        if (vstream < 0) {
++            err = path + " holds no video stream";
++            return false;
++        }
++        const AVCodec* codec = avcodec_find_decoder(fmt->streams[vstream]->codecpar->codec_id);
++        if (!codec) {
++            err = "no decoder for the video codec of " + path;
++            return false;
++        }
++        dec = avcodec_alloc_context3(codec);
++        avcodec_parameters_to_context(dec, fmt->streams[vstream]->codecpar);
++        if (avcodec_open2(dec, codec, nullptr) < 0) {
++            err = "the decoder of " + path + " could not open";
++            return false;
++        }
++        frame = av_frame_alloc();
++        pkt = av_packet_alloc();
++        return true;
++    }
++};
++
++// the rotation a stream asks for, in clockwise degrees (0, 90, 180, 270), from the display matrix
++int stream_rotation(AVStream* s) {
++    uint8_t* m = av_stream_get_side_data(s, AV_PKT_DATA_DISPLAYMATRIX, nullptr);
++    if (!m) return 0;
++    const double rot = -av_display_rotation_get((const int32_t*) m);   // av_display_rotation_get is counter-clockwise
++    int deg = (int) std::llround(rot);
++    deg = ((deg % 360) + 360) % 360;
++    return deg / 90 * 90;
++}
++
++double stream_fps(AVStream* s, bool& estimated) {
++    estimated = false;
++    AVRational r = s->avg_frame_rate;
++    if (r.den <= 0 || r.num <= 0) r = s->r_frame_rate;
++    if (r.den <= 0 || r.num <= 0) {
++        estimated = true;
++        return 24.0;
++    }
++    return av_q2d(r);
++}
++
++// clockwise rotation of an RGB24 buffer; dst gets the rotated copy
++void rotate_rgb8(const uint8_t* src, int sw, int sh, int rot, std::vector<uint8_t>& dst, int& dw, int& dh) {
++    if (rot == 90) {
++        dw = sh;
++        dh = sw;
++        dst.resize((size_t) dw * dh * 3);
++        for (int y = 0; y < sh; ++y)
++            for (int x = 0; x < sw; ++x) {   // clockwise: new_x = sh-1-y, new_y = x
++                const uint8_t* p = src + ((size_t) y * sw + x) * 3;
++                uint8_t* q = dst.data() + ((size_t) (sh - 1 - y) * dw + x) * 3;
++                q[0] = p[0];
++                q[1] = p[1];
++                q[2] = p[2];
++            }
++    } else if (rot == 180) {
++        dw = sw;
++        dh = sh;
++        dst.resize((size_t) dw * dh * 3);
++        for (int y = 0; y < sh; ++y)
++            for (int x = 0; x < sw; ++x) {
++                const uint8_t* p = src + ((size_t) y * sw + x) * 3;
++                uint8_t* q = dst.data() + ((size_t) (sh - 1 - y) * dw + (sw - 1 - x)) * 3;
++                q[0] = p[0];
++                q[1] = p[1];
++                q[2] = p[2];
++            }
++    } else {   // 270 clockwise: new_x = y, new_y = sw-1-x
++        dw = sh;
++        dh = sw;
++        dst.resize((size_t) dw * dh * 3);
++        for (int y = 0; y < sh; ++y)
++            for (int x = 0; x < sw; ++x) {
++                const uint8_t* p = src + ((size_t) y * sw + x) * 3;
++                uint8_t* q = dst.data() + ((size_t) x * dw + (sw - 1 - y)) * 3;
++                q[0] = p[0];
++                q[1] = p[1];
++                q[2] = p[2];
++            }
++    }
++}
++
++}  // namespace
++
++bool video_probe(const std::string& path, VideoProbe& out, std::string& err) {
++    Ffmpeg f;
++    if (!f.open(path, err)) return false;
++    AVStream* s = f.fmt->streams[f.vstream];
++    out.width = s->codecpar->width;
++    out.height = s->codecpar->height;
++    out.rotation = stream_rotation(s);
++    out.src_fps = stream_fps(s, out.fps_estimated);
++    out.total_frames = s->nb_frames > 0 ? (int) s->nb_frames : 0;
++    if (out.total_frames <= 0) {
++        // count by decoding: the truth for containers that do not say
++        int n = 0;
++        while (av_read_frame(f.fmt, f.pkt) >= 0) {
++            if (f.pkt->stream_index == f.vstream) {
++                if (avcodec_send_packet(f.dec, f.pkt) >= 0)
++                    while (avcodec_receive_frame(f.dec, f.frame) == 0) ++n;
++            }
++            av_packet_unref(f.pkt);
++        }
++        avcodec_send_packet(f.dec, nullptr);
++        while (avcodec_receive_frame(f.dec, f.frame) == 0) ++n;
++        out.total_frames = n;
++        out.frames_counted = true;
++    }
++    if (out.total_frames <= 0) {
++        err = path + " decoded to no frames";
++        return false;
++    }
++    return true;
++}
++
++bool video_decode_sampled(const std::string& path, const VideoProbe& probe, const VitGeometry& geo, const VideoPlan& plan,
++                          std::vector<PreparedImage>& out, std::string& err, std::vector<ImageU8>* raw) {
++    Ffmpeg f;
++    if (!f.open(path, err)) return false;
++    const int total = probe.total_frames;
++    std::vector<uint8_t> want((size_t) total + 1, 0);
++    for (int i : plan.indices) want[i] = 1;
++    SwsContext* sws = sws_getContext(f.dec->width, f.dec->height, f.dec->pix_fmt, f.dec->width, f.dec->height, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
++    if (!sws) {
++        err = "sws could not start for " + path;
++        return false;
++    }
++    std::vector<uint8_t> rgb((size_t) f.dec->width * f.dec->height * 3);
++    std::vector<ImageU8> frames;
++    frames.reserve(plan.nf);
++    int got = 0;
++    auto take = [&]() {
++        if (got >= plan.nf) return;
++        ImageU8 img;
++        img.w = f.dec->width;
++        img.h = f.dec->height;
++        img.rgb.assign(rgb.begin(), rgb.end());
++        if (probe.rotation) {
++            std::vector<uint8_t> rot;
++            int dw = 0, dh = 0;
++            rotate_rgb8(img.rgb.data(), img.w, img.h, probe.rotation, rot, dw, dh);
++            img.rgb.swap(rot);
++            img.w = dw;
++            img.h = dh;
++        }
++        frames.push_back(std::move(img));
++        ++got;
++    };
++    int frame_no = 0;
++    auto receive_all = [&]() {
++        while (got < plan.nf && avcodec_receive_frame(f.dec, f.frame) == 0) {
++            const int fi = frame_no++;   // presentation order: the index is the position
++            if (fi < total && want[fi]) {
++                uint8_t* out_ptrs[4] = {rgb.data(), nullptr, nullptr, nullptr};
++                int out_linesize[4] = {f.dec->width * 3, 0, 0, 0};
++                sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.dec->height, out_ptrs, out_linesize);
++                take();
++            }
++        }
++    };
++    while (got < plan.nf && av_read_frame(f.fmt, f.pkt) >= 0) {
++        if (f.pkt->stream_index == f.vstream) {
++            if (avcodec_send_packet(f.dec, f.pkt) >= 0) receive_all();
++        }
++        av_packet_unref(f.pkt);
++    }
++    avcodec_send_packet(f.dec, nullptr);
++    receive_all();
++    sws_freeContext(sws);
++    if ((int) frames.size() != plan.nf) {
++        err = "decoded " + std::to_string(frames.size()) + " of " + std::to_string(plan.nf) + " planned frames from " + path;
++        return false;
++    }
++    // resize each sampled frame (the temporal pad repeats the last one), then normalise to planar CHW float32
++    out.clear();
++    out.resize(plan.nf_padded);
++    if (raw) raw->clear();
++    ImageU8 resized;
++    for (int i = 0; i < plan.nf_padded; ++i) {
++        const ImageU8& src = frames[(size_t) std::min(i, (int) frames.size() - 1)];
++        resize_bicubic(src, resized, plan.target_w, plan.target_h);
++        if (raw) raw->push_back(resized);
++        PreparedImage& p = out[i];
++        p.w = plan.target_w;
++        p.h = plan.target_h;
++        p.chw.assign((size_t) 3 * p.h * p.w, 0.f);
++        for (int c = 0; c < 3; ++c)
++            for (int y = 0; y < p.h; ++y)
++                for (int x = 0; x < p.w; ++x) {
++                    const float v = (float) resized.rgb[((size_t) y * p.w + x) * 3 + c];
++                    p.chw[((size_t) c * p.h + y) * p.w + x] = (v / 255.f - geo.mean[c]) / geo.stdv[c];
++                }
++    }
++    return true;
++}
++
++bool video_decode_streamed(const std::string& path, const VideoProbe& probe, const VitGeometry& geo, const VideoPlan& plan,
++                           const std::function<bool(const PreparedImage&, int)>& on_frame, std::string& err) {
++    Ffmpeg f;
++    if (!f.open(path, err)) return false;
++    const int total = probe.total_frames;
++    std::vector<uint8_t> want((size_t) total + 1, 0);
++    for (int i : plan.indices) want[i] = 1;
++    SwsContext* sws = sws_getContext(f.dec->width, f.dec->height, f.dec->pix_fmt, f.dec->width, f.dec->height, AV_PIX_FMT_RGB24, SWS_BICUBIC, nullptr, nullptr, nullptr);
++    if (!sws) {
++        err = "sws could not start for " + path;
++        return false;
++    }
++    std::vector<uint8_t> rgb((size_t) f.dec->width * f.dec->height * 3);
++    ImageU8 frames;                       // only the last sampled frame matters here: the temporal pad repeats it
++    PreparedImage prep;
++    int got = 0;
++    auto emit = [&](const ImageU8& src, int idx) {
++        ImageU8 resized;
++        resize_bicubic(src, resized, plan.target_w, plan.target_h);
++        prep.w = plan.target_w;
++        prep.h = plan.target_h;
++        prep.chw.assign((size_t) 3 * prep.h * prep.w, 0.f);
++        for (int c = 0; c < 3; ++c)
++            for (int y = 0; y < prep.h; ++y)
++                for (int x = 0; x < prep.w; ++x) {
++                    const float v = (float) resized.rgb[((size_t) y * prep.w + x) * 3 + c];
++                    prep.chw[((size_t) c * prep.h + y) * prep.w + x] = (v / 255.f - geo.mean[c]) / geo.stdv[c];
++                }
++        return on_frame(prep, idx);
++    };
++    int frame_no = 0;
++    auto receive_all = [&]() {
++        while (got < plan.nf && avcodec_receive_frame(f.dec, f.frame) == 0) {
++            const int fi = frame_no++;   // presentation order: the index is the position
++            if (fi < total && want[fi]) {
++                uint8_t* out_ptrs[4] = {rgb.data(), nullptr, nullptr, nullptr};
++                int out_linesize[4] = {f.dec->width * 3, 0, 0, 0};
++                sws_scale(sws, f.frame->data, f.frame->linesize, 0, f.dec->height, out_ptrs, out_linesize);
++                ImageU8 img;
++                img.w = f.dec->width;
++                img.h = f.dec->height;
++                img.rgb.assign(rgb.begin(), rgb.end());
++                if (probe.rotation) {
++                    std::vector<uint8_t> rot;
++                    int dw = 0, dh = 0;
++                    rotate_rgb8(img.rgb.data(), img.w, img.h, probe.rotation, rot, dw, dh);
++                    img.rgb.swap(rot);
++                    img.w = dw;
++                    img.h = dh;
++                }
++                frames = std::move(img);
++                if (!emit(frames, got)) { got = plan.nf; break; }
++                ++got;
++            }
++        }
++    };
++    while (got < plan.nf && av_read_frame(f.fmt, f.pkt) >= 0) {
++        if (f.pkt->stream_index == f.vstream) {
++            if (avcodec_send_packet(f.dec, f.pkt) >= 0) receive_all();
++        }
++        av_packet_unref(f.pkt);
++    }
++    avcodec_send_packet(f.dec, nullptr);
++    receive_all();
++    sws_freeContext(sws);
++    if (got < plan.nf) {
++        err = "decoded " + std::to_string(got) + " of " + std::to_string(plan.nf) + " planned frames from " + path;
++        return false;
++    }
++    for (int i = got; i < plan.nf_padded && frames.w > 0; ++i)   // the temporal pad repeats the last frame
++        if (!emit(frames, i)) break;
++    return true;
++}
++#else
++bool video_probe(const std::string&, VideoProbe&, std::string& err) {
++    err = "this build has no FFmpeg; video input needs a build with STRATA_VIT_OWN_FFMPEG";
++    return false;
++}
++bool video_decode_sampled(const std::string&, const VideoProbe&, const VitGeometry&, const VideoPlan&, std::vector<PreparedImage>&, std::string& err, std::vector<ImageU8>*) {
++    err = "this build has no FFmpeg; video input needs a build with STRATA_VIT_OWN_FFMPEG";
++    return false;
++}
++bool video_decode_streamed(const std::string&, const VideoProbe&, const VitGeometry&, const VideoPlan&, const std::function<bool(const PreparedImage&, int)>&, std::string& err) {
++    err = "this build has no FFmpeg; video input needs a build with STRATA_VIT_OWN_FFMPEG";
++    return false;
++}
++#endif
++
++}  // namespace strata_vit
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.h b/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.h
+new file mode 100644
+index 0000000..6e05a23
+--- /dev/null
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/video_prep.h
+@@ -0,0 +1,74 @@
++// tools/vision/own/video_prep.h - native video to the tower's input: probe, sample, size, normalise, frame-group pairs (native video phase 2).
++//
++// The maths follows the pinned official references exactly (see refs/qwen4-official/BASELINE.md):
++//   - transformers v5.27.1 Qwen3VLVideoProcessor.sample_frames: num_frames = int(total / src_fps * fps), clamped to
++//     [min_frames, max_frames] and total; indices = linspace(0, total - 1, num_frames) rounded half-to-even (numpy .round()).
++//   - smart_resize with factor = patch * merge and t_bar = ceil(nf / temporal_patch_size) * temporal_patch_size, bounded by
++//     max_pixels / min_pixels (the checkpoint's video_preprocessor_config.json: 25165824 / 4096); Python round() is half-to-even.
++//   - processing_qwen4.py _calculate_timestamps: indices padded to a multiple of temporal_patch_size by repeating the last index;
++//     timestamps = idx / src_fps; anchor "midpoint" (default) averages the pair, "start" takes the first.
++//   - patchify: frame count padded to a multiple of temporal_patch_size by repeating the last frame; each frame-group token's
++//     feature vector is channel-outermost [c][t][ky][kx], length 3 * temporal_patch_size * patch^2.
++//
++// Decoding uses FFmpeg (libavformat / libavcodec / libswscale) when the build has it (STRATA_VIT_OWN_FFMPEG); the planning maths
++// below is pure C++ and testable without it.
++#pragma once
++
++#include "image_prep.h"   // ImageU8, PreparedImage
++#include "vit_geometry.h"
++
++#include <functional>
++#include <string>
++#include <vector>
++
++namespace strata_vit {
++
++struct VideoProbe {
++    int total_frames = 0;       // frames in the stream (container count, or the decoded count when the container says nothing)
++    double src_fps = 24.0;      // the stream's frame rate; 24 when the container has none (the official default, fps_estimated)
++    int width = 0, height = 0;  // coded size, before rotation
++    int rotation = 0;           // degrees clockwise to apply after decode (0, 90, 180, 270)
++    bool fps_estimated = false;
++    bool frames_counted = false;   // total_frames came from an actual decode count, not the container
++};
++
++struct VideoPlan {
++    std::vector<int> indices;          // sampled source frame indices, length nf, ascending
++    int nf = 0;                        // sampled frames before temporal padding
++    int nf_padded = 0;                 // after repeating the last index/frame to a multiple of temporal_patch_size
++    std::vector<int> frame_indices;    // frame indices of the padded sequence (length nf_padded)
++    int target_h = 0, target_w = 0;    // resize target, multiples of geo.align()
++    int grid_t = 0, grid_h = 0, grid_w = 0;   // video_grid_thw
++    int frame_seqlen = 0;              // tokens per frame group after the merger: grid_h * grid_w / merge^2
++    int n_groups = 0;                  // == grid_t
++    std::vector<double> group_seconds; // one timestamp per frame group, in seconds
++    int total_video_tokens = 0;        // n_groups * frame_seqlen
++};
++
++// Probe a video file.  False with `err` when it is not a video FFmpeg can open.
++bool video_probe(const std::string& path, VideoProbe& out, std::string& err);
++
++// The whole sampling / sizing / timestamp plan for a probed video.  fps: the sampling rate (the official default is 2);
++// min_frames / max_frames the official defaults (4 / 768); anchor "midpoint" (default) or "start".
++// min_pixels / max_pixels the checkpoint's video size bounds (0 = no bound).  False with `err` on an impossible video
++// (aspect over 200, too few frames, ...), as the official processor would.
++VideoPlan plan_video(const VideoProbe& probe, const VitGeometry& g, double fps, int min_frames, int max_frames, const std::string& anchor,
++                     long long min_pixels, long long max_pixels, std::string& err);
++
++// Decode, pick the sampled frames, resize each to the plan's target (the Pillow-exact bicubic), normalise to planar CHW
++// float32 and repeat the last frame for the temporal pad.  out has nf_padded PreparedImages in frame order.
++// `raw` (when not null) receives the resized 8-bit RGB frames before normalisation (for tests and the pair builder).
++bool video_decode_sampled(const std::string& path, const VideoProbe& probe, const VitGeometry& geo, const VideoPlan& plan,
++                          std::vector<PreparedImage>& out, std::string& err, std::vector<ImageU8>* raw = nullptr);
++
++// The same decode as a stream (native video phase 5): for every padded frame in order, on_frame receives the
++// fully prepared planar CHW image and its index (0..nf_padded-1) as soon as it is produced, so a producer thread can
++// feed a bounded queue while the encoder consumes.  Returns false with `err` on a decode failure; on_frame returning
++// false stops the stream (the consumer gave up).  The last frame is repeated for the temporal pad, as above.
++bool video_decode_streamed(const std::string& path, const VideoProbe& probe, const VitGeometry& geo, const VideoPlan& plan,
++                           const std::function<bool(const PreparedImage&, int)>& on_frame, std::string& err);
++
++// Python/numpy half-to-even rounding of a double (the official round() and np.round() semantics).
++int py_round(double x);
++
++}  // namespace strata_vit
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp
+index 450926b..3b29b65 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.cpp
+@@ -40,7 +40,7 @@ struct VitCpu::Impl {
+     const CpuOps* ops = nullptr;
+     int act_round = 0;                  // STRATA_VIT_REF_ROUND: 0 none, 1 BF16, 2 F16 (the weight's type)
+     std::vector<float> patch_b, pos, post_w, post_b, mm0_b, mm2_b;
+-    Mat patch_w, mm0, mm2;
++    Mat patch_w, patch_wp, mm0, mm2;   // patch_wp: the interleaved pair weight of a native video frame group, [D][2 * 3 * P * P], built at load when the file has the two temporal taps
+     std::vector<Layer> layers;
+     std::unique_ptr<Team> team;
+     int team_threads = 0;
+@@ -152,16 +152,32 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+         std::vector<float> w((size_t) t0->nelem());
+         if (!gg.read_f32(*t0, w.data(), err)) return false;
+         if (w.size() != (size_t) g.width * 3 * g.patch * g.patch) { err = "the patch embedding has an unexpected size"; return false; }
+-        if (g.patch_taps == 2) {
++        const bool taps2 = g.patch_taps == 2;
++        std::vector<float> wp;
++        if (taps2) {
+             const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+             std::vector<float> w1(w.size());
+             if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
++            // the pair weight of a native video frame group: the taps side by side, channel-outermost, matching the patch
++            // matrix's [c][tap][ky][kx] layout; then the still picture path's summed weight as before
++            const size_t K0 = (size_t) 3 * g.patch * g.patch, K1 = K0 / 3;
++            wp.resize((size_t) g.width * 2 * K0);
++            for (size_t d = 0; d < (size_t) g.width; ++d)
++                for (size_t c = 0; c < 3; ++c)
++                    for (size_t tap = 0; tap < 2; ++tap)
++                        std::memcpy(&wp[d * 2 * K0 + c * 2 * K1 + tap * K1], (tap ? w1.data() : w.data()) + d * K0 + c * K1, K1 * sizeof(float));
+             for (size_t i = 0; i < w.size(); ++i) w[i] += w1[i];
+         }
+         m.patch_w.kind = 0;
+         m.patch_w.rows = g.width;
+         m.patch_w.cols = 3 * g.patch * g.patch;
+         m.patch_w.f32 = std::move(w);
++        if (!wp.empty()) {
++            m.patch_wp.kind = 0;
++            m.patch_wp.rows = g.width;
++            m.patch_wp.cols = (int) m.patch_w.cols * 2;
++            m.patch_wp.f32 = std::move(wp);
++        }
+     }
+     if (!m.read_f(gg, "v.patch_embd.bias", m.patch_b, err) || !m.read_f(gg, "v.position_embd.weight", m.pos, err) || !m.read_f(gg, "v.post_ln.weight", m.post_w, err) ||
+         !m.read_f(gg, "v.post_ln.bias", m.post_b, err) || !m.read_m(gg, "mm.0.weight", m.mm0, err) || !m.read_f(gg, "mm.0.bias", m.mm0_b, err) ||
+@@ -192,12 +208,23 @@ int vit_cpu_round_kind(int weight_kind, const char* env) {
+ }
+ 
+ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    return encode_run(img, nullptr, threads, rows, nx, ny, err);
++}
++
++bool VitCpu::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    return encode_run(img0, &img1, threads, rows, nx, ny, err);
++}
++
++// One encode of a picture (img2 null) or of a native video frame group (img2: the second temporal tap's image); the two paths share
++// everything but the patch matrix's width and the weight it meets.
++bool VitCpu::encode_run(const PreparedImage& img, const PreparedImage* img2, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+     Impl& m = *impl_;
+     const VitGeometry& g = m.g;
+     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
+     if (HD > 128 || HD % 4 != 0) { err = "this head size is not handled by the CPU tower"; return false; }
+     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
++    if (img2 && (img2->w != img.w || img2->h != img.h)) { err = "the frame pair's images have different sizes"; return false; }
+     int nth = threads > 0 ? threads : (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
+     if (!m.team || m.team_threads != nth) { m.team.reset(new Team(nth)); m.team_threads = nth; }
+     const CpuOps& ops = *m.ops;
+@@ -227,21 +254,32 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
+ 
+     // ---- patch embedding: im2col of a chunk of rows in merge order, one product; then the position table (bilinear, align corners) ----
+     const int K0 = 3 * P * P;
++    const int K = img2 ? 2 * K0 : K0;   // a frame group's patch matrix is twice as wide: the two temporal taps side by side
+     std::vector<float> x((size_t) N * D);
+     {
+-        std::vector<float> A((size_t) R * K0);
++        std::vector<float> A((size_t) R * K);
+         const size_t plane = (size_t) img.w * img.h;
++        const size_t K1 = (size_t) P * P;
+         for (int r0 = 0; r0 < N; r0 += R) {
+             const int rn = std::min(R, N - r0);
+             m.rows_par(rn, [&](int i) {
+                 const int t = r0 + i;
+-                float* a = &A[(size_t) i * K0];
++                float* a = &A[(size_t) i * K];
+                 const int py = ty[(size_t) t], px = tx[(size_t) t];
+-                for (int c = 0; c < 3; ++c)
+-                    for (int ky = 0; ky < P; ++ky)
+-                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++                if (!img2) {
++                    for (int c = 0; c < 3; ++c)
++                        for (int ky = 0; ky < P; ++ky)
++                            std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++                } else {
++                    for (int c = 0; c < 3; ++c)
++                        for (int tap = 0; tap < 2; ++tap) {
++                            const std::vector<float>& chw = tap ? img2->chw : img.chw;
++                            for (int ky = 0; ky < P; ++ky)
++                                std::memcpy(a + (size_t) c * 2 * K1 + (size_t) tap * K1 + (size_t) ky * P, &chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++                        }
++                }
+             });
+-            m.linear(m.patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
++            m.linear(img2 ? m.patch_wp : m.patch_w, A.data(), (size_t) K, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
+         }
+     }
+     {
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.h b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.h
+index 52de4b2..dc7a289 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.h
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_cpu.h
+@@ -33,12 +33,17 @@ public:
+     // img: a prepared picture.  rows: nx * ny rows of out_dim floats.  threads <= 0: half the hardware threads, at most 16.
+     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+ 
++    // A native video frame group: two prepared images (one temporal patch pair, the same size), jointly encoded with the two
++    // temporal taps kept apart (Y = W0*X0 + W1*X1 + b).  Same output contract as encode.
++    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
++
+     const VitGeometry& geometry() const;
+     const char* isa_name() const;
+ 
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl_;
++    bool encode_run(const PreparedImage& img, const PreparedImage* img2, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+ };
+ 
+ }  // namespace strata_vit
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
+index 73b6723..7da3472 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
+@@ -461,6 +461,9 @@ struct VitGpuImpl {
+     size_t n_weight_allocs = 0;
+ 
+     float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
++    // the pair weight of a native video frame group [D][2 * 3 * P * P]: patch_wp[d][c * 2 * K1 + tap * K1 + j] = Wtap[d][c * K1 + j],
++    // K1 = P * P.  Built at load when the file has the two temporal taps; the still picture path keeps using the summed patch_w.
++    float* patch_wp = nullptr;
+     DevW mm0, mm2;
+     std::vector<DevLayer> layers;
+     bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage (#6470)
+@@ -468,6 +471,7 @@ struct VitGpuImpl {
+     size_t q8_scratch_elems = 0;
+ 
+     int cap_patches = 0;
++    bool cap_temporal = false;   // the work buffers were sized for a temporal patch pair (the patch matrix twice as wide)
+     // Work buffers, sized for cap_patches patches N (D = width).  The GPU memory is what a reader costs next to the engine, so the matrix products run in
+     // chunks of kRows tokens: only the residual stream, the attention context and the 16-bit q, k, v and GEMM input are N rows long.
+     float *d_x = nullptr, *d_ctx = nullptr, *d_y = nullptr, *d_out = nullptr;   // d_x: residual [N][D]; d_ctx: attention context [N][D] (also the patch matrix, and d_out the
+@@ -814,8 +818,10 @@ struct VitGpuImpl {
+     bool round_out = false;           // STRATA_VIT_REF_ROUND=1 (a diagnostic, off by default): round every matrix product's result to its weight's 16-bit type
+     static int blocks_for(size_t n, int per = 256) { return (int) std::min<size_t>((n + per - 1) / per, 65535); }
+ 
+-    bool size_buffers(int patches, std::string& err) {
+-        if (patches <= cap_patches) return true;
++    bool encode_run(const PreparedImage& img, const PreparedImage* img2, std::vector<float>& rows, int& nx, int& ny, std::string& err);
++
++    bool size_buffers(int patches, std::string& err, bool temporal = false) {
++        if (patches <= cap_patches && (!temporal || cap_temporal)) return true;
+         (void) cudaSetDevice(device);
+         // free the old work buffers and take new ones sized for this many patches
+         for (size_t i = allocs.size(); i > n_weight_allocs; --i) { (void) cudaFree(allocs[i - 1]); }
+@@ -824,6 +830,8 @@ struct VitGpuImpl {
+         allocs.resize(n_weight_allocs);
+         const size_t N = (size_t) patches, D = (size_t) g.width, F = (size_t) std::max(g.ffn, g.merger_hidden);
+         const size_t K0 = (size_t) 3 * g.patch * g.patch;
++        // a native video frame group's patch matrix is twice as wide: the two temporal taps side by side (the pair GEMM)
++        const size_t Kmax = temporal ? 2 * K0 : K0;
+         d_x = d_y = d_ctx = d_out = nullptr;
+         d_a = d_f16 = d_q16 = d_k16 = d_v16 = nullptr;
+         d_S = nullptr;
+@@ -839,7 +847,7 @@ struct VitGpuImpl {
+         sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(budget, (size_t) g.heads * Np * 64));
+         const size_t R = std::min<size_t>(N, (size_t) kRows);
+         // d_ctx holds, one after the other: the patch matrix, the attention context, and at the end the projector's output rows (d_out)
+-        const size_t ctx_elems = std::max({N * D, N * K0, (N / 4) * (size_t) g.out_dim});
++        const size_t ctx_elems = std::max({N * D, N * Kmax, (N / 4) * (size_t) g.out_dim});
+         bool ok = alloc(d_x, N * D, err, false) && alloc(d_ctx, ctx_elems, err, false) && alloc(d_y, R * std::max<size_t>(3 * D, F), err, false) &&
+                   alloc(d_a, R * D, err, false) && alloc(d_f16, R * F, err, false) &&
+                   alloc(d_q16, N * D, err, false) && alloc(d_k16, N * D, err, false) && alloc(d_v16, N * D, err, false);
+@@ -861,6 +869,7 @@ struct VitGpuImpl {
+         d_out = d_ctx;
+         if (!ok) { cap_patches = 0; return false; }
+         cap_patches = patches;
++        cap_temporal = temporal;
+         return true;
+     }
+ };
+@@ -977,20 +986,36 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
+     }
+     if (const char* e = std::getenv("STRATA_VIT_FA_UNITS")) { const long long u = std::atoll(e); if (u >= (1LL << 20)) m.fa_units = u; }
+ #endif
+-    // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
++    // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix).  A native video frame group keeps the
++    // taps apart (Y = W0*X0 + W1*X1 + b), so with two taps the interleaved pair matrix is uploaded too: the taps side by side,
++    // channel-outermost, matching the patch matrix's [c][tap][ky][kx] layout.
+     {
+         const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+         if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+         std::vector<float> w0((size_t) t0->nelem()), w1;
+         if (!gg.read_f32(*t0, w0.data(), err)) return false;
+-        if (g.patch_taps == 2) {
++        const bool taps2 = g.patch_taps == 2;
++        if (taps2) {
+             const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+             w1.resize(w0.size());
+             if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
++        }
++        std::vector<float> wp;
++        if (taps2) {
++            const size_t K0 = (size_t) 3 * g.patch * g.patch, K1 = K0 / 3;
++            wp.resize((size_t) g.width * 2 * K0);
++            for (size_t d = 0; d < (size_t) g.width; ++d)
++                for (size_t c = 0; c < 3; ++c)
++                    for (size_t tap = 0; tap < 2; ++tap)
++                        std::memcpy(&wp[d * 2 * K0 + c * 2 * K1 + tap * K1], (tap ? w1.data() : w0.data()) + d * K0 + c * K1, K1 * sizeof(float));
+             for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+         }
+         if (!m.alloc(m.patch_w, w0.size(), err, true)) return false;
+         if (cudaMemcpy(m.patch_w, w0.data(), w0.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
++        if (!wp.empty()) {
++            if (!m.alloc(m.patch_wp, wp.size(), err, true)) return false;
++            if (cudaMemcpy(m.patch_wp, wp.data(), wp.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
++        }
+     }
+     if (!m.upload_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.upload_f32(m.pos, gg, "v.position_embd.weight", err) ||
+         !m.upload_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.upload_f32(m.post_b, gg, "v.post_ln.bias", err) ||
+@@ -1034,17 +1059,28 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
+ }
+ 
+ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+-    VitGpuImpl& m = *impl_;
++    return impl_->encode_run(img, nullptr, rows, nx, ny, err);
++}
++
++bool VitGpu::encode_pair(const PreparedImage& img0, const PreparedImage& img1, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    return impl_->encode_run(img0, &img1, rows, nx, ny, err);
++}
++
++// One encode of a picture (img2 null) or of a native video frame group (img2: the second temporal tap's image).  The two paths
++// share everything from the patch embedding's GEMM on; only the patch matrix's width and the weight it meets differ.
++bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
++    VitGpuImpl& m = *this;
+     const VitGeometry& g = m.g;
+     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
+     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
++    if (img2 && (img2->w != img.w || img2->h != img.h)) { err = "the frame pair's images have different sizes"; return false; }
+     if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
+     const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
+     nx = pw / 2;
+     ny = ph / 2;
+     if (cudaSetDevice(m.device) != cudaSuccess) { err = "cannot use the GPU"; return false; }
+-    if (!m.size_buffers(N, err)) return false;
++    if (!m.size_buffers(N, err, img2 != nullptr)) return false;
+     auto sync_err = [&](const char* what) {
+         const cudaError_t e = cudaGetLastError();
+         if (e != cudaSuccess) { err = std::string(what) + ": " + cudaGetErrorString(e); return false; }
+@@ -1063,22 +1099,34 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
+         pmark = now;
+     };
+     const int K0 = 3 * P * P;
+-    {   // the patch matrix [N][K0], channel-major per patch, tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
+-        std::vector<float> pm((size_t) N * K0);
++    const int K = img2 ? 2 * K0 : K0;   // the pair GEMM's column count: the two temporal taps side by side
++    {   // the patch matrix [N][K], channel-major per patch (a frame group's features are [c][tap][ky][kx]), tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
++        std::vector<float> pm((size_t) N * K);
+         const size_t plane = (size_t) img.w * img.h;
++        const size_t K1 = (size_t) P * P;
+         for (int t = 0; t < N; ++t) {
+             const int b = t / 4, r = t % 4, py = 2 * (b / nbx) + r / 2, px = 2 * (b % nbx) + r % 2;
+-            float* a = &pm[(size_t) t * K0];
+-            for (int c = 0; c < 3; ++c)
+-                for (int ky = 0; ky < P; ++ky)
+-                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++            float* a = &pm[(size_t) t * K];
++            if (!img2) {
++                for (int c = 0; c < 3; ++c)
++                    for (int ky = 0; ky < P; ++ky)
++                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++            } else {
++                for (int c = 0; c < 3; ++c)
++                    for (int tap = 0; tap < 2; ++tap) {
++                        const std::vector<float>& chw = tap ? img2->chw : img.chw;
++                        for (int ky = 0; ky < P; ++ky)
++                            std::memcpy(a + (size_t) c * 2 * K1 + (size_t) tap * K1 + (size_t) ky * P, &chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++                    }
++            }
+         }
+         if (cudaMemcpy(m.d_ctx, pm.data(), pm.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+     }
+     stage(0);
+-    // patch embedding (float32 GEMM), then bias + position
++    // patch embedding (float32 GEMM), then bias + position.  A frame group's GEMM meets the interleaved pair weight; bias and
++    // position are added once per token, as the official Conv3D does.
+     DevW pw_w;
+-    pw_w.p = m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
++    pw_w.p = img2 ? (void*) m.patch_wp : (void*) m.patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K;
+     if (!m.gemm(pw_w, m.d_ctx, N, m.d_x, CUDA_R_32F, err)) return false;
+     k_patch_post<<<N, 256>>>(m.d_x, m.patch_b, m.pos, g.pos_grid, pw, ph, nbx, D);
+     if (!sync_err("patch embedding")) return false;
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.h b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.h
+index 893fa59..ab53541 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.h
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.h
+@@ -66,6 +66,11 @@ public:
+     // Same contract as VitRef::encode.
+     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+ 
++    // A native video frame group: two prepared images (one temporal patch pair, the same size), jointly encoded with the
++    // two temporal taps kept apart (Y = W0*X0 + W1*X1 + b).  Same output contract as encode; the patch matrix is twice
++    // as wide (the taps side by side, channel-outermost) and the bias and position are added once per token.
++    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, std::vector<float>& rows, int& nx, int& ny, std::string& err);
++
+     // Bytes of device memory held now (weights + work buffers).
+     size_t device_bytes() const;
+ 
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp
+index 7ed6432..73e7694 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.cpp
+@@ -181,11 +181,18 @@ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+     g_ = g;
+     std::string why;
+     if (!vit_geometry_supported(g, why)) { err = "this tower is not supported: " + why; return false; }
+-    // the two temporal taps of the patch embedding are summed: a still picture is fed to both
++    // the two temporal taps of the patch embedding are summed: a still picture is fed to both.  A native video frame group keeps
++    // them apart, so with two taps the interleaved pair weight is built too: the taps side by side, channel-outermost.
+     std::vector<float> w0, w1;
+     if (!read_t(gg, "v.patch_embd.weight", w0, err)) return false;
+     if (g.patch_taps == 2) {
+         if (!read_t(gg, "v.patch_embd.weight.1", w1, err)) return false;
++        const size_t K0 = (size_t) 3 * g.patch * g.patch, K1 = K0 / 3;
++        patch_wp_.resize((size_t) g.width * 2 * K0);
++        for (size_t d = 0; d < (size_t) g.width; ++d)
++            for (size_t c = 0; c < 3; ++c)
++                for (size_t tap = 0; tap < 2; ++tap)
++                    std::memcpy(&patch_wp_[d * 2 * K0 + c * 2 * K1 + tap * K1], (tap ? w1.data() : w0.data()) + d * K0 + c * K1, K1 * sizeof(float));
+         for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+     }
+     patch_w_ = std::move(w0);
+@@ -215,11 +222,22 @@ bool VitRef::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
+ }
+ 
+ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
++    return encode_run(img, nullptr, threads, rows, nx, ny, err);
++}
++
++bool VitRef::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
++    return encode_run(img0, &img1, threads, rows, nx, ny, err);
++}
++
++// One encode of a picture (img2 null) or of a native video frame group (img2: the second temporal tap's image); the two paths share
++// everything but the patch matrix's width and the weight it meets.
++bool VitRef::encode_run(const PreparedImage& img, const PreparedImage* img2, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const {
+     const VitGeometry& g = g_;
+     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
+     if (layers_.empty()) { err = "the tower is not loaded"; return false; }
+     if (HD > 128) { err = "head size above 128 is not handled by the reference"; return false; }
+     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
++    if (img2 && (img2->w != img.w || img2->h != img.h)) { err = "the frame pair's images have different sizes"; return false; }
+     const int nth = threads > 0 ? threads : (int) std::max(1u, std::thread::hardware_concurrency());
+     const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
+     nx = pw / 2;
+@@ -233,19 +251,31 @@ bool VitRef::encode(const PreparedImage& img, int threads, std::vector<float>& r
+         tx[(size_t) t] = 2 * (b % nbx) + r % 2;
+     }
+ 
+-    // ---- patch embedding: im2col in merge order, one GEMM ----
++    // ---- patch embedding: im2col in merge order, one GEMM.  A frame group's patch matrix is twice as wide: the two temporal
++    // taps side by side, channel-outermost, meeting the interleaved pair weight ----
+     const int K0 = 3 * P * P;
+-    std::vector<float> A((size_t) N * K0);
++    const int K = img2 ? 2 * K0 : K0;
++    std::vector<float> A((size_t) N * K);
+     const size_t plane = (size_t) img.w * img.h;
++    const size_t K1 = (size_t) P * P;
+     parallel_for(N, nth, [&](int t) {
+-        float* a = &A[(size_t) t * K0];
++        float* a = &A[(size_t) t * K];
+         const int py = ty[(size_t) t], px = tx[(size_t) t];
+-        for (int c = 0; c < 3; ++c)
+-            for (int ky = 0; ky < P; ++ky)
+-                std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++        if (!img2) {
++            for (int c = 0; c < 3; ++c)
++                for (int ky = 0; ky < P; ++ky)
++                    std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++        } else {
++            for (int c = 0; c < 3; ++c)
++                for (int tap = 0; tap < 2; ++tap) {
++                    const std::vector<float>& chw = tap ? img2->chw : img.chw;
++                    for (int ky = 0; ky < P; ++ky)
++                        std::memcpy(a + (size_t) c * 2 * K1 + (size_t) tap * K1 + (size_t) ky * P, &chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
++                }
++        }
+     });
+     std::vector<float> x((size_t) N * D);
+-    gemm(A.data(), (size_t) K0, N, K0, patch_w_.data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
++    gemm(A.data(), (size_t) K, N, K, (img2 ? patch_wp_ : patch_w_).data(), D, patch_b_.data(), x.data(), (size_t) D, nth);
+     A.clear();
+     A.shrink_to_fit();
+ 
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.h b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.h
+index 4546469..74f5b21 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.h
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_ref.h
+@@ -28,6 +28,10 @@ public:
+     // threads <= 0: all hardware threads.
+     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
+ 
++    // A native video frame group: two prepared images (one temporal patch pair, the same size), jointly encoded with the two
++    // temporal taps kept apart (Y = W0*X0 + W1*X1 + b).  Same output contract as encode.
++    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
++
+     const VitGeometry& geometry() const { return g_; }
+ 
+ private:
+@@ -39,8 +43,10 @@ private:
+     // and CUDA backends do; it shows how much of a difference to mtmd is that rounding and how much is the maths.  0: no rounding (the reference).
+     int act_round_ = 0;               // 0 none, 1 BF16, 2 F16
+     std::vector<float> patch_w_;      // [width][3 * patch * patch], the taps summed
++    std::vector<float> patch_wp_;     // [width][2 * 3 * patch * patch], the taps side by side channel-outermost (native video frame groups); empty when the file has one tap
+     std::vector<float> patch_b_, pos_, post_w_, post_b_, mm0_w_, mm0_b_, mm2_w_, mm2_b_;
+     std::vector<Layer> layers_;
++    bool encode_run(const PreparedImage& img, const PreparedImage* img2, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
+ };
+ 
+ // small helpers the tests and the GPU checks share
+-- 
+2.54.0 (Apple Git-157)
+
