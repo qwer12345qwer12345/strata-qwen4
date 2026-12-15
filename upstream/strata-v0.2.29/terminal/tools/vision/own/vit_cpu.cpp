@@ -40,7 +40,7 @@ struct VitCpu::Impl {
     const CpuOps* ops = nullptr;
     int act_round = 0;                  // STRATA_VIT_REF_ROUND: 0 none, 1 BF16, 2 F16 (the weight's type)
     std::vector<float> patch_b, pos, post_w, post_b, mm0_b, mm2_b;
-    Mat patch_w, mm0, mm2;
+    Mat patch_w, patch_wp, mm0, mm2;   // patch_wp: the interleaved pair weight of a native video frame group, [D][2 * 3 * P * P], built at load when the file has the two temporal taps
     std::vector<Layer> layers;
     std::unique_ptr<Team> team;
     int team_threads = 0;
@@ -152,16 +152,32 @@ bool VitCpu::load(const Gguf& gg, const VitGeometry& g, std::string& err) {
         std::vector<float> w((size_t) t0->nelem());
         if (!gg.read_f32(*t0, w.data(), err)) return false;
         if (w.size() != (size_t) g.width * 3 * g.patch * g.patch) { err = "the patch embedding has an unexpected size"; return false; }
-        if (g.patch_taps == 2) {
+        const bool taps2 = g.patch_taps == 2;
+        std::vector<float> wp;
+        if (taps2) {
             const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
             std::vector<float> w1(w.size());
             if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
+            // the pair weight of a native video frame group: the taps side by side, channel-outermost, matching the patch
+            // matrix's [c][tap][ky][kx] layout; then the still picture path's summed weight as before
+            const size_t K0 = (size_t) 3 * g.patch * g.patch, K1 = K0 / 3;
+            wp.resize((size_t) g.width * 2 * K0);
+            for (size_t d = 0; d < (size_t) g.width; ++d)
+                for (size_t c = 0; c < 3; ++c)
+                    for (size_t tap = 0; tap < 2; ++tap)
+                        std::memcpy(&wp[d * 2 * K0 + c * 2 * K1 + tap * K1], (tap ? w1.data() : w.data()) + d * K0 + c * K1, K1 * sizeof(float));
             for (size_t i = 0; i < w.size(); ++i) w[i] += w1[i];
         }
         m.patch_w.kind = 0;
         m.patch_w.rows = g.width;
         m.patch_w.cols = 3 * g.patch * g.patch;
         m.patch_w.f32 = std::move(w);
+        if (!wp.empty()) {
+            m.patch_wp.kind = 0;
+            m.patch_wp.rows = g.width;
+            m.patch_wp.cols = (int) m.patch_w.cols * 2;
+            m.patch_wp.f32 = std::move(wp);
+        }
     }
     if (!m.read_f(gg, "v.patch_embd.bias", m.patch_b, err) || !m.read_f(gg, "v.position_embd.weight", m.pos, err) || !m.read_f(gg, "v.post_ln.weight", m.post_w, err) ||
         !m.read_f(gg, "v.post_ln.bias", m.post_b, err) || !m.read_m(gg, "mm.0.weight", m.mm0, err) || !m.read_f(gg, "mm.0.bias", m.mm0_b, err) ||
@@ -192,12 +208,23 @@ int vit_cpu_round_kind(int weight_kind, const char* env) {
 }
 
 bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    return encode_run(img, nullptr, threads, rows, nx, ny, err);
+}
+
+bool VitCpu::encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+    return encode_run(img0, &img1, threads, rows, nx, ny, err);
+}
+
+// One encode of a picture (img2 null) or of a native video frame group (img2: the second temporal tap's image); the two paths share
+// everything but the patch matrix's width and the weight it meets.
+bool VitCpu::encode_run(const PreparedImage& img, const PreparedImage* img2, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     Impl& m = *impl_;
     const VitGeometry& g = m.g;
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
     if (HD > 128 || HD % 4 != 0) { err = "this head size is not handled by the CPU tower"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
+    if (img2 && (img2->w != img.w || img2->h != img.h)) { err = "the frame pair's images have different sizes"; return false; }
     int nth = threads > 0 ? threads : (int) std::max(1u, std::min(16u, std::thread::hardware_concurrency() / 2));
     if (!m.team || m.team_threads != nth) { m.team.reset(new Team(nth)); m.team_threads = nth; }
     const CpuOps& ops = *m.ops;
@@ -227,21 +254,32 @@ bool VitCpu::encode(const PreparedImage& img, int threads, std::vector<float>& r
 
     // ---- patch embedding: im2col of a chunk of rows in merge order, one product; then the position table (bilinear, align corners) ----
     const int K0 = 3 * P * P;
+    const int K = img2 ? 2 * K0 : K0;   // a frame group's patch matrix is twice as wide: the two temporal taps side by side
     std::vector<float> x((size_t) N * D);
     {
-        std::vector<float> A((size_t) R * K0);
+        std::vector<float> A((size_t) R * K);
         const size_t plane = (size_t) img.w * img.h;
+        const size_t K1 = (size_t) P * P;
         for (int r0 = 0; r0 < N; r0 += R) {
             const int rn = std::min(R, N - r0);
             m.rows_par(rn, [&](int i) {
                 const int t = r0 + i;
-                float* a = &A[(size_t) i * K0];
+                float* a = &A[(size_t) i * K];
                 const int py = ty[(size_t) t], px = tx[(size_t) t];
-                for (int c = 0; c < 3; ++c)
-                    for (int ky = 0; ky < P; ++ky)
-                        std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+                if (!img2) {
+                    for (int c = 0; c < 3; ++c)
+                        for (int ky = 0; ky < P; ++ky)
+                            std::memcpy(a + (size_t) c * P * P + (size_t) ky * P, &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+                } else {
+                    for (int c = 0; c < 3; ++c)
+                        for (int tap = 0; tap < 2; ++tap) {
+                            const std::vector<float>& chw = tap ? img2->chw : img.chw;
+                            for (int ky = 0; ky < P; ++ky)
+                                std::memcpy(a + (size_t) c * 2 * K1 + (size_t) tap * K1 + (size_t) ky * P, &chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P], (size_t) P * sizeof(float));
+                        }
+                }
             });
-            m.linear(m.patch_w, A.data(), (size_t) K0, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
+            m.linear(img2 ? m.patch_wp : m.patch_w, A.data(), (size_t) K, rn, x.data() + (size_t) r0 * D, (size_t) D, 0, m.patch_b.data(), false, scratch);
         }
     }
     {

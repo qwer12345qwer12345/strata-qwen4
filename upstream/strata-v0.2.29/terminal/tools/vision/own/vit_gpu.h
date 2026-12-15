@@ -66,6 +66,11 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // A native video frame group: two prepared images (one temporal patch pair, the same size), jointly encoded with the
+    // two temporal taps kept apart (Y = W0*X0 + W1*X1 + b).  Same output contract as encode; the patch matrix is twice
+    // as wide (the taps side by side, channel-outermost) and the bias and position are added once per token.
+    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 
