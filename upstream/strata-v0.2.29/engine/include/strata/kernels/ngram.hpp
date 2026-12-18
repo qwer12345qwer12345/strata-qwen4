@@ -199,6 +199,10 @@ public:
     bool collect(float* out2560, std::string& err);
     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
     void prefetch_rows(const uint32_t* rows16);
+    /// STRATA_PLE_EG=3: queue kernel readahead (MADV_WILLNEED) for the pages of `nr` scattered rows, so a
+    /// gather that follows finds them warm instead of taking serial NVMe demand faults.  Mmap mode only;
+    /// a hint cannot change a value.  No-op when the table is locked or fully faulted.
+    void hint_rows(const uint32_t* rows, size_t nr);
     void wait_prefetches();
     /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not

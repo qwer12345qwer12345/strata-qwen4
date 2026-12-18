@@ -9840,6 +9840,21 @@ int main(int argc, char** argv) {
     bool wddm_discrete = false;
     int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
+    // What the load allocates AFTER the cache, on every sizing path: the prompt path's own buffers when it does not
+    // borrow, and the draft head that binds after the cache (0.1.27's CJK subset made the head and logits ~110-180
+    // MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)).  The auto branch prices
+    // the late allocation on top (#4474 / #6128); the explicit path prices these two below, at the sizing.  (With a
+    // layer split the slot drafters bind on the last stage, whose cache is sized from what is free there.)
+    const int64_t prefill_mib = owned_prefill_mib();
+    int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
+                           ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+                           : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+    if (stages.empty())
+        for (const auto& d : slot_mtp)
+            mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+#if defined(STRATA_HAVE_DFLASH2)
+    if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+#endif
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
         if (g_warm_thr.joinable()) g_warm_thr.join();
@@ -9952,19 +9967,6 @@ int main(int argc, char** argv) {
                 (void) cudaGetLastError();
             }
         }
-        const int64_t prefill_mib = owned_prefill_mib();
-        // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
-        // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
-        int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
-                               ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
-                               : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
-        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
-        if (stages.empty())
-            for (const auto& d : slot_mtp)
-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
-#if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
-#endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
         // Heterogeneous packs (GSQ-RCO, UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix larger outlier layers with
@@ -10212,7 +10214,6 @@ int main(int argc, char** argv) {
         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
         size_t free_b = 0, total_b = 0;
         free_b = strata::core::device_free_bytes(); (void) total_b;
-        const int64_t prefill_mib = owned_prefill_mib();
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + pipe_first;
         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) nibble_max_slot_bytes(), 0);
         if (o.expert_cache > fit) {
@@ -10224,6 +10225,13 @@ int main(int argc, char** argv) {
             o.expert_cache = (int) fit;
         }
     }
+    // The invariant of the sizing above: post-cache allocations are budgeted on EVERY path, auto and explicit alike.
+    // The explicit path had none: --expert-cache N sized against raw free VRAM, and the draft head that binds after
+    // the cache ("the draft vocabulary's head rows do not fit") came out of whatever the cache left.  The late
+    // allocation is priced as the auto path prices it (the explicit path does not probe WDDM: wddm_discrete stays
+    // false here, so this is kLateAllocMib, 0 under STRATA_DEFAULTS=026).
+    if (!auto_cache)
+        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + (strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) << 20);
     // plan v0.3 P6: a native pack's blobs differ per layer, so the same VRAM holds more experts than slots of
     // the largest blob would. The shared cache below sizes slots in profile order.
     // #369: that list does not match --expert-cache-per-layer. A range is layer * quota + n, so a size cut for
@@ -10285,11 +10293,16 @@ int main(int argc, char** argv) {
         // held one slot fewer than asked (--expert-cache 1: none)
         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
         uint64_t used = 0;
-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
-                                 (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
+        // keep_free: the reserve, the pipeline windows and the post-cache allocations on EVERY path (the invariant
+        // above): the draft head binds after the cache and must not come out of what the cache leaves.
+        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first + (size_t) post_cache_extra_b;
         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
         for (const auto& pr : profile) {
+            // --expert-cache N is N slots on the explicit path: a same-shape profile that ranks more pairs (the
+            // learned one, #477) must not pack more slots into the same byte budget - the cache the user configured
+            // stays the cache the user configured, whichever profile of this model loads.
+            if (!auto_cache && (int64_t) sized_slots.size() >= o.expert_cache) break;
             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
             if (used + b > cap) break;
             used += b;
@@ -23323,14 +23336,16 @@ int main(int argc, char** argv) {
             const Clock::time_point d0 = Clock::now();
             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
+            static const bool dec_subdiag = std::getenv("STRATA_HOST_SUBDIAG") != nullptr;
             struct DecSnap {
                 double wait, pool, host, plan, actq, jobs, run;
                 int64_t misses, entries, hits, pcie;
+                double entry_wall, entry_cpu, gather_wall;   // STRATA_HOST_SUBDIAG=1
             };
             auto dec_snap = [&]() {
                 return DecSnap{ver.ms_wait, ver.ms_pool, ver.ms_host, drive.d.ms_plan, drive.d.ms_actq, drive.d.ms_jobs,
                                drive.d.ms_run, drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits,
-                               drive.d.pcie_experts};
+                               drive.d.pcie_experts, ver.ms_entry_wall, ver.ms_entry_cpu, ver.ms_gather_wall};
             };
             const DecSnap ds0 = dec_snap();
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
@@ -25003,6 +25018,10 @@ int main(int argc, char** argv) {
                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
                 }
+                if (dec_subdiag)
+                    std::fprintf(stderr, "strata host subdiag: entry_wall %.3f entry_cpu %.3f gather_wall %.3f ms/window\n",
+                                 (d1.entry_wall - ds0.entry_wall) / w, (d1.entry_cpu - ds0.entry_cpu) / w,
+                                 (d1.gather_wall - ds0.gather_wall) / w);
                 if (aov)
                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
                                  (long long) aov_flips, ver.ms_gate);
@@ -26735,15 +26754,24 @@ int main(int argc, char** argv) {
                             ++n_pf;
                         }
                         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                        // STRATA_PLE_EG=2: collect the predicted window's rows and hand them to the Verifier's
+                        // draft-time gather.  The window rule may still change the tokens (a suffix match, a
+                        // narrower T), so run() re-checks the prefix at ple_rows-known time and falls back.
+                        static const int ple_eg_gen = [] { const char* v = std::getenv("STRATA_PLE_EG"); return v != nullptr ? std::atoi(v) : 0; }();
+                        std::vector<uint32_t> early_rows;
+                        if (ple_eg_gen == 2) early_rows.reserve(((size_t) 1 + (size_t) n_pf) * strata::kernels::PLE_N_HEADS);
                         auto pf = [&](int32_t tok) {
                             uint32_t rows16[strata::kernels::PLE_N_HEADS];
                             strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
                             prev[0] = prev[1];
                             prev[1] = tok;
                             ss.ple.table->prefetch_rows(rows16);
+                            if (ple_eg_gen == 2) early_rows.insert(early_rows.end(), rows16, rows16 + strata::kernels::PLE_N_HEADS);
                         };
                         pf(outv[(size_t) a_]);
                         for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
+                        if (ple_eg_gen == 2 && !early_rows.empty())
+                            ver.ple_begin_early(early_rows.data(), early_rows.size() / strata::kernels::PLE_N_HEADS);
                     }
                 }
                 return true;

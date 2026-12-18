@@ -45,6 +45,7 @@
 #include <map>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::core {
@@ -528,6 +529,20 @@ public:
     bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
+    // STRATA_HOST_SUBDIAG=1 (a measuring build only): ms_host split into the window-entry block's wall and
+    // the host thread's CPU time inside it (wall >> cpu = scheduling preemption; cpu ~ wall = hidden work)
+    // and the k==0 PLE gather's wall.  Zero cost while unset.
+    double ms_entry_wall = 0, ms_entry_cpu = 0, ms_gather_wall = 0;
+    // STRATA_PLE_EG=2: the draft-time PLE gather.  generate.cpp's draft_next starts a gather of the PREDICTED
+    // window rows (the draft's tokens are known then); run() joins it at ple_rows-known time when this window's
+    // rows are a prefix (h_ple_ already holds them), else falls back to EG=1's helper-thread gather.  Bit-exact
+    // by construction: same rows, same order, same dst; the GPU reads h_ple_ only after a window flag, and the
+    // flag rises after the join.
+    std::thread ple_early_th;
+    bool ple_early_ok = true;
+    std::string ple_early_err;
+    std::vector<uint32_t> ple_early_rows;
+    void ple_begin_early(const uint32_t* rows, size_t nt);
     int64_t windows = 0;
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.

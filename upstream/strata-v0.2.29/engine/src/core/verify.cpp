@@ -52,6 +52,7 @@
 #include "strata/core/nv8211.hpp"
 #endif
 #include <filesystem>
+#include "strata/kernels/ple_prefix.hpp"
 
 // STRATA_QSA_CAPTURE (research; off by default): the indexer's real-tensor capture config, read once (the
 // STRATA_QSA_ROWS pattern); an unusable value disables the facility with a warning - the engine keeps running.
@@ -131,6 +132,7 @@ bool nv8211_batch_wide() {
 #include <thread>
 #include <vector>
 #include <chrono>
+#include <ctime>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -163,6 +165,19 @@ namespace {
 constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+// STRATA_HOST_SUBDIAG=1: the calling (host) thread's CPU time in ms — the entry block's wall vs its CPU
+// separates hidden work from a scheduling preemption.  Never called while unset.
+bool host_subdiag_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_HOST_SUBDIAG"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
+double thread_cpu_ms() {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    timespec ts {};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
+#endif
+    return 0;
+}
 const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
 inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
 // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
@@ -822,6 +837,7 @@ void Verifier::diag(std::FILE* f) const {
 
 
 Verifier::~Verifier() {
+    if (ple_early_th.joinable()) ple_early_th.join();   // STRATA_PLE_EG=2: no draft-time gather may outlive the table
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
     metal_ = nullptr;
@@ -4494,6 +4510,21 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels\n", T, nn, nk);
     }
 #endif
+    // Diagnostic (STRATA_GRAPH_DOT_DIR, a measuring build only): this window's graph topology, after the last
+    // graph edit (node priorities) and before instantiate destroys the graph object.  flags=0, no export in a
+    // replay, no forced sync.  capture() is cached per (T, tree, sel_long, ar) key, so each dump is the first
+    // capture of that shape; gen counts an eviction's re-capture.
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (const char* dot_dir = std::getenv("STRATA_GRAPH_DOT_DIR"); dot_dir != nullptr && dot_dir[0] != '\0') {
+        static std::atomic<int> dot_gen{0};
+        char dot_path[640];
+        std::snprintf(dot_path, sizeof dot_path, "%s/win_T%d_%s_sl%d_%s_g%d.dot", dot_dir, T,
+                      is_tree ? "tree" : "flat", sel_long_, ar_off_ ? "nr" : "ar", dot_gen.fetch_add(1));
+        const cudaError_t de = cudaGraphDebugDotPrint(graph, dot_path, 0);
+        std::fprintf(stderr, "strata verify: DOT %s: %s\n", dot_path,
+                     de == cudaSuccess ? "exported" : cudaGetErrorString(de));
+    }
+#endif
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
     cudaGraphDestroy(graph);
     if (!made) return false;
@@ -4702,6 +4733,25 @@ bool Verifier::capture_commit(std::string& err) {
     const bool made = instantiate_evicting(commit_exec_, graph, {}, "verify: commit instantiate: ", err, 0);
     cudaGraphDestroy(graph);
     return made;
+}
+
+// STRATA_PLE_EG=2: start the PLE gather for the rows the next window is predicted to hold, during the draft
+// (the host is between rounds; the GPU is done with the draft graph).  run() re-checks the prefix when the
+// real ple_rows are known and falls back when the window rule changed the tokens.
+void Verifier::ple_begin_early(const uint32_t* rows, size_t nt) {
+    if (!rows || !nt || !ss_ || !ss_->ple.ready() || !ple_stage() || !h_ple_ || max_t_ <= 0) return;
+    nt = std::min(nt, (size_t) max_t_);   // h_ple_ holds max_t_ rows; a window can never use more
+    if (ple_early_th.joinable()) ple_early_th.join();   // a stale round's gather (an error path left it)
+    ple_early_rows.assign(rows, rows + nt * (size_t) strata::kernels::PLE_N_HEADS);
+    ple_early_ok = true;
+    ple_early_err.clear();
+    try {
+        ple_early_th = std::thread([this, nt] {
+            if (!ss_->ple.table->gather_batch(ple_early_rows.data(), nt, h_ple_, ple_early_err)) ple_early_ok = false;
+        });
+    } catch (const std::system_error&) {
+        // run() gathers the actual window if there is no speculative worker.
+    }
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
@@ -5047,6 +5097,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
+    const double entry_cpu0 = host_subdiag_on() ? thread_cpu_ms() : 0;
     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
     staged_ = false;
 #ifdef STRATA_WITH_LOOP
@@ -5079,6 +5130,49 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 prev[1] = tokens[t];
                 ss.ple.table->prefetch_rows(ple_rows + t * PLE_N_HEADS);
             }
+        }
+    }
+    // STRATA_PLE_EG (bit-exact): get this window's PLE rows off the k == 0 flag chain.
+    //   =1 (default): a helper thread gathers from here (ple_rows are known), overlapping the launch and Layer 0's
+    //       doorbell/plan/pool; k == 0 only joins.  Measured (W23/W25, production fingerprint): gather 0.714 ->
+    //       0.481 ms/window, ms/win -2.9%.  A spawn failure leaves ple_th unjoinable and the k == 0 site gathers
+    //       synchronously (the pre-EG path).
+    //   =0: the pre-EG behaviour -- gather at k == 0 on this thread (escape hatch).
+    //   =2: draft-time gather of the predicted rows + prefix-match join.  REJECTED (W24 + W24-replication):
+    //       ms/win 13.85/13.86 vs =1's 13.63 -- the prefix match rarely hits (suffix/deferred drafts return
+    //       before the row collection), so a mismatching window pays =1's cost plus a wasted draft-phase gather.
+    //   =3: =1 plus a MADV_WILLNEED hint before the gather.  REJECTED (W25): gather 0.429 vs 0.481 -- inside
+    //       the per-window noise, 2/10 requests worse; readahead is an async hint and does not land in time.
+    // The GPU reads h_ple_ only after a flag of this window, and every such flag rises after the join, so the
+    // order is unchanged: same rows, same order, same bits.  The guard joins on every return path.
+    static const int ple_eg = [] { const char* v = std::getenv("STRATA_PLE_EG"); return v != nullptr ? std::atoi(v) : 1; }();
+    bool ple_entry_done = false;   // h_ple_ already holds this window's rows (EG=2's draft-time gather)
+    if (ple_eg >= 2 && do_ple && ple_early_th.joinable()) {
+        ple_early_th.join();
+        // A shorter prediction leaves stale rows in h_ple_. Retry the entire
+        // actual window on any miss, including failed speculative reads.
+        ple_entry_done = ple_early_ok && ple_covers(ple_early_rows.data(), ple_early_rows.size(),
+                                                   ple_rows, (size_t) T * PLE_N_HEADS);
+    }
+    std::thread ple_th;
+    bool ple_ok = true;
+    std::string ple_err;
+    struct PleJoin {
+        std::thread* th;
+        ~PleJoin() { if (th->joinable()) th->join(); }
+    } ple_join{&ple_th};
+    if (ple_eg >= 1 && !ple_entry_done && do_ple && !pre && !ar_on() && !peer_autonomous_) {
+        try {
+            ple_th = std::thread([&, this] {
+                // STRATA_PLE_EG=3: queue readahead for these rows first.  The gather is dominated by NVMe demand
+                // faults on pages evicted from the 20 GiB mmap (90-byte rows scattered over pages); readahead
+                // reads them in parallel, so the gather's faults land on warm pages.  A hint changes no value.
+                if (ple_eg >= 3)
+                    ss.ple.table->hint_rows(ple_rows, (size_t) T * PLE_N_HEADS);
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, ple_err)) ple_ok = false;
+            });
+        } catch (const std::system_error&) {
+            // Out of threads: ple_th stays unjoinable, so the k == 0 site gathers synchronously (the pre-EG path).
         }
     }
 #if defined(STRATA_VERIFY_HGL)
@@ -5115,7 +5209,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
         std::atomic_thread_fence(std::memory_order_seq_cst);
         trace_ev("WINDOW", -1, -1, pos0 * 16 + T);
-        ms_host += ms_since(t0);
+        const double w_entry = ms_since(t0);
+        ms_host += w_entry;
+        if (host_subdiag_on()) { ms_entry_wall += w_entry; ms_entry_cpu += thread_cpu_ms() - entry_cpu0; }
         VDBG("staged; launching\n");
         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
         if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
@@ -5374,11 +5470,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple) {
-            const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!ple_entry_done) {
+                const Clock::time_point tp = Clock::now();
+                if (ple_th.joinable()) {   // STRATA_PLE_EG: the helper gathered while this thread served Layer 0
+                    ple_th.join();
+                    if (!ple_ok) { err = ple_err.empty() ? "verify: the early PLE gather failed" : ple_err; return false; }
+                } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+                const double w_gather = ms_since(tp);
+                ms_host += w_gather;
+                if (host_subdiag_on()) ms_gather_wall += w_gather;
+            }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
-            ms_host += ms_since(tp);
         }
         if (!(test_stall && k + 1 == steps)) {
             if (!sink_.peer_signals_flag) *flag = want;
