@@ -64,7 +64,7 @@ int qsa_key_i8() {
         // Gate-active marker (the e2e A/B's proof arm B really engaged the gate): printed exactly once, at the
         // first query - engine start.  "off" prints too, so arm A's log states the baseline positively.
         if (singleq::enabled()) {
-            std::fprintf(stderr, "strata: STRATA_SINGLE_MMA=1 INT8 m16n8k32, 16 rows/2112 B, 132 B per key\n");
+            std::fprintf(stderr, "strata: QSA Single MMA INT8 m16n8k32, 16 rows/2112 B, 132 B per key\n");
             return c;
         }
         std::fprintf(stderr, "strata: STRATA_QSA_KEYI8=%d (%s) pooled rows %s\n", c,

@@ -39,6 +39,9 @@
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
+#ifdef STRATA_V009_SM86
+#include "strata/kernels/single_layout.hpp"
+#endif
 #include "strata/core/watchdog_limits.hpp"
 #include "strata/core/adapt_coverage_rules.hpp"
 #include "strata/core/low_vram_rules.hpp"
@@ -3816,6 +3819,19 @@ static bool g_deterministic = false;
 static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
 #else
 int main(int argc, char** argv) {
+#endif
+#ifdef STRATA_V009_SM86
+    // A serving profile owns its storage format. Never infer the format
+    // from an executable name or from the launcher's production release.
+    singleq::serving_default = true;
+    if (!std::getenv("STRATA_QSA_KEYI8")) {
+#ifdef _WIN32
+        _putenv_s("STRATA_QSA_KEYI8", "2");
+#else
+        setenv("STRATA_QSA_KEYI8", "2", 0);
+#endif
+    }
+    std::fprintf(stderr, "strata v009 SM86: QSA=%s\n", singleq::enabled() ? "Single MMA" : "explicit override");
 #endif
     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
@@ -25000,6 +25016,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (dec_timing && dec_windows > 0) {
+#ifdef STRATA_V009_SM86
+                std::fprintf(stderr, "strata v009: completed %lld windows with QSA=%s\n",
+                             (long long) dec_windows, singleq::enabled() ? "Single MMA" : "explicit override");
+#endif
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
                 if (!pl_ran) {

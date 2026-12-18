@@ -620,6 +620,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
+  option(STRATA_V009_SM86 "Use the Sakura Q6_K SM86 serving defaults" OFF)
+  if(STRATA_V009_SM86)
+    if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906 OR STRATA_ENABLE_HIP OR
+       NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "86" OR NOT STRATA_GEOMETRY STREQUAL "q4_lite" OR
+       STRATA_GEOMETRY_FILE OR NOT STRATA_Q6K_EXPERTS OR NOT STRATA_NATIVE_EXPERTS)
+      message(FATAL_ERROR "v009 requires CUDA SM86, q4_lite and native Q6_K experts")
+    endif()
+    target_compile_definitions(strata PRIVATE STRATA_V009_SM86=1)
+  endif()
   strata_utf8_manifest(strata)
   if(MSVC)
     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.

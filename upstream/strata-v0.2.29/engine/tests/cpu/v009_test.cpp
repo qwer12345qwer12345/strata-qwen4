@@ -18,7 +18,8 @@ int main(int argc, char**) {
         !ple_covers(rows, 4, rows, 4)) return 1;
 
     // Each CTest invocation has its own cached environment.
-    const bool single = argc > 1;
+    singleq::serving_default = argc >= 3;
+    const bool single = argc == 2 || argc == 3;
     if (singleq::enabled() != single) return 2;
     for (uint64_t n = 0; n <= 4097; ++n) {
         const auto rounded = single ? ((n + 15) / 16) * 16 : n;
