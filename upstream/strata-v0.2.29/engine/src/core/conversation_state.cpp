@@ -53,6 +53,18 @@ bool prepare_deferred(const SessionState* from, const SessionState* to, std::str
     return sync(error);
 }
 
+// The compact index never accepts a raw FP32 row. Order the spare-row
+// encoder after the dead-row copy on this thread's checkpoint stream.
+bool restore_compact_row(float* pooled, const float* dead, size_t row, int64_t dim, std::string& error, bool queued = true) {
+    cudaStream_t stream;
+    if (conversation_detail::private_stream(stream) != cudaSuccess)
+        return fail(error, "cannot get checkpoint stream for QSA spare row");
+    strata::kernels::qsa_pooled_set_dead(pooled, dead, (int64_t) row, dim, stream);
+    if (!queued && cudaStreamSynchronize(stream) != cudaSuccess)
+        return fail(error, "compact QSA spare row restore failed");
+    return true;  // restore ends with sync(), queued copies are synchronized by the caller
+}
+
 bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
     if (!bytes) return true;
     if (!dst || !src) return fail(error, "missing running-state buffer");
@@ -481,7 +493,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (strata::kernels::qsa_key_f16()) {
+            if (strata::kernels::qsa_key_i8()) {
+                if (!restore_compact_row(st.idx_pooled, st.idx_dead, row, g.idx_key_dim, error)) return false;
+            } else if (strata::kernels::qsa_key_f16()) {
                 // STRATA_QSA_KEYF16: the pooled row is __half - round the host's fp32 dead row and copy 2 B/elem
                 std::vector<__half> hr((size_t) g.idx_key_dim);
                 const float* src_row = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
@@ -521,7 +535,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (strata::kernels::qsa_key_f16())   // the pooled row is __half: the copy converts
+            if (strata::kernels::qsa_key_i8()) {
+                if (!restore_compact_row(b.idx_pooled, b.idx_dead, row, g.idx_key_dim, error, queued)) return false;
+            } else if (strata::kernels::qsa_key_f16())   // the pooled row is __half: the copy converts
                 strata::kernels::qsa_pooled_set_dead(b.idx_pooled, a.idx_dead, (int64_t) row, g.idx_key_dim, nullptr);
             else if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
         }

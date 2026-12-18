@@ -1,4 +1,6 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
+#include "strata/kernels/single_layout.hpp"
+#include "strata/kernels/single.cuh"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include <cuda_runtime.h>
@@ -2717,6 +2719,29 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
     const int kf = qsa_key_f16() ? 1 : 0;   // STRATA_QSA_KEYF16: the pooled rows' dtype (false on HIP)
+    if(singleq::enabled()){
+        static const bool reported = [] {
+            std::fprintf(stderr, "strata qsa: singleq TC engaged\n");
+            return true;
+        }();
+        (void) reported;
+        int groups=int(nq/8), tail=int(nq%8);
+        int reach=active_blocks>0?int(active_blocks):0;
+        if(groups)singleq::launch<8>(pooled,q_idx,steps,max_blocks,scores,(cudaStream_t)stream,reach,groups);
+        int off=groups*8;
+        switch(tail){
+          case 1:singleq::launch<1>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 2:singleq::launch<2>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 3:singleq::launch<3>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 4:singleq::launch<4>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 5:singleq::launch<5>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 6:singleq::launch<6>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 7:singleq::launch<7>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+        }
+        block_scores_tail_kernel<<<(unsigned)nq,32,0,(cudaStream_t)stream>>>(dead,q_idx,steps,max_blocks,scores);
+        if(cudaGetLastError()!=cudaSuccess){std::fprintf(stderr,"singleq launch failed\n");std::abort();}
+        return true;
+    }
     const int ki8 = qsa_key_i8() == 2 ? 2 : 0;   // STRATA_QSA_KEYI8: the TC loaders dequantize the int8 rows in registers
 #if defined(__HIPCC__)
     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
@@ -4397,6 +4422,7 @@ bool tp_device_ok() {
 }  // namespace
 
 bool qsa_two_pass_on() {
+    if(singleq::enabled())return false;
     static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
     if (!status.requested()) return false;
     // the card current at this call (a layer split can mix cards): sm_75 or STRATA_QSA_WARP=1|select keep the other
@@ -4513,7 +4539,8 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
     return true;
 }
 #else   // HIP: the two-pass scorer is CUDA-only (the gfx12 WMMA scorer has another arithmetic); nothing runs
-bool qsa_two_pass_on() {   // false; a set switch says once that it is not used here
+bool qsa_two_pass_on() {
+    if(singleq::enabled())return false;   // false; a set switch says once that it is not used here
     static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
     return status.on("HIP");
 }

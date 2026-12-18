@@ -1,5 +1,6 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
+#include "strata/kernels/single_layout.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/native_dense.hpp"
@@ -750,7 +751,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     KvPlan p;
     p.pages = (max_cells + s.page_size - 1) / s.page_size;
     p.slots = p.pages;
-    p.pooled_rows = max_cells / s.idx_block + 2;
+    p.pooled_rows = singleq::rows(max_cells / s.idx_block + 2);
     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
@@ -799,6 +800,7 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 // Bytes of ONE pooled indexer row under the active key-storage gate: fp32 (4 B/elem), fp16 (2 B/elem,
 // STRATA_QSA_KEYF16), or int8_g32 (STRATA_QSA_KEYI8: idx_dim int8 + idx_dim/16 bytes of __half group scales).
 static uint64_t qsa_pooled_row_bytes(int64_t idx_dim) {
+    if (singleq::enabled()) return 132;
     if (strata::kernels::qsa_key_i8() != 0) return (uint64_t) idx_dim + (uint64_t) idx_dim / 16 + 24;
     return (uint64_t) idx_dim * (strata::kernels::qsa_key_f16() ? 2 : 4);
 }

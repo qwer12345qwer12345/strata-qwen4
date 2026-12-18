@@ -31,7 +31,7 @@ namespace k = strata::kernels;
 
 namespace {
 constexpr int64_t kDim = 128;          // the compiled indexer key dim (qsa_select's IDX_DIM)
-constexpr int64_t kRowBytes = kDim + kDim / 16;   // int8_g32 row: 128 i8 + 4 fp16 scales = 136 B
+constexpr int64_t kRowBytes = kDim + kDim / 16 + 24;   // 128 i8 + 4 fp16 scales + 24 padding = 160 B
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -95,7 +95,7 @@ void run_path(const k::QsaShapes& s, int nq, int64_t max_blocks, int64_t cap, co
               bool int8, int mode, Arm& out) {
     void* dp = nullptr;
     if (int8) {
-        // the int8_g32 layout: per row, 128 int8 then 4 __half scales (offset kDim), kRowBytes = 136 apart
+        // the int8_g32 layout: per row, 128 int8 then 4 __half scales (offset kDim), kRowBytes = 160 apart
         std::vector<int8_t> row((size_t) max_blocks * kRowBytes);
         for (int64_t b = 0; b < max_blocks; ++b) {
             int8_t* r = row.data() + (size_t) b * kRowBytes;

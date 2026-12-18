@@ -40,6 +40,8 @@
 //    Every comparison still passed at any sane tolerance, the spare key landing 0.4 f32 ulp away; only a
 //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
 //    argument in this file for keeping both.
+#include "strata/kernels/single_layout.hpp"
+#include "strata/kernels/single.cuh"
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/qsa.hpp"
 
@@ -896,6 +898,7 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
     const int threads = (int) s.idx_dim;
+    if(singleq::enabled())fail("singleq requires native indexer");
     const int ki8 = qsa_key_i8();
     if (ki8 && (s.idx_dim % 32 != 0)) fail("indexer_key_append: STRATA_QSA_KEYI8 needs idx_dim % 32 == 0");
     // under the int8 gate the shared block also carries one fp32 row (the pre-quantization rotation buffer)
@@ -918,9 +921,16 @@ __global__ void dead_row_to_pooled_i8_kernel(const float* __restrict__ dead, int
     if (d < dim) i8q_store_row(pooled, (size_t) row, dim, dead[d], d);
 }
 
+__global__ void dead_row_to_single_kernel(singleq::Tile* pooled, const float* dead, int row) {
+    singleq::store(pooled, row, threadIdx.x, dead[threadIdx.x]);
+}
+
 void qsa_pooled_set_dead(float* pooled, const float* dead, int64_t row, int64_t dim, void* stream) {
     if (dim <= 0) return;
-    if (qsa_key_i8()) {
+    if (singleq::enabled()) {
+        if (dim != 128) fail("singleq spare row requires 128 dimensions");
+        dead_row_to_single_kernel<<<1,128,0,(cudaStream_t) stream>>>((singleq::Tile*) pooled, dead, int(row));
+    } else if (qsa_key_i8()) {
         if (dim % 32 != 0) fail("qsa_pooled_set_dead: STRATA_QSA_KEYI8 needs dim % 32 == 0");
         dead_row_to_pooled_i8_kernel<<<1, (unsigned) dim, 0, (cudaStream_t) stream>>>(dead, (int8_t*) pooled, row,
                                                                                       (int) dim);

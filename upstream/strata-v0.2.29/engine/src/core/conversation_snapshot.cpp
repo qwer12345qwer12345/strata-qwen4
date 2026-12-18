@@ -1,3 +1,4 @@
+#include "strata/kernels/single_layout.hpp"
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
@@ -30,9 +31,10 @@ struct Layout {
 };
 
 // Bytes of ONE pooled indexer row under the active key-storage gate (mirrors layer.cpp's qsa_pooled_row_bytes):
-// fp32 / fp16 (STRATA_QSA_KEYF16) / int8_g32 (STRATA_QSA_KEYI8: idx_dim int8 + idx_dim/16 bytes of scales).
+// fp32 / fp16 (STRATA_QSA_KEYF16) / int8_g32 (STRATA_QSA_KEYI8: idx_dim int8 + idx_dim/16 bytes of scales + 24 bytes of padding).
 uint64_t qsa_pooled_row_bytes(int64_t idx_dim) {
-    if (strata::kernels::qsa_key_i8() != 0) return (uint64_t) idx_dim + (uint64_t) idx_dim / 16;
+    if (singleq::enabled()) return 132;
+    if (strata::kernels::qsa_key_i8() != 0) return (uint64_t) idx_dim + (uint64_t) idx_dim / 16 + 24;
     return (uint64_t) idx_dim * (strata::kernels::qsa_key_f16() ? 2 : 4);
 }
 
@@ -80,7 +82,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, qsa_pooled_row_bytes(g.idx_key_dim), (uint64_t) 1})) {
+        !product(l.pooled, {singleq::rows(pooled), qsa_pooled_row_bytes(g.idx_key_dim), (uint64_t) 1})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -465,7 +467,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * qsa_pooled_row_bytes(g.idx_key_dim) : 0)
+        const size_t keep = i == 4 ? (index ? singleq::prefix(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * qsa_pooled_row_bytes(g.idx_key_dim) : 0)
                                   : i == 5 ? (index && sizes[5] ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * 16 : 0)
                                            : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }

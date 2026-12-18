@@ -2,6 +2,8 @@
 // qsa.cu), the int8-capable TC block scorers, the DX decode scorers (fp32 tiled / int8 IDP.4A / fp16 MMA /
 // s8 MMA), the two-stage scan's stage-1 kernels and the DX launch/routing (scores_dx_device /
 // scores_dx_launch / qsa_block_scores_dx).  Split out of qsa_select.cu.
+#include "strata/kernels/single_layout.hpp"
+#include "strata/kernels/single.cuh"
 #include "strata/kernels/qsa_keyi8.hpp"
 
 #include "strata/kernels/qsa_select.hpp"
@@ -61,6 +63,10 @@ int qsa_key_i8() {
         const int c = n < 0 ? 0 : (n > 2 ? 2 : n);
         // Gate-active marker (the e2e A/B's proof arm B really engaged the gate): printed exactly once, at the
         // first query - engine start.  "off" prints too, so arm A's log states the baseline positively.
+        if (singleq::enabled()) {
+            std::fprintf(stderr, "strata: STRATA_SINGLE_MMA=1 INT8 m16n8k32, 16 rows/2112 B, 132 B per key\n");
+            return c;
+        }
         std::fprintf(stderr, "strata: STRATA_QSA_KEYI8=%d (%s) pooled rows %s\n", c,
                      c == 0 ? "off" : c == 1 ? "int8+fp16 (deprecated)" : "int8+dp4a",
                      c == 0 ? "fp32/fp16" : "int8_g32 160 B");
@@ -1547,6 +1553,29 @@ bool qsa_block_scores_dx(const float* pooled, const float* dead, const float* q_
     // instantiation below already exists).
     if ((nq < 2 && key_i8 == 0) || nq > MQ || !scores_dx_device(sms)) return false;
     const cudaStream_t st = (cudaStream_t) stream;
+    if(singleq::enabled()){
+        static const bool reported = [] {
+            std::fprintf(stderr, "strata qsa: singleq DX engaged\n");
+            return true;
+        }();
+        (void) reported;
+        int groups=int(nq/8), tail=int(nq%8);
+        int reach=0;
+        if(groups)singleq::launch<8>(pooled,q_idx,steps,max_blocks,scores,(cudaStream_t)stream,reach,groups);
+        int off=groups*8;
+        switch(tail){
+          case 1:singleq::launch<1>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 2:singleq::launch<2>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 3:singleq::launch<3>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 4:singleq::launch<4>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 5:singleq::launch<5>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 6:singleq::launch<6>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+          case 7:singleq::launch<7>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
+        }
+        block_scores_tail_kernel<<<(unsigned)nq,32,0,(cudaStream_t)stream>>>(dead,q_idx,steps,max_blocks,scores);
+        if(cudaGetLastError()!=cudaSuccess){std::fprintf(stderr,"singleq launch failed\n");std::abort();}
+        return true;
+    }
     // lever 2 (STRATA_QSA_2S): two-stage block scan.  Stage 1 scores every block from the 16-byte chunk-mean
     // summary (bsum), keeps the top kQsa2sCandCap blocks (emitted as cells by qsa_block_topk), and stage 2 runs the
     // exact int8 DX kernel on just those candidates.  Only for long contexts (max_blocks > 1024) where the full
