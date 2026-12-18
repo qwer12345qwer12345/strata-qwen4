@@ -1,6 +1,6 @@
 # Strata Qwen4 GGUF 优化研究
 
-**[v009 · SM86 候选引擎](benchmarks/v009/README.md)** 已整合 v002 和 v007 两条源码线。入口包含固定构建命令、分组调度、实机结果与验证范围。下文保留初始研究目标。
+**[v009 · SM86 生产引擎](benchmarks/v009/README.md)** 已整合 v002 和 v007 两条源码线。入口包含固定构建命令、分组调度、实机结果与验证范围。参见[数学说明和消融索引](benchmarks/v009/algorithms/README.md)。下文保留初始研究目标。
 
 目标：Unsloth Qwen4-35B-A3B UD-Q4_K_XL，Strata 原生 GGUF（候选 geometry q4_lite），RTX 3080 12GB SM86、Core Ultra 7 270K Plus、64GB RAM、Linux headless。实机与模型 revision/quant metadata 待核实。优先单用户、Agent/代码、256K context，MTP/DFlash2/无 draft 公平比较。
 

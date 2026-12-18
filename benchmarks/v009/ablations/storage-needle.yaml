@@ -1,0 +1,5 @@
+name: v009-storage-needle
+ask: Does the storage comparison preserve exact retrieval at three depths on v009?
+overrides: {candidate: sakura}
+change: {STRATA_SINGLE_MMA: 0, STRATA_QSA_KEYI8: [2, 1, 0]}
+measure: {type: needle_retrieval, lengths: [32768], depths: [0.1, 0.5, 0.9], seed: 42, max_tokens: 64}

@@ -1,0 +1,5 @@
+name: v009-long
+ask: Does long affect sustained decode on v009 at 98304 tokens with fixed Sakura weights and seed?
+overrides: {candidate: sakura}
+change: {STRATA_SELECT_LONG: [1, 0], STRATA_SM86_Q6K_DOWN_CLEAN: 1}
+measure: {type: long_decode, lengths: [98304], seed: 42, max_tokens: 512}

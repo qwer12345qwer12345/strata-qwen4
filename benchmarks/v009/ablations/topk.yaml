@@ -1,0 +1,5 @@
+name: v009-topk
+ask: Does topk affect sustained decode on v009 at 98304 tokens with fixed Sakura weights and seed?
+overrides: {candidate: sakura}
+change: {STRATA_SELECT_LONG: 1, STRATA_TOPK_MULTI: [1, 0]}
+measure: {type: long_decode, lengths: [98304], seed: 42, max_tokens: 512}

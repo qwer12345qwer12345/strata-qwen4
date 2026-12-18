@@ -39,4 +39,12 @@ benchmarks/v009/build.sh /path/to/build-v009
 - 持续解码输入 32,248 tokens，预填 3455.6 tok/s，首 token 9374 ms。512 tokens 用时 3177 ms，解码 161.1 tok/s。达到生成上限，finish=length，truncated=true。该任务只检查非空输出和吞吐。222 个窗口，草稿接受 290/444，峰值显存 11,713 MiB。
 - 两次实验都记录到 Single MMA 的 DX 和 TC 调用，以及 mode 8 LDS 的主机选择。日志也记录到 HC 和单查询 cp.async 的选择。图捕获时的调度日志无法证明每个分支都回放过，尤其没有单独计数紧凑网格和 GDN fixed-K。
 
-[实测样本与作业 ID](results.json) 仅对应上述候选。未做跨引擎 ABBA、128K 长上下文、PPL 或 KL 对比，因此没有相对 v008 的提速比例或全局最优结论。生产指针保持 v008。
+[实测样本与作业 ID](results.json) 仅对应上述候选。未做跨引擎 ABBA、128K 长上下文、PPL 或 KL 对比，因此没有相对 v008 的提速比例或全局最优结论。两项实验结束时均恢复 v008。
+
+## 生产晋级与后续验证
+
+2026-12-18 22:46:29 UTC+8，生产指针切至 v009 后，管理器验证推理回答 OK 并恢复 1161 个会话 token，状态 PRODUCTION_READY。运行进程路径和二进制摘要与上述候选一致。保留 KEYI8=2、Single MMA=1、EXP_MODE=8、CLEAN=1。参数契约随晋级更新，候选实验时的原始记录保持不变。
+
+- [14 项算法说明与证据](algorithms/README.md)及[离线数学复算结果](math-results.json)。复算命令为 `python3 benchmarks/v009/check_math.py`。
+- [逐批消融提示词](ablate.md)与[14 份计划](ablations/)。晋级后通过管理器 validate，预计共 172 个样本。没有提交这些计划，预检不计为消融证据。
+- [版本管理前的定向检索提示词](recover.md)。本次未开展该检索。

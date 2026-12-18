@@ -1,0 +1,5 @@
+name: v009-storage
+ask: Does storage affect sustained decode on v009 at 32768 tokens with fixed Sakura weights and seed?
+overrides: {candidate: sakura}
+change: {STRATA_SINGLE_MMA: 0, STRATA_QSA_KEYI8: [2, 1, 0]}
+measure: {type: long_decode, lengths: [32768], seed: 42, max_tokens: 512}
