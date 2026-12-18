@@ -1,7 +1,7 @@
 #pragma once
 
 namespace strata::kernels {
-// A compact PCIe grid must stride across groups. LDS launches one CTA row per group.
+// A compact PCIe grid must stride across groups. Dense grids assign one CTA row per group.
 constexpr bool compact_expert_grid(long long grid, long long capacity) {
     return grid > 0 && grid < capacity;
 }
