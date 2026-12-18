@@ -1,6 +1,6 @@
 # 统一优化技术总目录（按机制分类，唯一研究入口）
 
-**2026-12-18 · Sakura Q6_K 生产版**　[v009 数学说明、适用域与逐项证据](../../benchmarks/v009/algorithms/README.md)涵盖本次合流的实现。下方数字保留原研究线索的统计口径。
+**2026-12-19 · Sakura Q6_K 生产版**　[v009 数学说明、适用域与逐项证据](../../benchmarks/v009/algorithms/README.md)涵盖本次合流的实现。下方数字保留原研究线索的统计口径。
 
 目标：Unsloth Qwen4-35B-A3B UD-Q4_K_XL GGUF / Strata 原生 q4_lite 候选 / RTX 3080 12GB SM86 / 64GB RAM。保留全部技术可能性；先审计、再去重、后验证，不授权生产修改。分类按**技术机制和执行阶段**，不再按 Gyro/Basalt/Speedy/NInfer/上游来源。历史原文仅作来源档案。
 
