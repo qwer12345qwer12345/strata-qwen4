@@ -1,0 +1,975 @@
+From 7aebfcf86c44c498d8e541a0a6158fa99155b95b Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:24:00 +0800
+Subject: [PATCH] perf(qsa): integrate v007 Single MMA, tiled snapshots and
+ selection parity
+
+---
+ upstream/strata-v0.2.29/engine/CMakeLists.txt |   8 +
+ .../engine/include/strata/kernels/single.cuh  | 135 ++++++++
+ .../include/strata/kernels/single_layout.hpp  |  23 ++
+ .../engine/src/core/conversation_snapshot.cpp |  10 +-
+ .../engine/src/core/conversation_state.cpp    |  20 +-
+ .../strata-v0.2.29/engine/src/core/layer.cpp  |   4 +-
+ .../src/kernels/cuda/native_qsa_indexer.cu    |  46 +--
+ .../engine/src/kernels/cuda/qsa.cu            |  12 +-
+ .../engine/src/kernels/cuda/qsa_keyi8.cu      |  29 ++
+ .../engine/src/kernels/cuda/qsa_select.cu     |  29 +-
+ .../engine/src/kernels/qsa_keyi8_parity.cpp   |   4 +-
+ .../engine/src/kernels/qsa_single_parity.cu   | 297 ++++++++++++++++++
+ 12 files changed, 587 insertions(+), 30 deletions(-)
+ create mode 100644 upstream/strata-v0.2.29/engine/include/strata/kernels/single.cuh
+ create mode 100644 upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp
+ create mode 100644 upstream/strata-v0.2.29/engine/src/kernels/qsa_single_parity.cu
+
+diff --git a/upstream/strata-v0.2.29/engine/CMakeLists.txt b/upstream/strata-v0.2.29/engine/CMakeLists.txt
+index 7b30703..a24c302 100644
+--- a/upstream/strata-v0.2.29/engine/CMakeLists.txt
++++ b/upstream/strata-v0.2.29/engine/CMakeLists.txt
+@@ -843,6 +843,14 @@ if(STRATA_NATIVE_EXPERTS)
+     add_executable(nvfp4_decode_bench src/kernels/nvfp4_decode_bench.cpp)
+     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)
+   endif()
++  if(STRATA_ENABLE_CUDA)
++    # The Single MMA path changes key scale, query encoding, consumption and tile layout at once,
++    # so qsa_keyi8_parity's number says nothing about it; this gate measures it directly.
++    add_executable(qsa_single_parity src/kernels/qsa_single_parity.cu)
++    target_link_libraries(qsa_single_parity PRIVATE strata_kernels CUDA::cudart)
++    add_test(NAME qsa_single_parity COMMAND qsa_single_parity)
++    set_tests_properties(qsa_single_parity PROPERTIES TIMEOUT 900)
++  endif()
+   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     if(TARGET ggml-cpu)   # (both read ggml's headers and run ggml-cpu as the reference)
+     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/kernels/single.cuh b/upstream/strata-v0.2.29/engine/include/strata/kernels/single.cuh
+new file mode 100644
+index 0000000..6e7f11a
+--- /dev/null
++++ b/upstream/strata-v0.2.29/engine/include/strata/kernels/single.cuh
+@@ -0,0 +1,135 @@
++#pragma once
++#include <cuda_runtime.h>
++#include <stdint.h>
++
++// SM86. Each tile holds a separate 2048-byte payload and 16 fp32 scales.
++// Four uint4 fetches per lane cover all A fragments for 16 x 128.
++namespace singleq {
++struct alignas(16) Tile { uint4 a[128]; float scale[16]; };
++static_assert(sizeof(Tile)==16*132);
++constexpr unsigned FULL=0xffffffffu;
++__device__ __forceinline__ float signval(float v,int d) {
++  unsigned u=d<32?0xe3a2dcf0u:d<64?0x1ec60230u:d<96?0x790b8161u:0x016c4a3au;
++  return (u>>(d&31))&1 ? -v:v;
++}
++__device__ __forceinline__ float butterfly(float x,int lane){
++  #pragma unroll
++  for(int b=1;b<32;b*=2){
++    float y=__shfl_xor_sync(FULL,x,b);
++    x=(lane&b)?y-x:x+y;
++  }
++  return x;
++}
++__device__ __forceinline__ float warpmax(float v){
++  #pragma unroll
++  for(int b=16;b;b>>=1)v=fmaxf(v,__shfl_xor_sync(FULL,v,b));
++  return v;
++}
++__device__ __forceinline__ float warpsum(float v){
++  #pragma unroll
++  for(int b=16;b;b>>=1)v+=__shfl_xor_sync(FULL,v,b);
++  return v;
++}
++__device__ __forceinline__ void sync128(){asm volatile("bar.sync 1, 128;" ::: "memory");}
++// Called by exactly the first four warps of an indexer's CTA.
++__device__ __forceinline__ void store(Tile* dst,int row,int d,float v){
++  __shared__ float tmp[128],sums[8];
++  int g=d>>5,l=d&31;
++  tmp[d]=butterfly(signval(v,d),d);
++  sync128();
++  float x0=tmp[l],x1=tmp[l+32],x2=tmp[l+64],x3=tmp[l+96];
++  float p=g&1?x0-x1:x0+x1, q=g&1?x2-x3:x2+x3;
++  float x=(g&2?p-q:p+q)*0.08838834764831845f;
++  float a=warpmax(fabsf(x));
++  if(!l)sums[g]=a;
++  sync128();
++  float mx=fmaxf(fmaxf(sums[0],sums[1]),fmaxf(sums[2],sums[3]));
++  int k=mx>0?max(-127,min(127,__float2int_rn(x*(127.f/mx)))):0;
++  Tile &tile=dst[row>>4];
++  int r=row&15;
++  int vec=(d>>6)*64+(r>>3)*32+(r&7)*4+((d>>2)&3);
++  reinterpret_cast<signed char*>(tile.a+vec)[((d>>4)&3)*4+(d&3)]=(signed char)k;
++  float dot=warpsum(x*k), norm=warpsum(float(k*k));
++  sync128();
++  if(!l){sums[g]=dot;sums[g+4]=norm;}
++  sync128();
++  if(d==0){
++    float den=(sums[4]+sums[5])+(sums[6]+sums[7]);
++    tile.scale[r]=den>0?((sums[0]+sums[1])+(sums[2]+sums[3]))/den:0.f;
++  }
++  sync128();
++}
++struct Enc {unsigned b[8][32];float scale[4];};
++// One warp per query head. Column pair (2h,2h+1) = signed high, signed low.
++__device__ __forceinline__ void encode(Enc &e,const float* in,int h,int l){
++  float4 f=reinterpret_cast<const float4*>(in+128*h)[l];
++  float u=signval(f.x,l*4),v=signval(f.y,l*4+1);
++  float w=signval(f.z,l*4+2),z=signval(f.w,l*4+3);
++  float a[4]={(u+v)+(w+z),(u-v)+(w-z),(u+v)-(w+z),(u-v)-(w-z)};
++  float mx=0;
++  #pragma unroll
++  for(int j=0;j<4;j++){
++    a[j]=butterfly(a[j],l)*0.08838834764831845f;
++    mx=fmaxf(mx,fabsf(a[j]));
++  }
++  mx=warpmax(mx);
++  float inv=mx>0?32639.f/mx:0;
++  if(!l)e.scale[h]=mx*(1.f/32639.f);
++  unsigned H=0,L=0;
++  #pragma unroll
++  for(int j=0;j<4;j++){
++    int b=max(-32639,min(32639,__float2int_rn(a[j]*inv)));
++    int hi=(b+128)>>8;
++    H|=unsigned(hi&255)<<(8*j);
++    L|=unsigned((b-hi*256)&255)<<(8*j);
++  }
++  e.b[l>>2][h*8+(l&3)]=H;
++  e.b[l>>2][h*8+(l&3)+4]=L;
++}
++__device__ __forceinline__ void mma(int &x,int &y,int &z,int &w,unsigned a,unsigned b,unsigned c,unsigned d,unsigned e,unsigned f){
++  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++    : "+r"(x),"+r"(y),"+r"(z),"+r"(w) : "r"(a),"r"(b),"r"(c),"r"(d),"r"(e),"r"(f));
++}
++__device__ __forceinline__ float sum4(float x){
++  x+=__shfl_xor_sync(FULL,x,1);
++  return x+__shfl_xor_sync(FULL,x,2);
++}
++template<int N> __global__ void score8(const Tile* __restrict__ keys,const float* __restrict__ queries,
++  const int* __restrict__ steps,int stride,float* __restrict__ dst){
++  constexpr int NW=4;
++  steps+=blockIdx.y*N*4; queries+=blockIdx.y*N*512; dst+=size_t(blockIdx.y)*N*stride;
++  int t=threadIdx.x,l=t&31,w=t>>5;
++  int first=blockIdx.x*NW*16;
++  int upper=min(stride,steps[(N-1)*4+2]);
++  if(first>=upper)return;
++  __shared__ Enc e[N];
++  #pragma unroll 1
++  for(int q=0;q<N;q++)encode(e[q],queries+512*q,w,l);
++  __syncthreads();
++  int tile=blockIdx.x*NW+w;
++  if(tile*16>=upper)return;
++  const Tile &a=keys[tile];
++  uint4 x=a.a[l],y=a.a[32+l],z=a.a[64+l],v=a.a[96+l];
++  int row=l>>2,h=l&3,b=tile*16+row;
++  float s0=a.scale[row],s1=a.scale[row+8];
++  #pragma unroll 1
++  for(int q=0;q<N;q++){
++    int n=min(steps[4*q+2],stride);
++    int lo0=0,hi0=0,lo1=0,hi1=0;
++    auto &p=e[q].b;
++    mma(hi0,lo0,hi1,lo1,x.x,y.x,x.y,y.y,p[0][l],p[1][l]);
++    mma(hi0,lo0,hi1,lo1,x.z,y.z,x.w,y.w,p[2][l],p[3][l]);
++    mma(hi0,lo0,hi1,lo1,z.x,v.x,z.y,v.y,p[4][l],p[5][l]);
++    mma(hi0,lo0,hi1,lo1,z.z,v.z,z.w,v.w,p[6][l],p[7][l]);
++    float sq=e[q].scale[h];
++    float a0=sum4(max(0,hi0*256+lo0)*sq);
++    float a1=sum4(max(0,hi1*256+lo1)*sq);
++    if(!h && b<n)dst[q*stride+b]=a0*s0;
++    if(!h && b+8<n)dst[q*stride+b+8]=a1*s1;
++  }
++}
++template<int N> void launch(const void* k,const float* q,const int* st,int stride,float* out,cudaStream_t stream,int reach=0,int batches=1){
++  int grid=((reach>0?reach:stride)+63)/64;
++  score8<N><<<dim3(grid,batches),128,0,stream>>>(static_cast<const Tile*>(k),q,st,stride,out);
++}
++}
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp b/upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp
+new file mode 100644
+index 0000000..49b52d5
+--- /dev/null
++++ b/upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <cstdint>
++namespace singleq {
++inline bool enabled(){
++    static const bool on=[](){
++        const char *s=std::getenv("STRATA_SINGLE_MMA");
++        if(!s || std::strcmp(s,"1")) return false;
++        const char *mode=std::getenv("STRATA_QSA_KEYI8");
++        if(!mode || std::strcmp(mode,"2") || std::getenv("STRATA_QSA_CAPTURE") ||
++           std::getenv("STRATA_QSA_2S") || std::getenv("STRATA_QSA_DXMMA")){
++            std::fprintf(stderr,"SINGLE_MMA requires KEYI8=2, no capture/2S/DXMMA\n"); std::abort();
++        }
++        return true;
++    }();
++    return on;
++}
++inline uint64_t rows(uint64_t n){return enabled()?((n+15)&~uint64_t(15)):n;}
++inline uint64_t prefix(uint64_t n){return enabled()?(n&~uint64_t(15)):n;}
++inline uint64_t bytes(uint64_t n){return rows(n)*(enabled()?132:160);}
++}
+diff --git a/upstream/strata-v0.2.29/engine/src/core/conversation_snapshot.cpp b/upstream/strata-v0.2.29/engine/src/core/conversation_snapshot.cpp
+index 0c5134f..d34dd08 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/conversation_snapshot.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/conversation_snapshot.cpp
+@@ -1,3 +1,4 @@
++#include "strata/kernels/single_layout.hpp"
+ #include "strata/core/conversation_snapshot.hpp"
+ #include "strata/kernels/kv_q4.hpp"
+ #include "strata/kernels/kv_fp8.hpp"
+@@ -30,9 +31,10 @@ struct Layout {
+ };
+ 
+ // Bytes of ONE pooled indexer row under the active key-storage gate (mirrors layer.cpp's qsa_pooled_row_bytes):
+-// fp32 / fp16 (STRATA_QSA_KEYF16) / int8_g32 (STRATA_QSA_KEYI8: idx_dim int8 + idx_dim/16 bytes of scales).
++// fp32 / fp16 (STRATA_QSA_KEYF16) / int8_g32 (STRATA_QSA_KEYI8: idx_dim int8 + idx_dim/16 bytes of scales + 24 bytes of padding).
+ uint64_t qsa_pooled_row_bytes(int64_t idx_dim) {
+-    if (strata::kernels::qsa_key_i8() != 0) return (uint64_t) idx_dim + (uint64_t) idx_dim / 16;
++    if (singleq::enabled()) return 132;
++    if (strata::kernels::qsa_key_i8() != 0) return (uint64_t) idx_dim + (uint64_t) idx_dim / 16 + 24;
+     return (uint64_t) idx_dim * (strata::kernels::qsa_key_f16() ? 2 : 4);
+ }
+ 
+@@ -80,7 +82,7 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
+     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
+         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
+                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
+-        !product(l.pooled, {(uint64_t) pooled, qsa_pooled_row_bytes(g.idx_key_dim), (uint64_t) 1})) {
++        !product(l.pooled, {singleq::rows(pooled), qsa_pooled_row_bytes(g.idx_key_dim), (uint64_t) 1})) {
+         error = "conversation snapshot: K/V byte count overflow";
+         return false;
+     }
+@@ -465,7 +467,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
+     for (size_t i = 0; i < dst.size(); ++i) {
+         // Recopy the partial page and the indexer's moving spare row. Completed
+         // pages/rows strictly before the first rewritten token remain identical.
+-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * qsa_pooled_row_bytes(g.idx_key_dim) : 0)
++        const size_t keep = i == 4 ? (index ? singleq::prefix(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * qsa_pooled_row_bytes(g.idx_key_dim) : 0)
+                                   : i == 5 ? (index && sizes[5] ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * 16 : 0)
+                                            : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+diff --git a/upstream/strata-v0.2.29/engine/src/core/conversation_state.cpp b/upstream/strata-v0.2.29/engine/src/core/conversation_state.cpp
+index 7317161..0e1ed0a 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/conversation_state.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/conversation_state.cpp
+@@ -53,6 +53,18 @@ bool prepare_deferred(const SessionState* from, const SessionState* to, std::str
+     return sync(error);
+ }
+ 
++// The compact index never accepts a raw FP32 row. Order the spare-row
++// encoder after the dead-row copy on this thread's checkpoint stream.
++bool restore_compact_row(float* pooled, const float* dead, size_t row, int64_t dim, std::string& error, bool queued = true) {
++    cudaStream_t stream;
++    if (conversation_detail::private_stream(stream) != cudaSuccess)
++        return fail(error, "cannot get checkpoint stream for QSA spare row");
++    strata::kernels::qsa_pooled_set_dead(pooled, dead, (int64_t) row, dim, stream);
++    if (!queued && cudaStreamSynchronize(stream) != cudaSuccess)
++        return fail(error, "compact QSA spare row restore failed");
++    return true;  // restore ends with sync(), queued copies are synchronized by the caller
++}
++
+ bool copy(void* dst, const void* src, size_t bytes, std::string& error, bool queued = false) {
+     if (!bytes) return true;
+     if (!dst || !src) return fail(error, "missing running-state buffer");
+@@ -481,7 +493,9 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
+             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
+         if (!c.ids.empty()) {
+             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+-            if (strata::kernels::qsa_key_f16()) {
++            if (strata::kernels::qsa_key_i8()) {
++                if (!restore_compact_row(st.idx_pooled, st.idx_dead, row, g.idx_key_dim, error)) return false;
++            } else if (strata::kernels::qsa_key_f16()) {
+                 // STRATA_QSA_KEYF16: the pooled row is __half - round the host's fp32 dead row and copy 2 B/elem
+                 std::vector<__half> hr((size_t) g.idx_key_dim);
+                 const float* src_row = reinterpret_cast<const float*>(c.dead.data() + j * z.dead);
+@@ -521,7 +535,9 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
+             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
+         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
+             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
+-            if (strata::kernels::qsa_key_f16())   // the pooled row is __half: the copy converts
++            if (strata::kernels::qsa_key_i8()) {
++                if (!restore_compact_row(b.idx_pooled, b.idx_dead, row, g.idx_key_dim, error, queued)) return false;
++            } else if (strata::kernels::qsa_key_f16())   // the pooled row is __half: the copy converts
+                 strata::kernels::qsa_pooled_set_dead(b.idx_pooled, a.idx_dead, (int64_t) row, g.idx_key_dim, nullptr);
+             else if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+         }
+diff --git a/upstream/strata-v0.2.29/engine/src/core/layer.cpp b/upstream/strata-v0.2.29/engine/src/core/layer.cpp
+index 64cd4aa..e452f93 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/layer.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/layer.cpp
+@@ -1,5 +1,6 @@
+ 
+ // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
++#include "strata/kernels/single_layout.hpp"
+ #include "strata/core/layer.hpp"
+ #include "strata/core/pin_budget.hpp"
+ #include "strata/core/native_dense.hpp"
+@@ -750,7 +751,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
+     KvPlan p;
+     p.pages = (max_cells + s.page_size - 1) / s.page_size;
+     p.slots = p.pages;
+-    p.pooled_rows = max_cells / s.idx_block + 2;
++    p.pooled_rows = singleq::rows(max_cells / s.idx_block + 2);
+     if (g_kv_resident <= 0 || ring_cells < 0) return p;   // ring_cells < 0: always fully resident
+     // A/B only: STRATA_KV_RING_OFF keeps the drafter fully resident, STRATA_KV_MAIN_OFF the main layers
+     static const bool ring_off = std::getenv("STRATA_KV_RING_OFF") != nullptr;
+@@ -799,6 +800,7 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+ // Bytes of ONE pooled indexer row under the active key-storage gate: fp32 (4 B/elem), fp16 (2 B/elem,
+ // STRATA_QSA_KEYF16), or int8_g32 (STRATA_QSA_KEYI8: idx_dim int8 + idx_dim/16 bytes of __half group scales).
+ static uint64_t qsa_pooled_row_bytes(int64_t idx_dim) {
++    if (singleq::enabled()) return 132;
+     if (strata::kernels::qsa_key_i8() != 0) return (uint64_t) idx_dim + (uint64_t) idx_dim / 16 + 24;
+     return (uint64_t) idx_dim * (strata::kernels::qsa_key_f16() ? 2 : 4);
+ }
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/native_qsa_indexer.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/native_qsa_indexer.cu
+index 28ebabb..65c6108 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/native_qsa_indexer.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/native_qsa_indexer.cu
+@@ -18,6 +18,8 @@
+ // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ // SOFTWARE.
+ 
++#include "strata/kernels/single_layout.hpp"
++#include "strata/kernels/single.cuh"
+ #include "strata/kernels/native_qsa_indexer.hpp"
+ #include "strata/core/geometry.hpp"
+ #include "strata/kernels/mrope.hpp"
+@@ -35,6 +37,8 @@ namespace strata::kernels {
+ namespace {
+ std::atomic<bool> enabled{false};
+ constexpr int D = 128, R = 4, ROT = 64, THREADS = 256;
++constexpr std::size_t kNativeI8RowBytes = D + D / 16 + 24;  // same pitch as layer.cpp and DX
++static_assert(kNativeI8RowBytes == 160, "native indexer must match the DX row layout");
+ static_assert(D == strata::core::kCompiledGeometry.idx_key_dim && R == strata::core::kCompiledGeometry.idx_block && ROT == strata::core::kCompiledGeometry.n_rot,
+               "native_qsa_indexer is compiled for core/geometry.hpp");
+ __device__ float warp_sum(float x) {
+@@ -49,10 +53,10 @@ __device__ __forceinline__ void pooled_store(float* __restrict__ pooled, size_t
+     if (key_f16) reinterpret_cast<__half*>(pooled)[i] = __float2half_rn(v);
+     else pooled[i] = v;
+ }
+-// STRATA_QSA_KEYI8: the int8_g32 pooled row (136 B = 128 x int8 + 4 x __half per-32-group scales), qsa.cu's
++// STRATA_QSA_KEYI8: the int8_g32 pooled row (160 B = 128 x int8 + 4 x __half scales + 24 B pad), qsa.cu's
+ // i8q_store_row quantization EXACTLY (warp absmax -> /127 -> rintf -> clamp +-127; scale 0 -> 1).  A warp is one
+ // group here: the store sites run under d < 128, so warp w covers d 32w..32w+31 = group w, and lane 0 of each
+-// warp writes that group's __half scale.  `row` is the pooled block index (the row stride is D + D/16 bytes).
++// warp writes that group's __half scale.  `row` is the pooled block index (the row stride is kNativeI8RowBytes).
+ __device__ __forceinline__ void pooled_store_i8(int8_t* __restrict__ pooled, size_t row, int d, float v) {
+     float a = fabsf(v);
+ #pragma unroll
+@@ -61,10 +65,14 @@ __device__ __forceinline__ void pooled_store_i8(int8_t* __restrict__ pooled, siz
+     if (s == 0.0f) s = 1.0f;
+     float q = rintf(v / s);
+     q = fminf(fmaxf(q, -127.0f), 127.0f);
+-    int8_t* p = pooled + row * (size_t) (D + D / 16);
++    int8_t* p = pooled + row * kNativeI8RowBytes;
+     p[d] = (int8_t) q;
+     if ((d & 31) == 0) reinterpret_cast<__half*>(p + D)[d >> 5] = __float2half_rn(s);
+ }
++__device__ __forceinline__ void save_row(int mode,int8_t* pool,int row,int d,float y){
++    if(mode==3) singleq::store(reinterpret_cast<singleq::Tile*>(pool),row,d,y);
++    else pooled_store_i8(pool,row,d,y);
++}
+ // TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
+ // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
+ // with it merely skipped at run time, the compiled default path changed its results).
+@@ -129,10 +137,10 @@ __device__ __forceinline__ void append_body(const float* __restrict__ raw, const
+                         const float a = values[pair], z = values[pair + ROT / 2];
+                         y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
+                     }
+-                    if (key_i8) pooled_store_i8((int8_t*) pooled, b, d, y);
++                    if (key_i8) save_row(key_i8,(int8_t*) pooled, b, d, y);
+                     else pooled_store(pooled, std::size_t(b) * D + d, y, key_f16);
+                     if (pos == 0) dead[d] = y;
+-                    else if (key_i8) pooled_store_i8((int8_t*) pooled, b + 1, d, dead[d]);
++                    else if (key_i8) save_row(key_i8,(int8_t*) pooled, b + 1, d, dead[d]);
+                     else pooled_store(pooled, std::size_t(b + 1) * D + d, dead[d], key_f16);
+                     if (d == 0 && pos != 0) *block_pos = rope_pos;
+                 }
+@@ -244,7 +252,7 @@ __global__ void append_first(const float* __restrict__ raw, const float* __restr
+     if (d >= D) return;
+     const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
+                                  mtab, true, rt);
+-    if (key_i8) pooled_store_i8((int8_t*) pooled, 0, d, y);
++    if (key_i8) save_row(key_i8,(int8_t*) pooled, 0, d, y);
+     else pooled_store(pooled, d, y, key_f16);
+     dead[d] = y;
+ }
+@@ -276,7 +284,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t
+     __syncthreads();
+     if (d >= D) return;
+     const int rope_pos = pos_base + R * (int) b;
+-    if (key_i8) pooled_store_i8((int8_t*) pooled, b, d,
++    if (key_i8) save_row(key_i8,(int8_t*) pooled, b, d,
+                  pooled_value<TAB>(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+                                    ext_factor, mscale, mtab, false, rt));
+     else pooled_store(pooled, std::size_t(b) * D + d,
+@@ -284,7 +292,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t
+                                    ext_factor, mscale, mtab, false, rt),
+                  key_f16);
+     if (b == last_block) {
+-        if (key_i8) pooled_store_i8((int8_t*) pooled, b + 1, d, dead[d]);
++        if (key_i8) save_row(key_i8,(int8_t*) pooled, b + 1, d, dead[d]);
+         else pooled_store(pooled, std::size_t(b + 1) * D + d, dead[d], key_f16);
+         if (d == 0) *block_pos = rope_pos;
+     }
+@@ -313,7 +321,7 @@ bool overlaps(Span a, Span b) {
+ void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
+ bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxed); }
+ 
+-// STRATA_QSA_KEYI8: the native indexer's append kernels store int8_g32 pooled rows under the gate (136 B rows,
++// STRATA_QSA_KEYI8: the native indexer's append kernels store int8_g32 pooled rows under the gate (160 B rows,
+ // pooled_store_i8 - qsa.cu's i8q_store_row quantization exactly), like indexer_key_append does; the DX scorer
+ // is the only consumer.  The pooled span is sized by the same row width (see each entry's span check).
+ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_pos_device,
+@@ -327,11 +335,11 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
+         rope_scaling_invalid(scaling) != nullptr)
+         throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
+     const int kf = qsa_key_f16() ? 1 : 0;   // the pooled span is 2 B/elem under STRATA_QSA_KEYF16
+-    const int ki8 = qsa_key_i8();           // ... or (D + D/16) B/row under STRATA_QSA_KEYI8
+-    const std::size_t prow = ki8 ? (D + D / 16) : (std::size_t)(kf ? 2 : 4) * D;
++    const int ki8 = singleq::enabled()?3:qsa_key_i8();           // ... or kNativeI8RowBytes B/row under STRATA_QSA_KEYI8
++    const std::size_t prow = ki8 ? kNativeI8RowBytes : (std::size_t)(kf ? 2 : 4) * D;
+     const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
+     const Span spans[] = {{raw,std::size_t(n_steps)*D*4},{relative_pos_device,pos_span},{gamma,D*4},{b.tail,(R-1)*D*4},
+-        {b.dead,D*4},{b.pooled,std::size_t(max_cells/R+1)*prow},{b.block_pos,4}};
++        {b.dead,D*4},{b.pooled,(singleq::enabled()?singleq::bytes(max_cells/R+1):std::size_t(max_cells/R+1)*prow)},{b.block_pos,4}};
+     for (const auto& span : spans) validate(span);
+     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
+         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+@@ -362,11 +370,11 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int
+         const auto& g = groups.group[i];
+         if (g.first < 0 || g.ntok < 1 || g.max_cells < 1 || g.max_cells > INT32_MAX)
+             throw std::invalid_argument("native QSA indexer (groups): bad row range or capacity");
+-        const std::size_t prow = qsa_key_i8() ? (D + D / 16) : (std::size_t)(qsa_key_f16() ? 2 : 4) * D;
++        const std::size_t prow = qsa_key_i8() ? kNativeI8RowBytes : (std::size_t)(qsa_key_f16() ? 2 : 4) * D;
+         const Span spans[] = {{raw + (size_t) g.first * D, (size_t) g.ntok * D * 4},
+             {pos + (size_t) g.first * pos_stride, (size_t(g.ntok - 1) * pos_stride + 1) * 4},
+             {gamma, D * 4}, {g.buffers.tail, (R - 1) * D * 4}, {g.buffers.dead, D * 4},
+-            {g.buffers.pooled, size_t(g.max_cells / R + 1) * prow}, {g.buffers.block_pos, 4}};
++            {g.buffers.pooled, (singleq::enabled()?singleq::bytes(g.max_cells/R+1):size_t(g.max_cells / R + 1) * prow)}, {g.buffers.block_pos, 4}};
+         for (const auto& span : spans) validate(span);
+         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
+             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
+@@ -375,7 +383,7 @@ void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int
+     const RopeKernelArgs k = scaling.kernel_args(ROT);
+     const RopeTab rt = rope_table_for(scaling);
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+-    const int kf = qsa_key_f16() ? 1 : 0, ki8 = qsa_key_i8();
++    const int kf = qsa_key_f16() ? 1 : 0, ki8 = singleq::enabled()?3:qsa_key_i8();
+     if (rt.cos != nullptr)
+         append_groups<true><<<(unsigned) groups.ng, (unsigned) THREADS, 0, st>>>(raw, pos, pos_stride, gamma, epsilon, groups, theta_scale,
+             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt, kf, ki8);
+@@ -397,12 +405,12 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
+         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
+         rope_scaling_invalid(scaling) != nullptr)
+         throw std::invalid_argument("native QSA indexer (layers): bad geometry, layer count or parameters");
+-    const std::size_t prow = qsa_key_i8() ? (D + D / 16) : (std::size_t)(qsa_key_f16() ? 2 : 4) * D;
++    const std::size_t prow = qsa_key_i8() ? kNativeI8RowBytes : (std::size_t)(qsa_key_f16() ? 2 : 4) * D;
+     for (int i = 0; i < n_layers; ++i) {   // the per-layer append's span checks, layer by layer
+         const std::size_t pos_span = (n_steps == 1 || pos_stride <= 0) ? 4 : (std::size_t(n_steps - 1) * pos_stride + 1) * 4;
+         const Span spans[] = {{raw0 + (std::size_t) i * (std::size_t) raw_stride, std::size_t(n_steps)*D*4},
+             {relative_pos_device,pos_span},{layers.gamma[i],D*4},{layers.tail[i],(R-1)*D*4},{layers.dead[i],D*4},
+-            {layers.pooled[i],std::size_t(max_cells/R+1)*prow},{layers.block_pos[i],4}};
++            {layers.pooled[i],(singleq::enabled()?singleq::bytes(max_cells/R+1):std::size_t(max_cells/R+1)*prow)},{layers.block_pos[i],4}};
+         for (const auto& span : spans) validate(span);
+         for (int a = 0; a < 7; ++a) for (int b = a + 1; b < 7; ++b)
+             if (overlaps(spans[a], spans[b])) throw std::invalid_argument("native QSA indexer buffers overlap");
+@@ -411,7 +419,7 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
+     const RopeKernelArgs k = scaling.kernel_args(ROT);
+     const RopeTab rt = rope_table_for(scaling);
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+-    const int kf = qsa_key_f16() ? 1 : 0, ki8 = qsa_key_i8();
++    const int kf = qsa_key_f16() ? 1 : 0, ki8 = singleq::enabled()?3:qsa_key_i8();
+     if (rt.cos != nullptr)
+         append_layers<true><<<n_layers, THREADS, 0, st>>>(raw0, (long long) raw_stride, relative_pos_device, pos_stride, n_steps,
+             pos_base, epsilon, layers, int(max_cells), theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
+@@ -449,7 +457,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
+     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+     const int32_t* mtab = mrope_table();
+     const RopeTab rt = rope_table_for(scaling);
+-    const int kf = qsa_key_f16() ? 1 : 0, ki8 = qsa_key_i8();
++    const int kf = qsa_key_f16() ? 1 : 0, ki8 = singleq::enabled()?3:qsa_key_i8();
+     if (p0 == 0) {
+         if (rt.cos != nullptr)
+             append_first<true><<<1, THREADS, 0, st>>>(raw, gamma, epsilon, b.dead, b.pooled, theta_scale,
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa.cu
+index d13fe5b..ba7c005 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa.cu
+@@ -40,6 +40,8 @@
+ //    Every comparison still passed at any sane tolerance, the spare key landing 0.4 f32 ulp away; only a
+ //    BIT-EXACT assertion plus a full-precision probe of the intermediate found it.  That is the strongest
+ //    argument in this file for keeping both.
++#include "strata/kernels/single_layout.hpp"
++#include "strata/kernels/single.cuh"
+ #include "strata/core/emulate.hpp"
+ #include "strata/kernels/qsa.hpp"
+ 
+@@ -896,6 +898,7 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
+     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
+         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
+     const int threads = (int) s.idx_dim;
++    if(singleq::enabled())fail("singleq requires native indexer");
+     const int ki8 = qsa_key_i8();
+     if (ki8 && (s.idx_dim % 32 != 0)) fail("indexer_key_append: STRATA_QSA_KEYI8 needs idx_dim % 32 == 0");
+     // under the int8 gate the shared block also carries one fp32 row (the pre-quantization rotation buffer)
+@@ -918,9 +921,16 @@ __global__ void dead_row_to_pooled_i8_kernel(const float* __restrict__ dead, int
+     if (d < dim) i8q_store_row(pooled, (size_t) row, dim, dead[d], d);
+ }
+ 
++__global__ void dead_row_to_single_kernel(singleq::Tile* pooled, const float* dead, int row) {
++    singleq::store(pooled, row, threadIdx.x, dead[threadIdx.x]);
++}
++
+ void qsa_pooled_set_dead(float* pooled, const float* dead, int64_t row, int64_t dim, void* stream) {
+     if (dim <= 0) return;
+-    if (qsa_key_i8()) {
++    if (singleq::enabled()) {
++        if (dim != 128) fail("singleq spare row requires 128 dimensions");
++        dead_row_to_single_kernel<<<1,128,0,(cudaStream_t) stream>>>((singleq::Tile*) pooled, dead, int(row));
++    } else if (qsa_key_i8()) {
+         if (dim % 32 != 0) fail("qsa_pooled_set_dead: STRATA_QSA_KEYI8 needs dim % 32 == 0");
+         dead_row_to_pooled_i8_kernel<<<1, (unsigned) dim, 0, (cudaStream_t) stream>>>(dead, (int8_t*) pooled, row,
+                                                                                       (int) dim);
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu
+index ae96630..0d22110 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu
+@@ -2,6 +2,8 @@
+ // qsa.cu), the int8-capable TC block scorers, the DX decode scorers (fp32 tiled / int8 IDP.4A / fp16 MMA /
+ // s8 MMA), the two-stage scan's stage-1 kernels and the DX launch/routing (scores_dx_device /
+ // scores_dx_launch / qsa_block_scores_dx).  Split out of qsa_select.cu.
++#include "strata/kernels/single_layout.hpp"
++#include "strata/kernels/single.cuh"
+ #include "strata/kernels/qsa_keyi8.hpp"
+ 
+ #include "strata/kernels/qsa_select.hpp"
+@@ -61,6 +63,10 @@ int qsa_key_i8() {
+         const int c = n < 0 ? 0 : (n > 2 ? 2 : n);
+         // Gate-active marker (the e2e A/B's proof arm B really engaged the gate): printed exactly once, at the
+         // first query - engine start.  "off" prints too, so arm A's log states the baseline positively.
++        if (singleq::enabled()) {
++            std::fprintf(stderr, "strata: STRATA_SINGLE_MMA=1 INT8 m16n8k32, 16 rows/2112 B, 132 B per key\n");
++            return c;
++        }
+         std::fprintf(stderr, "strata: STRATA_QSA_KEYI8=%d (%s) pooled rows %s\n", c,
+                      c == 0 ? "off" : c == 1 ? "int8+fp16 (deprecated)" : "int8+dp4a",
+                      c == 0 ? "fp32/fp16" : "int8_g32 160 B");
+@@ -1547,6 +1553,29 @@ bool qsa_block_scores_dx(const float* pooled, const float* dead, const float* q_
+     // instantiation below already exists).
+     if ((nq < 2 && key_i8 == 0) || nq > MQ || !scores_dx_device(sms)) return false;
+     const cudaStream_t st = (cudaStream_t) stream;
++    if(singleq::enabled()){
++        static const bool reported = [] {
++            std::fprintf(stderr, "strata qsa: singleq DX engaged\n");
++            return true;
++        }();
++        (void) reported;
++        int groups=int(nq/8), tail=int(nq%8);
++        int reach=0;
++        if(groups)singleq::launch<8>(pooled,q_idx,steps,max_blocks,scores,(cudaStream_t)stream,reach,groups);
++        int off=groups*8;
++        switch(tail){
++          case 1:singleq::launch<1>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 2:singleq::launch<2>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 3:singleq::launch<3>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 4:singleq::launch<4>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 5:singleq::launch<5>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 6:singleq::launch<6>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 7:singleq::launch<7>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++        }
++        block_scores_tail_kernel<<<(unsigned)nq,32,0,(cudaStream_t)stream>>>(dead,q_idx,steps,max_blocks,scores);
++        if(cudaGetLastError()!=cudaSuccess){std::fprintf(stderr,"singleq launch failed\n");std::abort();}
++        return true;
++    }
+     // lever 2 (STRATA_QSA_2S): two-stage block scan.  Stage 1 scores every block from the 16-byte chunk-mean
+     // summary (bsum), keeps the top kQsa2sCandCap blocks (emitted as cells by qsa_block_topk), and stage 2 runs the
+     // exact int8 DX kernel on just those candidates.  Only for long contexts (max_blocks > 1024) where the full
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_select.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_select.cu
+index 81d726b..957347b 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_select.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_select.cu
+@@ -1,4 +1,6 @@
+ // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
++#include "strata/kernels/single_layout.hpp"
++#include "strata/kernels/single.cuh"
+ #include "strata/core/emulate.hpp"
+ #include "strata/core/sm75_series.hpp"
+ #include <cuda_runtime.h>
+@@ -2717,6 +2719,29 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
+     if (nq <= 0) return true;
+     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
+     const int kf = qsa_key_f16() ? 1 : 0;   // STRATA_QSA_KEYF16: the pooled rows' dtype (false on HIP)
++    if(singleq::enabled()){
++        static const bool reported = [] {
++            std::fprintf(stderr, "strata qsa: singleq TC engaged\n");
++            return true;
++        }();
++        (void) reported;
++        int groups=int(nq/8), tail=int(nq%8);
++        int reach=active_blocks>0?int(active_blocks):0;
++        if(groups)singleq::launch<8>(pooled,q_idx,steps,max_blocks,scores,(cudaStream_t)stream,reach,groups);
++        int off=groups*8;
++        switch(tail){
++          case 1:singleq::launch<1>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 2:singleq::launch<2>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 3:singleq::launch<3>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 4:singleq::launch<4>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 5:singleq::launch<5>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 6:singleq::launch<6>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++          case 7:singleq::launch<7>(pooled,q_idx+off*512,steps+off*4,max_blocks,scores+off*max_blocks,(cudaStream_t)stream,reach);break;
++        }
++        block_scores_tail_kernel<<<(unsigned)nq,32,0,(cudaStream_t)stream>>>(dead,q_idx,steps,max_blocks,scores);
++        if(cudaGetLastError()!=cudaSuccess){std::fprintf(stderr,"singleq launch failed\n");std::abort();}
++        return true;
++    }
+     const int ki8 = qsa_key_i8() == 2 ? 2 : 0;   // STRATA_QSA_KEYI8: the TC loaders dequantize the int8 rows in registers
+ #if defined(__HIPCC__)
+     // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
+@@ -4397,6 +4422,7 @@ bool tp_device_ok() {
+ }  // namespace
+ 
+ bool qsa_two_pass_on() {
++    if(singleq::enabled())return false;
+     static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
+     if (!status.requested()) return false;
+     // the card current at this call (a layer split can mix cards): sm_75 or STRATA_QSA_WARP=1|select keep the other
+@@ -4513,7 +4539,8 @@ bool qsa_two_pass_stats(unsigned long long* out, bool reset, void* stream) {
+     return true;
+ }
+ #else   // HIP: the two-pass scorer is CUDA-only (the gfx12 WMMA scorer has another arithmetic); nothing runs
+-bool qsa_two_pass_on() {   // false; a set switch says once that it is not used here
++bool qsa_two_pass_on() {
++    if(singleq::enabled())return false;   // false; a set switch says once that it is not used here
+     static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_TWO_PASS"));
+     return status.on("HIP");
+ }
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/qsa_keyi8_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/qsa_keyi8_parity.cpp
+index 977f045..c740a05 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/qsa_keyi8_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/qsa_keyi8_parity.cpp
+@@ -31,7 +31,7 @@ namespace k = strata::kernels;
+ 
+ namespace {
+ constexpr int64_t kDim = 128;          // the compiled indexer key dim (qsa_select's IDX_DIM)
+-constexpr int64_t kRowBytes = kDim + kDim / 16;   // int8_g32 row: 128 i8 + 4 fp16 scales = 136 B
++constexpr int64_t kRowBytes = kDim + kDim / 16 + 24;   // 128 i8 + 4 fp16 scales + 24 padding = 160 B
+ 
+ void ck(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) {
+@@ -95,7 +95,7 @@ void run_path(const k::QsaShapes& s, int nq, int64_t max_blocks, int64_t cap, co
+               bool int8, int mode, Arm& out) {
+     void* dp = nullptr;
+     if (int8) {
+-        // the int8_g32 layout: per row, 128 int8 then 4 __half scales (offset kDim), kRowBytes = 136 apart
++        // the int8_g32 layout: per row, 128 int8 then 4 __half scales (offset kDim), kRowBytes = 160 apart
+         std::vector<int8_t> row((size_t) max_blocks * kRowBytes);
+         for (int64_t b = 0; b < max_blocks; ++b) {
+             int8_t* r = row.data() + (size_t) b * kRowBytes;
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/qsa_single_parity.cu b/upstream/strata-v0.2.29/engine/src/kernels/qsa_single_parity.cu
+new file mode 100644
+index 0000000..0361744
+--- /dev/null
++++ b/upstream/strata-v0.2.29/engine/src/kernels/qsa_single_parity.cu
+@@ -0,0 +1,297 @@
++// src/kernels/qsa_single_parity.cu — kernel gate: does the Single MMA path change the decode
++// selection beyond boundary noise?
++//
++// Single MMA (STRATA_SINGLE_MMA=1, singleq::score8) changes four things at once relative to the
++// dp4a path it replaces — the key scale (absmax becomes a least-squares refit), the query encoding
++// (±127 becomes ±32639 split across two int8 bytes), the consumption (IDP.4A SIMT becomes an
++// m16n8k32 tensor-core instruction) and the tile layout (132 B per key in MMA fragment order).
++// So a parity number inherited from qsa_keyi8_parity says nothing about it: this program measures
++// it directly.
++//
++// Two selection paths run on the SAME synthetic keys and queries:
++//
++//   baseline — the fp32 DX scorer, launched directly through scores_dx_launch with key_f16=0 and
++//              key_i8=0, then block_scores_tail_kernel.  It does NOT go through
++//              qsa_block_scores_dx, because that function routes to singleq whenever
++//              STRATA_SINGLE_MMA is set and singleq::enabled() is a process-wide static: the
++//              baseline arm would otherwise be scored by the path under test, on a buffer whose
++//              layout it does not expect.
++//
++//   tested   — the pooled rows stored as Single MMA tiles by singleq::store, then scored by
++//              singleq::launch, which is exactly what the engine does when enabled.
++//
++// The gate is qsa_keyi8_parity's: median Jaccard >= 0.98 AND every swapped-out member sits within
++// 1% of the baseline selection's cut score.  The case matrix is the same (nq in {2, 4} × n_blocks
++// in {512, 2048, 8192}, seed 20261213) so the two gates' numbers are comparable.
++//
++// The `dead` key stays fp32 in both arms (block_scores_tail_kernel's); only the pooled rows change.
++//
++//   qsa_single_parity [--device N] [--debug]
++//   exit 0: within gate; 1: a window differs; 77: no GPU; 2: bad argument
++//
++// This file is .cu rather than .cpp because the tested arm needs singleq::store, a __device__
++// function, and singleq::launch launches a __global__ template.  Everything it calls from the
++// library — scores_dx_launch, block_scores_tail_kernel, qsa_block_topk_long — is declared in a
++// header, so no library change is required.
++
++#include "strata/kernels/single.cuh"
++#include "strata/kernels/single_layout.hpp"
++#include "strata/kernels/qsa.hpp"
++#include "strata/kernels/qsa_select.hpp"
++#include "strata/kernels/qsa_keyi8.hpp"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace k = strata::kernels;
++
++namespace {
++
++constexpr int64_t kDim = 128;   // the compiled indexer key dim (qsa_select's IDX_DIM)
++
++void ck(cudaError_t e, const char* what) {
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "qsa_single_parity: %s: %s\n", what, cudaGetErrorString(e));
++        std::exit(2);
++    }
++}
++
++template <typename T> T* dalloc(size_t n) {
++    T* p = nullptr;
++    ck(cudaMalloc((void**) &p, n * sizeof(T) + 64), "cudaMalloc");
++    ck(cudaMemset(p, 0, n * sizeof(T) + 64), "cudaMemset");
++    return p;
++}
++
++template <typename T> T* upload(const std::vector<T>& h) {
++    T* d = dalloc<T>(h.size());
++    ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
++    return d;
++}
++
++// steps of a decode window: query i at position pos0 + i (qsa_keyi8_parity's)
++std::vector<int32_t> make_steps(int nq, int64_t pos0, const k::QsaShapes& s) {
++    std::vector<int32_t> st((size_t) nq * k::kStepCount, 0);
++    for (int i = 0; i < nq; ++i) {
++        int32_t* p = st.data() + (size_t) i * k::kStepCount;
++        const int64_t pos = pos0 + i;
++        p[k::kStepPos] = (int32_t) pos;
++        p[k::kStepNKv] = (int32_t) (pos + 1);
++        p[k::kStepNBid] = (int32_t) ((pos + 1) / s.idx_block);
++        p[k::kStepWidth] = (int32_t) k::qsa_selection_width(pos + 1, s);
++    }
++    return st;
++}
++
++// One block per pooled row, 128 threads: singleq::store writes one element per thread and needs
++// the whole block at bar.sync 1, 128.
++__global__ void store_single_rows(singleq::Tile* dst, const float* __restrict__ pooled, int64_t rows) {
++    const int64_t row = blockIdx.x;
++    if (row < rows) singleq::store(dst, (int) row, threadIdx.x, pooled[(size_t) row * kDim + threadIdx.x]);
++}
++
++struct Arm {
++    std::vector<int32_t> ids;
++    std::vector<float> scores;
++};
++
++// Read back the selected ids and the score row, then release the scratch.
++void collect(const k::QsaShapes& s, int nq, int64_t max_blocks, int64_t cap,
++             int32_t* id, float* sco, std::vector<int32_t>* scratch_ids, Arm& out) {
++    out.ids.assign((size_t) (nq * cap), -1);
++    ck(cudaMemcpy(out.ids.data(), id, out.ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "read ids");
++    out.scores.assign((size_t) (nq * max_blocks), 0.0f);
++    ck(cudaMemcpy(out.scores.data(), sco, out.scores.size() * sizeof(float), cudaMemcpyDeviceToHost),
++       "read scores");
++    (void) scratch_ids;
++}
++
++void topk_and_collect(int nq, int64_t max_blocks, int64_t cap, const k::QsaShapes& s,
++                      float* sco, const int32_t* steps, int32_t* id, int32_t* scratch, Arm& out) {
++    k::qsa_block_topk_long(sco, steps, nq, max_blocks, cap, s, id, nullptr, -1, scratch);
++    ck(cudaDeviceSynchronize(), "select");
++    collect(s, nq, max_blocks, cap, id, sco, nullptr, out);
++}
++
++}  // namespace
++
++int main(int argc, char** argv) {
++    int device = 0;
++    bool debug = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
++        else if (std::strcmp(argv[i], "--debug") == 0) debug = true;
++        else {
++            std::fprintf(stderr, "usage: qsa_single_parity [--device N] [--debug]\n");
++            return 2;
++        }
++    }
++    int devices = 0;
++    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
++        std::puts("SKIP: no GPU");
++        return 77;
++    }
++    ck(cudaSetDevice(device), "cudaSetDevice");
++
++    const k::QsaShapes s = k::qsa_real_shapes();
++    int sms = 0;
++    if (!k::scores_dx_device(sms)) {
++        std::fprintf(stderr, "qsa_single_parity: the fp32 DX scorer is unavailable on this device\n");
++        return 2;
++    }
++
++    std::mt19937 rng(20261213u);
++    std::vector<double> jacs;
++    long long windows = 0, worst_viol = 0;
++    double worst_dev = 0.0;
++
++    for (int nq : {2, 4})
++        for (int64_t nb : {(int64_t) 512, (int64_t) 2048, (int64_t) 8192}) {
++            const int64_t D = s.idx_dim, H = s.idx_n_head;
++            const int64_t max_blocks = nb + nq + 8;
++            const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
++            std::normal_distribution<float> nd(0.0f, 1.0f);
++            std::vector<float> pooled((size_t) (max_blocks * D)), dead((size_t) D), q((size_t) (nq * H * D));
++            for (auto& x : pooled) x = nd(rng);
++            for (auto& x : dead) x = nd(rng);
++            for (auto& x : q) x = nd(rng);
++            const std::vector<int32_t> steps =
++                make_steps(nq, nb * s.idx_block - 1 + (int64_t) (rng() % 4u) - (nq - 1), s);
++
++            float* dp = upload(pooled);
++            float* dd = upload(dead);
++            float* dq = upload(q);
++            int32_t* dst = upload(steps);
++            float* sco = dalloc<float>((size_t) (nq * max_blocks));
++            ck(cudaMemset(sco, 0xFF, (size_t) (nq * max_blocks) * 4), "fill scores");
++            int32_t* id = dalloc<int32_t>((size_t) (nq * cap));
++            ck(cudaMemset(id, 0xFF, (size_t) (nq * cap) * 4), "fill ids");
++            const int64_t scratch_ints = k::qsa_topk_multi_scratch_ints(nq);
++            int32_t* scratch = nullptr;
++            if (scratch_ints > 0) {
++                scratch = dalloc<int32_t>((size_t) scratch_ints);
++                ck(cudaMemset(scratch, 0xFF, (size_t) scratch_ints * 4), "scratch junk");
++            }
++
++            // ---- baseline: the fp32 DX scorer, launched directly ----
++            Arm base;
++            {
++                switch (nq) {
++                    case 1: k::scores_dx_launch<1>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                    case 2: k::scores_dx_launch<2>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                    case 3: k::scores_dx_launch<3>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                    case 4: k::scores_dx_launch<4>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                    case 5: k::scores_dx_launch<5>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                    case 6: k::scores_dx_launch<6>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                    case 7: k::scores_dx_launch<7>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                    default: k::scores_dx_launch<8>(dp, dq, dst, max_blocks, sco, sms, (cudaStream_t) 0, 0, 0); break;
++                }
++                k::block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) 0>>>(dd, dq, dst, max_blocks, sco);
++                ck(cudaGetLastError(), "baseline scores");
++                topk_and_collect(nq, max_blocks, cap, s, sco, dst, id, scratch, base);
++            }
++
++            // ---- tested: the same rows stored as Single MMA tiles, then scored by singleq ----
++            Arm arm;
++            {
++                const int64_t tile_rows = singleq::rows((uint64_t) max_blocks);
++                singleq::Tile* tiles = dalloc<singleq::Tile>((size_t) tile_rows);
++                store_single_rows<<<(unsigned) max_blocks, (unsigned) kDim>>>(tiles, dp, max_blocks);
++                ck(cudaGetLastError(), "store tiles");
++                ck(cudaDeviceSynchronize(), "store tiles sync");
++
++                switch (nq) {
++                    case 1: singleq::launch<1>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                    case 2: singleq::launch<2>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                    case 3: singleq::launch<3>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                    case 4: singleq::launch<4>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                    case 5: singleq::launch<5>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                    case 6: singleq::launch<6>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                    case 7: singleq::launch<7>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                    default: singleq::launch<8>(tiles, dq, dst, (int) max_blocks, sco, (cudaStream_t) 0); break;
++                }
++                k::block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) 0>>>(dd, dq, dst, max_blocks, sco);
++                ck(cudaGetLastError(), "singleq scores");
++                topk_and_collect(nq, max_blocks, cap, s, sco, dst, id, scratch, arm);
++                cudaFree(tiles);
++            }
++
++            if (debug && nq == 2 && nb == 512) {
++                std::printf("[debug] q0 blocks 0..15: fp32 baseline | singleq\n");
++                for (int64_t b = 0; b < 16; ++b)
++                    std::printf("  b%02lld  base %11.5f   singleq %11.5f\n", (long long) b,
++                                base.scores[(size_t) b], arm.scores[(size_t) b]);
++                long long bad = 0;
++                for (int i = 0; i < nq; ++i)
++                    for (int64_t b = 0; b < max_blocks; ++b)
++                        if (!std::isfinite(arm.scores[(size_t) i * max_blocks + b])) ++bad;
++                std::printf("[debug] non-finite tested-arm scores: %lld\n", bad);
++            }
++
++            for (int i = 0; i < nq; ++i) {
++                const int64_t w = steps[(size_t) i * k::kStepCount + k::kStepWidth];
++                const int32_t* a = base.ids.data() + (size_t) i * cap;
++                const int32_t* b = arm.ids.data() + (size_t) i * cap;
++                const float* sc = base.scores.data() + (size_t) i * max_blocks;
++                std::vector<int32_t> sa(a, a + w), sb(b, b + w);
++                std::sort(sa.begin(), sa.end());
++                std::sort(sb.begin(), sb.end());
++                size_t inter = 0, ia = 0, ib = 0;
++                while (ia < sa.size() && ib < sb.size()) {
++                    if (sa[ia] == sb[ib]) { ++inter; ++ia; ++ib; }
++                    else if (sa[ia] < sb[ib]) ++ia;
++                    else ++ib;
++                }
++                const size_t uni = sa.size() + sb.size() - inter;
++                jacs.push_back(uni ? (double) inter / (double) uni : 1.0);
++                ++windows;
++                const int64_t n_kv = steps[(size_t) i * k::kStepCount + k::kStepNKv];
++                if (n_kv > w) {
++                    float cut = sc[sa.front() / s.idx_block];
++                    for (int32_t c : sa) cut = fminf(cut, sc[c / s.idx_block]);
++                    std::vector<int32_t> sym;
++                    {
++                        size_t x = 0, y = 0;
++                        while (x < sa.size() && y < sb.size()) {
++                            if (sa[x] == sb[y]) { ++x; ++y; }
++                            else if (sa[x] < sb[y]) { sym.push_back(sa[x++]); }
++                            else { sym.push_back(sb[y++]); }
++                        }
++                        while (x < sa.size()) sym.push_back(sa[x++]);
++                        while (y < sb.size()) sym.push_back(sb[y++]);
++                    }
++                    for (int32_t c : sym) {
++                        const double dev = fabs((double) sc[c / s.idx_block] - (double) cut);
++                        const double tol = 0.01 * (double) cut + 1e-4;
++                        if (dev > tol) ++worst_viol;
++                        if (cut != 0.0f) worst_dev = fmax(worst_dev, dev / (double) fabs(cut));
++                    }
++                }
++            }
++
++            for (void* p : {(void*) dp, (void*) dd, (void*) dq, (void*) dst, (void*) sco, (void*) id,
++                            (void*) scratch})
++                cudaFree(p);
++        }
++
++    std::sort(jacs.begin(), jacs.end());
++    const double med = jacs.empty() ? 1.0 : jacs[jacs.size() / 2];
++    std::printf("qsa_single: %lld windows, median Jaccard %.4f, out-of-gate swaps %lld (worst %.4f of cut)\n",
++                windows, med, worst_viol, worst_dev);
++    if (med < 0.98 || worst_viol > 0) {
++        std::fprintf(stderr,
++                     "qsa_single_parity: median Jaccard %.4f < 0.98 or %lld swaps beyond 1%% of cut\n",
++                     med, worst_viol);
++        return 1;
++    }
++    std::puts("qsa_single_parity: Single MMA selects within the boundary gate");
++    return 0;
++}
+\ No newline at end of file

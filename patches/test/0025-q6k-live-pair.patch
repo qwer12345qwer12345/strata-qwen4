@@ -1,0 +1,124 @@
+From 034d7bc874b07e388a0cbe345139975f7a4be6fe Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:25:18 +0800
+Subject: [PATCH] test(experts): exercise the live 14/14 pair with device
+ inputs and finite random scales
+
+---
+ .../src/kernels/q6k_down_clean_parity.cpp     | 46 ++++++++++++++++---
+ 1 file changed, 39 insertions(+), 7 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/q6k_down_clean_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/q6k_down_clean_parity.cpp
+index 5963608..12ae8ec 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/q6k_down_clean_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/q6k_down_clean_parity.cpp
+@@ -1,7 +1,7 @@
+ // src/kernels/q6k_down_clean_parity.cpp - Audit W7 (2026-12-11): STRATA_SM86_Q6K_DOWN_CLEAN's Q6_K down clean
+ // kernel against the production path it replaces, bit for bit (GPU, synthetic data, no model).
+ //
+-// native_expert_grouped on the production geometry (gu Q4_K 12 / down Q6_K 14, n_embd 2048, n_ff 512) runs, with
++// native_expert_grouped on the production geometry (gu Q6_K 14 or Q4_K 12 / down Q6_K 14, n_embd 2048, n_ff 512) runs, with
+ // the clean kernel off, native_down_multi_kernel<14, true, false>'s generic no-staging path (row_dot_multi<14, 4,
+ // false>, the NC=4 static structure with the runtime c < n guard).  With the clean kernel on (iq_set_q6k_down_clean
+ // 1 = staged / 2 = direct), sm86_down_q6k_clean_kernel walks the entries one at a time with Split<14>'s exact
+@@ -18,13 +18,14 @@
+ // for every byte in 0..63, exhaustively over all 4-byte combinations) runs on the host first; the device-side SWAR
+ // equivalence is covered by the swar cells' memcmp against the original.
+ //
+-//   q6k_down_clean_parity [--device N] [--quick]   exit 0: all cases identical; 77: no GPU, or not a cc 8.6
++//   q6k_down_clean_parity [--device N] [--quick] [--q4-gu]   exit 0: all cases identical; 77: no GPU, or not a cc 8.6
+ //   --quick: seed 0 x random fill x no swar arm (the compute-sanitizer pass; both modes still covered)
+ #include "strata/kernels/iq_kernels.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+ #include <cstdint>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -34,7 +35,7 @@
+ namespace {
+ 
+ constexpr int64_t H = 2048, FF = 512;   // the production q4_lite geometry
+-constexpr int GU = 12, D = 14;          // Q4_K gate/up, Q6_K down (the pack's real pair; d_type 14 layers exist)
++constexpr int D = 14;
+ 
+ // block_q6_K (210 bytes): ql[128] qh[64] scales[16] d(2 bytes) - the edge fill's offsets, by hand
+ constexpr size_t Q6K_ROW = 420, Q6K_BLK = 210;
+@@ -102,7 +103,24 @@ std::vector<uint8_t> make_blob(const strata::kernels::NativeExpertLayout& L, int
+     std::mt19937 rng((unsigned) (seed * 31 + (edge ? 7 : 0)));
+     std::uniform_int_distribution<int> uq(0, 255);
+     for (auto& b : blob) b = (uint8_t) uq(rng);
+-    if (!edge) return blob;
++    // Random scale bits can generate NaNs and make a parity pass meaningless.
++    // Q6_K ends in d. Q4_K starts with d and dmin.
++    const uint16_t scale = 0x0800;  // 2^-13
++    for (size_t row = 0; row < 2 * FF; ++row) {
++        for (int k = 0; k < H / 256; ++k) {
++            auto* b = blob.data() + row * L.gu_row + k * (L.gu_row / (H / 256));
++            if (L.gu_type == 14) std::memcpy(b + 208, &scale, 2);
++            else {
++                std::memcpy(b, &scale, 2);
++                std::memcpy(b + 2, &scale, 2);
++            }
++        }
++    }
++    if (!edge) {
++        for (size_t off = L.down_off; off < L.down_off + H * L.d_row; off += Q6K_BLK)
++            std::memcpy(blob.data() + off + 208, &scale, 2);
++        return blob;
++    }
+     // the down region gets the boundary structured fill (the kernel under test); the gu region stays random but
+     // deterministic, so the hq feeding the down kernel is the same for the original and every clean run
+     for (int64_t r = 0; r < L.n_embd; ++r) {
+@@ -178,10 +196,12 @@ void set_group_arrays(Setup& S, const Cell& c) {
+ int main(int argc, char** argv) {
+     int dev = 0;
+     bool quick = false;
++    int GU = 14;
+     for (int i = 1; i < argc; ++i) {
+         if (!std::strcmp(argv[i], "--device") && i + 1 < argc) dev = std::atoi(argv[++i]);
++        else if (!std::strcmp(argv[i], "--q4-gu")) GU = 12;
+         else if (!std::strcmp(argv[i], "--quick")) quick = true;   // the sanitizer run: seed 0, random fill, no swar arm
+-        else { std::printf("usage: q6k_down_clean_parity [--device N] [--quick]\n"); return 2; }
++        else { std::printf("usage: q6k_down_clean_parity [--device N] [--quick] [--q4-gu]\n"); return 2; }
+     }
+     if (!swar_domain_proof()) return 1;
+     if (cudaSetDevice(dev) != cudaSuccess) { std::printf("skip 77: no device %d (%s)\n", dev, cudaGetErrorString(cudaGetLastError())); return 77; }
+@@ -214,8 +234,12 @@ int main(int argc, char** argv) {
+             constexpr int max_nt = 8, max_g = 8;
+             const std::vector<float> x = make_x(max_nt, seed);
+             cudaMalloc(&S.dxq, (size_t) max_nt * H / 32 * 36);
+-            strata::kernels::quantize_q8_1_rows(x.data(), max_nt, H, S.dxq, S.s);
++            float* device_x = nullptr;
++            cudaMalloc(&device_x, x.size() * sizeof(float));
++            cudaMemcpy(device_x, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice);
++            strata::kernels::quantize_q8_1_rows(device_x, max_nt, H, S.dxq, S.s);
+             cuda_ok("quantize");
++            cudaFree(device_x);
+             cudaMalloc(&S.dscr, strata::kernels::native_expert_scratch_bytes(max_nt, FF));
+             cudaMalloc((void**) &S.dout, (size_t) max_nt * H * 4);
+             cudaMalloc((void**) &S.dptr, max_g * 8);
+@@ -265,6 +289,14 @@ int main(int argc, char** argv) {
+                 set_group_arrays(S, c);
+                 const char* fill = edge ? "edge" : "random";
+                 const RunResult orig = run_cell(S, c, c.nt, 0, false, false);
++                if (!edge) {
++                    bool nonzero = false;
++                    for (float value : orig.out) {
++                        if (!std::isfinite(value)) { ++failures; std::puts("FAIL: nonfinite reference"); break; }
++                        nonzero |= value != 0;
++                    }
++                    if (!nonzero) { ++failures; std::puts("FAIL: degenerate reference"); }
++                }
+                 if (orig.launched != 0) { std::printf("FAIL nt%d {%s} fill%s mode0: clean launched under mode 0\n", c.nt, dists_str(c).c_str(), fill); ++failures; }
+                 if (orig.sentinel != 0) { std::printf("FAIL nt%d {%s} fill%s: original left %zu sentinel elements unwritten\n", c.nt, dists_str(c).c_str(), fill, orig.sentinel); ++failures; }
+                 for (bool swar : {false, true}) {
+@@ -307,4 +339,4 @@ int main(int argc, char** argv) {
+     std::printf("\nq6k_down_clean_parity: %s (%d cells, %d failures, %d invalid)\n",
+                 (failures || invalid) ? "FAILED" : "ok", cells, failures, invalid);
+     return (failures || invalid) ? 1 : 0;
+-}
+\ No newline at end of file
++}

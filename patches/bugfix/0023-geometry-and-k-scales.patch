@@ -1,0 +1,418 @@
+From 36a0ffaacd2fbf9769a4c45f78e7afd725f3ea9d Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:24:11 +0800
+Subject: [PATCH] fix(bench): recover geometry fixtures and initialize K-quant
+ scales at format offsets
+
+---
+ .../src/kernels/cpu/kq_window_bench.cpp       |   3 +-
+ .../src/kernels/cpu/q2_bitplane_parity.cpp    |   5 +-
+ .../engine/src/kernels/cvec_parity.cpp        |  10 +-
+ .../engine/src/kernels/expdec_bench.cpp       | 108 ++++++++++++------
+ .../engine/src/kernels/gdn_chunk_parity.cpp   |   9 +-
+ .../engine/src/kernels/q8_gemv_bench.cpp      |  20 +++-
+ .../engine/src/kernels/router_chain_bench.cpp |   9 +-
+ .../src/kernels/s2_expert_grouped_parity.cpp  |  11 +-
+ 8 files changed, 124 insertions(+), 51 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp b/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp
+index b9f41f4..aa10e16 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cpu/kq_window_bench.cpp
+@@ -14,6 +14,7 @@
+ //
+ // It is a replay with synthetic routing calibrated on observed means, not an engine run: it says what the kernels do to the pool's time, not what a
+ // request's tokens/s do.
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/cpu/expert_layout.hpp"
+ #include "strata/kernels/cpu/native_expert.hpp"
+ 
+@@ -42,7 +43,7 @@ namespace cpu = strata::kernels::cpu;
+ 
+ namespace {
+ 
+-constexpr int64_t kH = 2560, kFF = 640;
++constexpr int64_t kH = strata::core::kCompiledGeometry.n_embd, kFF = strata::core::kCompiledGeometry.n_ff;   // was Flash-Next's 2560/640
+ constexpr int kMaxT = 8;
+ 
+ struct Pair {
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp
+index 65c1c1d..9094f20 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cpu/q2_bitplane_parity.cpp
+@@ -38,7 +38,10 @@ int main() {
+     std::mt19937 rng(706);
+     std::normal_distribution<float> nd(0.f, 1.f);
+     int fail = 0;
+-    for (const int n : {128, 256, 1024, 2560}) {   // 2560 = 40 blocks: an even count of pairs; 128 = one pair
++    // Follow the engine geometry: c::H is the compiled n_embd (q4_lite: 2048). The old constant 2560 was the
++    // Flash-Next H and exceeds c::H, breaking the "n at most H" contract of act_quant (expert.hpp) and writing
++    // out of bounds. Widths stay multiples of 64; the widest is an even count of pairs (H/64 blocks).
++    for (const int n : {128, 256, 1024, c::H}) {   // c::H = compiled geometry; 128 = one pair
+         const int nblocks = n / 64;
+         const size_t row_bytes = (size_t) nblocks * 18;
+         const int rows = 37;   // not a multiple of 4: the 4-row path and the tail
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp
+index 6176c63..3fd6039 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cvec_parity.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include "strata/kernels/cvec.hpp"
+ #include "strata/kernels/fused_gr.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -54,7 +55,14 @@ void check(bool ok, const char* what) {
+ }  // namespace
+ 
+ int main() {
+-    constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
++    // Follow the engine geometry, as fused_gr.cu does: the compiled constants (q4_lite: N=2048, HC=4, LR=256,
++    // D=8192). FusedGrArgs carries no geometry fields, so the fused-write comparisons below only line up when
++    // these match the compiled layout; the old Flash-Next literals (2560/320/10240) could not.
++    constexpr int64_t L = 48, T = 5;
++    constexpr int64_t N = (int64_t) strata::core::kCompiledGeometry.n_embd,
++                    HC = (int64_t) strata::core::kCompiledGeometry.hc,
++                    LR = (int64_t) strata::core::kCompiledGeometry.hc_lr,
++                    D = HC * N;
+     constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
+     std::mt19937 rng(1234);
+     std::normal_distribution<float> nd(0.0f, 1.0f);
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp b/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp
+index 5519fcd..c2de7d0 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/expdec_bench.cpp
+@@ -3,9 +3,18 @@
+ //
+ //     build/expdec_bench [reps = 300] [device = -1 (all)] [groups = 20] [pairs = all] [choices = def,dec,dec:r2,dec:b4,dec:r2:b4] [shape = real]
+ //
+-// The model's routed expert formats at its geometry (n_embd 2560, n_ff 640): gate/up IQ2_XXS (16), IQ2_XS (17), IQ3_XXS
+-// (18), IQ3_S (21), IQ2_S (22); down IQ4_NL (20), Q2_0 (42).  `pairs` is a comma list of gu/down type ids ("21/20,16/42")
+-// or "all" (the 10 pairs).  `choices` is a comma list of kernel choices:
++// The routed expert formats at the compiled geometry (n_embd/n_ff/n_expert_used from kCompiledGeometry): the production
++// pair gu Q4_K (12) / down Q5_K (13) of the pack's native_experts.txt (was: 10 Flash-Next IQ pairs at 2560/640).
++// EXPDEC applicability is runtime truth, queried per pair with native_expert_expdec_takes and annotated before the
++// results: the engine's gates (iq_kernels.cu expdec_gu_ok / expdec_down_ok) require both a supported format (gu
++// IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S, down IQ4_NL/Q2_0) and the geometry they pin (n_embd == 32*ED_XB = 2560,
++// n_ff == 32*ED_HB = 640 -- Flash-Next constants). On any other compiled geometry (q4_lite: 2048/512) no pair
++// passes, every dec choice measures the fallback default kernels, and its "identical" flag and timings are NOT
++// EXPDEC verification.
++// `pairs` is a comma list of gu/down type ids ("12/13"), so any format can still be selected explicitly (including
++// the originally-supported EXPDEC formats 16/17/18/21/22 x 20/42 -- on a geometry whose gates they pass they
++// dispatch EXPDEC, elsewhere the annotation shows the fallback); "all" means the kModelPairs list.
++// `choices` is a comma list of kernel choices:
+ //   def                     the default kernels (STRATA_EXPDEC off); the reference for the bitwise check
+ //   dec[:r<n>][:d<n>][:b<n>][:w<n>][:x<n>][:g<n>][:h<n>][:m<n>]
+ //                           EXPDEC with r = gate/up rows per lane (1, 2), d = down rows per lane (1, 2, 4), b = the
+@@ -13,10 +22,12 @@
+ //                           default is the gate/up only), x = 1 also for the IQ4_NL down, g / h = gate/up / down rows
+ //                           per block (0 = auto), m = the auto rule's minimum blocks; a missing field takes the
+ //                           engine's value (the environment's STRATA_EXPDEC_* or its default)
+-// `shape`: real = every token picks 10 experts out of `groups` distinct ones (as fp_expert_bench: T=1 10 groups x 1
+-// entry, T=2 20 x 1, T=4 20 groups with 40 entries); single = 10 T groups of one entry each (the same entries as `real`
+-// spread over distinct experts); both = the two, plus the decomposition at the end: per-expert cost a = (single T=4 -
+-// real T=2) / 20 and per-entry cost b = (real T=4 - real T=2) / 20, in us, for every choice (groups = 20 only).
++// `shape`: real = every token picks kTop (n_expert_used) experts out of `groups` distinct ones (as fp_expert_bench;
++// e.g. at q4_lite's kTop=8, groups=20: T=1 8 groups x 1 entry, T=2 16 x 1, T=4 20 groups with 32 entries); single =
++// kTop T groups of one entry each (the same entries as `real` spread over distinct experts); both = the two, plus the
++// decomposition at the end, solved from the actual groups/entries of the measured windows: per-expert cost
++// a = (single T=4 - real T=4) / (G_single4 - G_real4) -- the two windows share entries -- and per-entry cost
++// b = (real T=4 - G_real4 * a) / NE_real4, in us for every choice (needs groups < kTop*4 so G_real4 < G_single4).
+ //
+ // Per (device, pair, T, shape, choice): the output buffer against `def`'s, bit for bit (memcmp), and the median of
+ // 5 rounds of `reps` back-to-back `native_expert_grouped` calls with CUDA events: the whole call (gate/up + SwiGLU +
+@@ -27,6 +38,7 @@
+ // One line per cell:  dev T shape gu/d choice all_us gu_us down_us GB/s pct identical|DIFFERENT   (GB/s = groups x blob
+ // bytes / all_us; pct = of the peak DRAM bandwidth 2 x memory clock x bus width / 8).  Lines starting with '#' are
+ // context.  Exit code 1 if any choice differs or a CUDA error occurred.  GPU time only.
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/iq_kernels.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -48,16 +60,19 @@ namespace K = strata::kernels;
+ 
+ namespace {
+ 
+-constexpr int kEmbd = 2560, kFf = 640, kTop = 10, kMaxT = 4;
++constexpr int kEmbd = (int) strata::core::kCompiledGeometry.n_embd,
++              kFf = (int) strata::core::kCompiledGeometry.n_ff,
++              kTop = (int) strata::core::kCompiledGeometry.n_expert_used, kMaxT = 4;
+ constexpr int kMaxEntries = kMaxT * kTop;
+ 
+ struct Pair { int gu, d; };
+-const Pair kModelPairs[] = { {16, 20}, {17, 20}, {18, 20}, {21, 20}, {22, 20}, {16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42} };
++const Pair kModelPairs[] = { {12, 13} };   // production: gu Q4_K / down Q5_K (native_experts.txt); was the 10 Flash-Next IQ pairs
+ 
+ const char* type_name(int t) {
+     switch (t) {
+         case 16: return "IQ2_XXS"; case 17: return "IQ2_XS"; case 18: return "IQ3_XXS"; case 21: return "IQ3_S";
+-        case 22: return "IQ2_S"; case 20: return "IQ4_NL"; case 42: return "Q2_0"; default: return "?";
++        case 22: return "IQ2_S"; case 20: return "IQ4_NL"; case 42: return "Q2_0"; case 12: return "Q4_K"; case 13: return "Q5_K"; case 14: return "Q6_K";
++        default: return "?";
+     }
+ }
+ int qk_of(int t) { return t == 20 ? 32 : t == 42 ? 64 : 256; }
+@@ -132,23 +147,26 @@ uint16_t sane_half(std::mt19937& rng) {   // a finite fp16 of magnitude ~2^-10 .
+ }
+ 
+ // One expert blob [gate rows | up rows | down rows]: random bytes (any qs / qh / signs / scales nibble / grid index /
+-// IQ4_NL nibble / Q2_0 pair is a valid code) with a sane fp16 `d` in every block (offset 0 of every format's block).
++// IQ4_NL nibble / Q2_0 pair is a valid code) with finite fp16 scales. Q6_K stores d last, Q4_K and Q5_K start with d and dmin.
+ void fill_blob(uint8_t* b, const K::NativeExpertLayout& L, std::mt19937& rng) {
+     for (size_t i = 0; i + 4 <= L.bytes; i += 4) {
+         const uint32_t r = rng();
+         std::memcpy(b + i, &r, 4);
+     }
+-    const size_t gu_block = K::iq_row_bytes(L.gu_type, qk_of(L.gu_type)), d_block = K::iq_row_bytes(L.d_type, qk_of(L.d_type));
+-    const size_t gu_blocks = (size_t) 2 * (size_t) L.n_ff * (size_t) (L.n_embd / qk_of(L.gu_type));
+-    for (size_t k = 0; k < gu_blocks; ++k) {
+-        const uint16_t h = sane_half(rng);
+-        std::memcpy(b + k * gu_block, &h, 2);
+-    }
+-    const size_t d_blocks = (size_t) L.n_embd * (size_t) (L.n_ff / qk_of(L.d_type));
+-    for (size_t k = 0; k < d_blocks; ++k) {
+-        const uint16_t h = sane_half(rng);
+-        std::memcpy(b + L.down_off + k * d_block, &h, 2);
+-    }
++    auto fill_scales = [&](size_t offset, int type, size_t count) {
++        const size_t bytes = K::iq_row_bytes(type, qk_of(type));
++        for (size_t k = 0; k < count; ++k) {
++            uint8_t* block = b + offset + k * bytes;
++            const uint16_t d = sane_half(rng);
++            std::memcpy(block + (type == 14 ? bytes - 2 : 0), &d, 2);
++            if (type == 12 || type == 13) {
++                const uint16_t dmin = sane_half(rng);
++                std::memcpy(block + 2, &dmin, 2);
++            }
++        }
++    };
++    fill_scales(0, L.gu_type, 2 * L.n_ff * (L.n_embd / qk_of(L.gu_type)));
++    fill_scales(L.down_off, L.d_type, L.n_embd * (L.n_ff / qk_of(L.d_type)));
+ }
+ 
+ struct Window {
+@@ -228,8 +246,8 @@ std::map<Key, std::array<double, 3>> g_times;
+ 
+ bool run_device(int dev, const K::NativeExpertExpdecParams& dev_params, int reps, int groups_req,
+                 const std::vector<uint8_t>& pool, size_t P, size_t stride, const std::vector<float>& xh,
+-                const K::NativeExpertLayout& L, const Pair& pair, const std::vector<Choice>& choices,
+-                const std::vector<std::string>& shapes, long long& bad) {
++                const K::NativeExpertLayout& L, const Pair& pair, bool gu_ok, bool down_ok,
++                const std::vector<Choice>& choices, const std::vector<std::string>& shapes, long long& bad) {
+     if (!ck(cudaSetDevice(dev), "set device")) return false;
+     cudaDeviceProp pr{};
+     cudaGetDeviceProperties(&pr, dev);
+@@ -241,6 +259,10 @@ bool run_device(int dev, const K::NativeExpertExpdecParams& dev_params, int reps
+     cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev);
+     const double peak = 2.0 * (double) mclk_khz * 1e3 * (double) bus_bits / 8.0;   // bytes / s
+     std::printf("# device %d peak DRAM bandwidth %.1f GB/s (memory clock %d kHz, bus %d bit)\n", dev, peak / 1e9, mclk_khz, bus_bits);
++    if (!gu_ok || !down_ok)
++        std::printf("# device %d: EXPDEC not taken for pair %d/%d (gate/up %s, down %s) -- every dec line below measures\n"
++                    "# the fallback default kernels for that phase; its identical flag and timings are NOT EXPDEC verification\n",
++                    dev, pair.gu, pair.d, gu_ok ? "ok" : "no", down_ok ? "ok" : "no");
+     const int gmax = kMaxEntries;
+     DevMem mem;
+     auto* dpool = (uint8_t*) mem.alloc(pool.size());
+@@ -437,8 +459,11 @@ int main(int argc, char** argv) {
+         const K::NativeExpertLayout L = K::native_expert_layout(p.gu, p.d, kEmbd, kFf);
+         bool gu = false, down = false;
+         K::native_expert_expdec_takes(L, gu, down);
+-        if (!gu || !down) std::printf("# warning: EXPDEC has no %s kernel for pair %d/%d: that phase runs the default\n",
+-                                      !gu ? "gate/up" : "down", p.gu, p.d);
++        if (!gu || !down)
++            std::printf("# pair %d/%d: EXPDEC takes gate/up=%s down=%s -- the dec choices measure the fallback default\n"
++                        "# kernels for those phases (format and/or geometry outside the gates); their identical flag and\n"
++                        "# timings are not EXPDEC verification\n",
++                        p.gu, p.d, gu ? "yes" : "no", down ? "yes" : "no");
+     }
+     for (const char* name : {"STRATA_NO_SUB16_GU", "STRATA_EXPERT_V2", "STRATA_OLD_IQ_MMVQ", "STRATA_EXP_MODE"}) {
+         const char* v = std::getenv(name);
+@@ -462,6 +487,8 @@ int main(int argc, char** argv) {
+     for (const Pair& p : pairs) {
+         if (!ok) break;
+         const K::NativeExpertLayout L = K::native_expert_layout(p.gu, p.d, kEmbd, kFf);
++        bool gu_ok = false, down_ok = false;
++        K::native_expert_expdec_takes(L, gu_ok, down_ok);   // the same runtime truth run_device annotates
+         const size_t stride = (L.bytes + 255) / 256 * 256;
+         const size_t P = std::max<size_t>((size_t) (96u << 20) / stride + 1, (size_t) 2 * (size_t) kMaxEntries);
+         std::printf("# pair %d/%d: gate/up %s, down %s: blob %.2f MB (gu_row %d, d_row %d), pool %.0f MB\n", p.gu, p.d,
+@@ -475,23 +502,34 @@ int main(int argc, char** argv) {
+         for (float& v : xh) v = nd(rng);
+         for (int dev = 0; dev < n_dev; ++dev) {
+             if (only >= 0 && dev != only) continue;
+-            ok = run_device(dev, dev_params[(size_t) dev], reps, groups_req, pool, P, stride, xh, L, p, choices, shapes, bad) && ok;
++            ok = run_device(dev, dev_params[(size_t) dev], reps, groups_req, pool, P, stride, xh, L, p, gu_ok, down_ok, choices, shapes, bad) && ok;
+         }
+     }
+-    if (shapes.size() == 2 && groups_req == 20) {
+-        std::printf("\n# decomposition (us per layer call): a = per expert = (single T=4 - real T=2) / 20, b = per entry = (real T=4 - real T=2) / 20\n");
++    // Decomposition, solved from the actual window sizes (build_real / build_single): cost = a * groups + b * entries.
++    // single T=4 and real T=4 share entries (kTop*4), so a = (t_single4 - t_real4) / (G_single4 - G_real4); then
++    // b = (t_real4 - G_real4 * a) / NE_real4. Needs G_real4 < G_single4, i.e. groups_req < kTop*4. The old fixed /20
++    // formulas assumed Flash-Next's top-10 saturation (G = 20 at both real T=2 and real T=4), and (single T=4 -
++    // real T=2) / 20 was a+b mislabeled as a.
++    const int G_s4 = kTop * kMaxT;
++    const int G_f4 = std::min(std::max(groups_req, kTop), kTop * kMaxT), NE_f4 = kTop * kMaxT;
++    if (shapes.size() == 2 && G_f4 < G_s4) {
++        std::printf("\n# decomposition (us per layer call, cost = a*groups + b*entries): a = (single T=4 - real T=4) / (%d - %d),"
++                    " b = (real T=4 - %d*a) / %d   [G_single4=%d, G_real4=%d, NE_real4=%d]\n",
++                    G_s4, G_f4, G_f4, NE_f4, G_s4, G_f4, NE_f4);
+         std::printf("# dev gu/d choice a_all a_gu a_down b_all b_gu b_down\n");
+         for (int dev = 0; dev < n_dev; ++dev) {
+             if (only >= 0 && dev != only) continue;
+             for (const Pair& p : pairs)
+                 for (const Choice& c : choices) {
+-                    auto f2 = g_times.find(Key(dev, p.gu, p.d, 2, "real", c.name));
+-                    auto f4 = g_times.find(Key(dev, p.gu, p.d, 4, "real", c.name));
+-                    auto s4 = g_times.find(Key(dev, p.gu, p.d, 4, "single", c.name));
+-                    if (f2 == g_times.end() || f4 == g_times.end() || s4 == g_times.end()) continue;
++                    auto f4 = g_times.find(Key(dev, p.gu, p.d, kMaxT, "real", c.name));
++                    auto s4 = g_times.find(Key(dev, p.gu, p.d, kMaxT, "single", c.name));
++                    if (f4 == g_times.end() || s4 == g_times.end()) continue;
+                     std::printf("%d %d/%d %s", dev, p.gu, p.d, c.name.c_str());
+-                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", (s4->second[k] - f2->second[k]) / 20.0);
+-                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", (f4->second[k] - f2->second[k]) / 20.0);
++                    double a[3], b[3];
++                    for (int k = 0; k < 3; ++k) a[k] = (s4->second[k] - f4->second[k]) / (double) (G_s4 - G_f4);
++                    for (int k = 0; k < 3; ++k) b[k] = (f4->second[k] - G_f4 * a[k]) / (double) NE_f4;
++                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", a[k]);
++                    for (int k = 0; k < 3; ++k) std::printf(" %.2f", b[k]);
+                     std::printf("\n");
+                 }
+         }
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp
+index f755e46..b74ef45 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/gdn_chunk_parity.cpp
+@@ -17,6 +17,7 @@
+ // the norm's FP16 output once against the host reference's normalized values.
+ #include "strata/prefill/gdn_chunk.hpp"
+ #include "strata/prefill/kernels.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ #include <cuda_fp16.h>
+@@ -36,7 +37,13 @@
+ 
+ namespace {
+ 
+-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
++// Follow the engine geometry, as prefill/kernels.cu does: the compiled ssm_* constants (q4_lite: S=128, HK=16,
++// HV=32, C=8192). The old literals were the Flash-Next defaults (HV=48, C=10240) and mis-strided the fixture
++// against kernels compiled for a different geometry.
++constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size,
++              HK = (int) strata::core::kCompiledGeometry.ssm_k_heads,
++              HV = (int) strata::core::kCompiledGeometry.ssm_v_heads,
++              C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;
+ 
+ void check(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) {
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp b/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp
+index 88e24ba..63a0181 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/q8_gemv_bench.cpp
+@@ -4,6 +4,7 @@
+ // cycled to miss the GPU's last-level cache, as a layer's call does.
+ //
+ //     build/q8_gemv_bench [--cols 1,2,3,4,6] [--iters 50] [--bw GB/s]
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/native_mmvq.hpp"
+ 
+ #include <cuda_runtime.h>
+@@ -20,12 +21,21 @@
+ namespace K = strata::kernels;
+ 
+ namespace {
++// dims from the compiled geometry (q4_lite); was Flash-Next's 2560/10240/6144/12288/320/640
++constexpr int64_t G_E = strata::core::kCompiledGeometry.n_embd;              // hidden
++constexpr int64_t G_C = strata::core::kCompiledGeometry.ssm_conv_channels;   // GDN qkv out
++constexpr int64_t G_V = strata::core::kCompiledGeometry.ssm_value_dim;       // GDN gate out / out-proj in
++constexpr int64_t G_Q = strata::core::kCompiledGeometry.n_head * strata::core::kCompiledGeometry.head_dim;
++constexpr int64_t G_KV = strata::core::kCompiledGeometry.n_head_kv * strata::core::kCompiledGeometry.head_dim;
++constexpr int64_t G_LR = strata::core::kCompiledGeometry.hc_lr;
++constexpr int64_t G_FF = strata::core::kCompiledGeometry.n_ff;
++constexpr int64_t G_VOC = strata::core::kCompiledGeometry.n_vocab;
+ struct Shape { const char* what; int n_in, n_out; };
+ const Shape SHAPES[] = {
+-    {"GDN qkv 2560->10240", 2560, 10240},  {"GDN gate 2560->6144", 2560, 6144}, {"GDN/QSA out 6144->2560", 6144, 2560},
+-    {"QSA q 2560->12288", 2560, 12288},    {"QSA k/v 2560->512", 2560, 512},    {"HC down 10240->320", 10240, 320},
+-    {"HC up 320->10240", 320, 10240},      {"shared gate/up 2560->640", 2560, 640}, {"shared down 640->2560", 640, 2560},
+-    {"head 2560->248320", 2560, 248320},
++    {"GDN qkv", (int)G_E, (int)G_C},       {"GDN gate", (int)G_E, (int)G_V},     {"GDN/QSA out", (int)G_V, (int)G_E},
++    {"QSA q", (int)G_E, (int)G_Q},         {"QSA k/v", (int)G_E, (int)G_KV},     {"HC down", (int)G_C, (int)G_LR},
++    {"HC up", (int)G_LR, (int)G_C},        {"shared gate/up", (int)G_E, (int)G_FF}, {"shared down", (int)G_FF, (int)G_E},
++    {"head", (int)G_E, (int)G_VOC},
+ };
+ void ck(cudaError_t e, const char* w) {
+     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(1); }
+@@ -85,7 +95,7 @@ int main(int argc, char** argv) {
+         cudaEvent_t e0, e1;
+         cudaEventCreate(&e0);
+         cudaEventCreate(&e1);
+-        std::printf("\n%s: %.2f MB, %d copies\n", s.what, bytes / 1e6, copies);
++        std::printf("\n%s %d->%d: %.2f MB, %d copies\n", s.what, s.n_in, s.n_out, bytes / 1e6, copies);
+         for (int c : cols) {
+             K::native_quantize_q8_1(x, xq, s.n_in, c, st);
+             for (int i = 0; i < 3; ++i) K::native_mmvq(8, w[i % copies], xq, y, s.n_in, s.n_out, c, st);
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/router_chain_bench.cpp b/upstream/strata-v0.2.29/engine/src/kernels/router_chain_bench.cpp
+index 588c601..cf277c3 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/router_chain_bench.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/router_chain_bench.cpp
+@@ -1,8 +1,9 @@
+ // src/kernels/router_chain_bench.cpp - what the FFN-side router chain of one layer costs in a captured graph:
+-// the router GEMV (bf16 [512][2560], T rows), the top-10, the doorbell publish; 48 layers' worth with distinct
+-// weights (cold), as one graph, per-layer microseconds.  Bench only (no parity: the kernels are the engine's own).
++// the router GEMV (bf16 [n_expert][n_embd], T rows), the top-n_expert_used, the doorbell publish; n_layers' worth with
++// distinct weights (cold), as one graph, per-layer microseconds.  Bench only (no parity: the kernels are the engine's own).
+ //
+ //     build/router_chain_bench [T=2] [reps=20]
++#include "strata/core/geometry.hpp"
+ #include "strata/kernels/bf16_gemv.hpp"
+ #include "strata/kernels/elementwise.hpp"
+ #include "strata/kernels/native_router.hpp"
+@@ -27,7 +28,9 @@ int main(int argc, char** argv) {
+     setvbuf(stdout, nullptr, _IONBF, 0);
+     const int T = argc > 1 ? std::atoi(argv[1]) : 2;
+     const int reps = argc > 2 ? std::atoi(argv[2]) : 20;
+-    const int L = 48, N = 2560, NE = 512, KK = 10;
++    // the compiled geometry (q4_lite: 40 layers, 2048 in, 256 experts, top-8); was Flash-Next's 48/2560/512/10
++    const int L = (int) strata::core::kCompiledGeometry.n_layers, N = (int) strata::core::kCompiledGeometry.n_embd,
++              NE = (int) strata::core::kCompiledGeometry.n_expert, KK = (int) strata::core::kCompiledGeometry.n_expert_used;
+     std::mt19937 rng(3);
+     std::normal_distribution<float> nd(0.f, 1.f);
+     std::vector<uint16_t> w((size_t) NE * N);
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp
+index e633e51..e89c537 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/s2_expert_grouped_parity.cpp
+@@ -25,6 +25,7 @@
+ // kernels agreeing on garbage would otherwise pass.
+ #include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/s2_expert_grouped.hpp"
++#include "strata/core/geometry.hpp"
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -43,14 +44,16 @@
+ namespace k = strata::kernels;
+ 
+ namespace {
+-// The blob geometry, `cpu/expert.hpp`'s (restated as in the kernel).
+-constexpr int H = 2560, FF = 640, NCH_GU = H / 32, NCH_D = FF / 32;
++// The blob geometry, derived from the compiled geometry exactly as `cpu/expert.hpp` and the kernel do.
++// The old literals were the Flash-Next blob (H=2560, FF=640, BLOB=1,382,400); on a q4_lite build the kernel
++// reads the same buffer at q4_lite offsets (H=2048, FF=512, BLOB=884,736), so the fixture must follow.
++constexpr int H = (int) strata::core::kCompiledGeometry.n_embd, FF = (int) strata::core::kCompiledGeometry.n_ff;
++constexpr int NCH_GU = H / 32, NCH_D = FF / 32;
+ constexpr size_t ROW_GU = H / 4, ROW_D = FF / 4, SC_GU = H / 64, SC_D = FF / 64;
+ constexpr size_t O_D_CODES = 2ull * FF * ROW_GU;
+ constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
+ constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
+-constexpr size_t BLOB = O_D_SCALES + (size_t) H * SC_D * 2;
+-static_assert(BLOB == 1382400, "the Q2_0 expert blob is 1,382,400 bytes");
++constexpr size_t BLOB = O_D_SCALES + (size_t) H * SC_D * 2;   // geometry-derived; no fixed size to pin
+ constexpr size_t XROW = (size_t) NCH_GU * 34;   // one token's activation row of block_q8_0
+ 
+ int g_fail = 0;

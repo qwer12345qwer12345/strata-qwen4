@@ -1,0 +1,197 @@
+From 22d30869ce99490ec7eb19b122fcfa191c55c056 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:30:10 +0800
+Subject: [PATCH] perf(q6): stride both fused gate/up and LDS down over compact
+ SM86 14/14 grids
+
+---
+ .../include/strata/kernels/expert_down.hpp    |  2 +-
+ .../engine/src/kernels/cuda/iq_kernels.cu     | 81 ++++++++++++++-----
+ 2 files changed, 63 insertions(+), 20 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/kernels/expert_down.hpp b/upstream/strata-v0.2.29/engine/include/strata/kernels/expert_down.hpp
+index 17e3a4c..0d2c9f9 100644
+--- a/upstream/strata-v0.2.29/engine/include/strata/kernels/expert_down.hpp
++++ b/upstream/strata-v0.2.29/engine/include/strata/kernels/expert_down.hpp
+@@ -1,7 +1,7 @@
+ #pragma once
+ 
+ namespace strata::kernels {
+-// A compact PCIe grid must stride across groups. LDS launches one CTA row per group.
++// A compact PCIe grid must stride across groups. Dense grids assign one CTA row per group.
+ constexpr bool compact_expert_grid(long long grid, long long capacity) {
+     return grid > 0 && grid < capacity;
+ }
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/iq_kernels.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/iq_kernels.cu
+index 898ba82..7cb9a1e 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/iq_kernels.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/iq_kernels.cu
+@@ -6838,17 +6838,13 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long
+ // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
+ // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
+ template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+-__global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
++__device__ __forceinline__ void native_down_lds_group(int g, const unsigned long long* grp_ptr_,
+                                                               const int32_t* grp_start_,
+-                                                              const int32_t* n_groups_,
+                                                               const int32_t* ent_dst_,
+                                                               const block_q8_1* hq_, NativeExpertLayout L,
+                                                               float* out_) {
+-    pdl_trigger();
+-    pdl_wait();
+     const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
+     const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
+-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
+     const int32_t* STRATA_PDL_RESTRICT ent_dst = ent_dst_;
+     const block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+     float* __restrict__ out = out_;   // write-only after pdl_wait(); keeps TD=20 at STACK:0
+@@ -6859,8 +6855,6 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
+     __shared__ uint32_t sgrid[kGridN];
+     extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+-    const int g = blockIdx.y;
+-    if (g >= *n_groups) return;
+     const int e0 = grp_start[g], e1 = grp_start[g + 1];
+     if (e0 >= e1) return;
+     if constexpr (SKIP_HOT) { if (e1 - e0 > 8) return; }
+@@ -7097,6 +7091,25 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
+     }
+ }
+ 
++template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, bool STRIDED = false>
++__global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
++                                                              const int32_t* grp_start_,
++                                                              const int32_t* n_groups_,
++                                                              const int32_t* ent_dst_,
++                                                              const block_q8_1* hq_, NativeExpertLayout L,
++                                                              float* out_) {
++    pdl_trigger();
++    pdl_wait();
++    // Every lane visits the same groups, even across empty entries. The
++    // first barrier in the next chunk protects reuse of shared storage.
++    const int count = *n_groups_;
++    for (int g = blockIdx.y; g < count; g += gridDim.y) {
++        native_down_lds_group<TD, NT, SKIP_HOT, NV16_SUB8, HALO_SUB512>(g, grp_ptr_, grp_start_,
++            ent_dst_, hq_, L, out_);
++        if constexpr (!STRIDED) break;
++    }
++}
++
+ // ---- 8: mode 7's gate/up with SwiGLU and the q8_1 quantization in the epilogue.  A block takes h rows
+ // [r0, r0 + 32): gate rows r0.. and up rows r0.. (64 weight rows, the same per-(row, entry) sums as mode 7), so
+ // one 32-lane warp per entry holds exactly one q8_1 block of h and runs quantize_q8_1_kernel's own code on it -
+@@ -7133,17 +7146,13 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
+ // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
+ // (only the rdna23_active() launch sets it). Never both in one instantiation.
+ template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+-__global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
++__device__ __forceinline__ void native_gu_fused_group(int g, const unsigned long long* grp_ptr_,
+                                                               const int32_t* grp_start_,
+-                                                              const int32_t* n_groups_,
+                                                               const int32_t* ent_tok_,
+                                                               const block_q8_1* xq_, NativeExpertLayout L,
+                                                               block_q8_1* hq_) {
+-    pdl_trigger();
+-    pdl_wait();
+     const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
+     const int32_t* STRATA_PDL_RESTRICT grp_start = grp_start_;
+-    const int32_t* STRATA_PDL_RESTRICT n_groups = n_groups_;
+     const int32_t* STRATA_PDL_RESTRICT ent_tok = ent_tok_;
+     const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
+     block_q8_1* STRATA_PDL_RESTRICT hq = hq_;
+@@ -7156,8 +7165,6 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+     __shared__ uint32_t sgrid[kGridN];
+     __shared__ float res[LDS_NT][64];
+     extern __shared__ int sx_raw[];
+-    const int g = blockIdx.y;
+-    if (g >= *n_groups) return;
+     const int e0 = grp_start[g], e1 = grp_start[g + 1];
+     if (e0 >= e1) return;
+     if constexpr (SKIP_HOT) { if (e1 - e0 > 8) return; }
+@@ -7318,6 +7325,25 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
+     }
+ }
+ 
++template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, bool STRIDED = false>
++__global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
++                                                              const int32_t* grp_start_,
++                                                              const int32_t* n_groups_,
++                                                              const int32_t* ent_tok_,
++                                                              const block_q8_1* xq_, NativeExpertLayout L,
++                                                              block_q8_1* hq_) {
++    pdl_trigger();
++    pdl_wait();
++    // Every lane visits the same groups, even across empty entries. The
++    // first barrier in the next chunk protects reuse of shared storage.
++    const int count = *n_groups_;
++    for (int g = blockIdx.y; g < count; g += gridDim.y) {
++        native_gu_fused_group<TG, NT, SKIP_HOT, NV64_SUB16, SUB16_64>(g, grp_ptr_, grp_start_,
++            ent_tok_, xq_, L, hq_);
++        if constexpr (!STRIDED) break;
++    }
++}
++
+ // dflash2-kern: Strix Halo (gfx1151) & discrete RDNA3 (gfx1100..gfx1102) take mode 8 (gate/up + SwiGLU + q8_1 in one launch,
+ // the group's activations + codebook grid in LDS) for the IQ/NVFP4 packs' gate/up:
+ //   - gfx1151 IQ3_S: gate/up -25% (IQ2_S), -8% (IQ3_XXS), -6% (IQ3_S), bitwise equal to mode 0.
+@@ -7948,11 +7974,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
+ #if STRATA_EXP_LAYOUTS
+ #if defined(STRATA_HIP_GFX906)
++    constexpr bool strided_q6 = false;
+     const int em0 = exp_mode();
+ #else
+-    // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
+-    // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
+-    const int em0 = compact_expert_grid(grid_groups, cap_groups) ? 0 : exp_mode();
++    // Only the native SM86 14/14 pair has both strided mode-8 stages.
++    const bool compact = compact_expert_grid(grid_groups, cap_groups);
++    bool strided_q6 = false;
++#if defined(STRATA_Q6K_EXPERTS) && !defined(__HIPCC__)
++    strided_q6 = compact && exp_mode() == 8 && L.gu_type == 14 && sm86_q6k_down_clean_ok(L);
++#endif
++    const int em0 = compact && !strided_q6 ? 0 : exp_mode();
+ #endif
+ #endif
+ #if STRATA_EXP_LAYOUTS
+@@ -7966,7 +7997,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+                            L.gu_type == 40) &&
+                           L.n_ff % 32 == 0);
+     if (fused_gu && g_exp_phase != 2 && !w64_tc_gu_done) {
+-        const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
++        const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) (strided_q6 ? gy : cap_groups));
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+ #define STRATA_GU_FUSED_PDL(T) launch_pdl(native_gu_fused_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+ #define STRATA_GU_FUSED_PDL_512(T) launch_pdl(native_gu_fused_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+@@ -7975,6 +8006,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+                                                                 || L.gu_type == 14
+ #endif
+                                                                 );   // K-quant / Q8_0 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
++#if defined(STRATA_Q6K_EXPERTS) && !defined(__HIPCC__)
++        if (strided_q6) {
++            launch_pdl(native_gu_fused_kernel<14, 256, false, false, false, true>, gl, dim3(256), sh, s,
++                       grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++        } else
++#endif
+ #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+         if (w64_tc_hot_gu) {
+ #define STRATA_GU_FUSED_PDL_512_COLD(T) launch_pdl(native_gu_fused_kernel<T, 512, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
+@@ -8196,11 +8233,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+                              em0d, (long long) cap_groups);
+             }
+         }
+-        const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
++        const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) (strided_q6 ? gy : cap_groups));
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+ #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
+ #define STRATA_DOWN_LDS_PDL_H(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
+ #define STRATA_DOWN_LDS_PDL_512(T) launch_pdl(native_down_lds_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
++#if defined(STRATA_Q6K_EXPERTS) && !defined(__HIPCC__)
++        if (strided_q6) {
++            launch_pdl(native_down_lds_kernel<14, 256, false, false, false, true>, gl, dim3(256), sh, s,
++                       grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++        } else
++#endif
+ #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
+         if (w64_tc_hot_dn) {
+ #define STRATA_DOWN_LDS_PDL_512_COLD(T) launch_pdl(native_down_lds_kernel<T, 512, true>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
