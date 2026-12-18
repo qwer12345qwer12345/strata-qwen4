@@ -202,5 +202,16 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
+/// Audit W7 (STRATA_SM86_Q6K_DOWN_CLEAN): the Q6_K down clean kernel's dev switches, for the parity harness and
+/// experiments. Applied only after the LDS path declines. In expert mode 0: 0 = the original
+/// native_down_multi_kernel<14> path, 1 = clean NC=1 staged, 2 = clean NC=1 direct; out-of-range ignored.
+/// swar: q6_sub32_exact instead of __vsubss4 (independent experiment).  The launch count is the harness's
+/// fallback check: a cell whose clean launch never fired is INVALID, not a pass.  Set before graph capture;
+/// captured graphs keep the kernels they captured, as for iq_set_old_kernels.
+void iq_set_q6k_down_clean(int mode);
+int iq_q6k_down_clean_mode();
+void iq_set_q6k_down_swar(bool swar);
+bool iq_q6k_down_swar();
+long long iq_q6k_clean_launch_count();
 
 }  // namespace strata::kernels

@@ -88,6 +88,7 @@
 #pragma once
 
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/qsa_keyi8.hpp"
 
 #include <cstdint>
 
@@ -219,9 +220,19 @@ void kv_gather(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* pa
 struct QsaIndexerBuffers {
     float* tail = nullptr;
     float* dead = nullptr;
-    float* pooled = nullptr;
+    float* pooled = nullptr;   ///< fp32 rows; under qsa_key_f16() the same buffer holds __half rows (2 B/elem);
+                               ///< under qsa_key_i8() the 136-byte rows documented at qsa_key_i8()
     int32_t* block_pos = nullptr;
+    const float* bsum = nullptr; ///< (pooled_rows, 4 floats = 8 __half): per-block chunk means for the two-stage scan (qsa_2s()); written by indexer_key_append under qsa_key_i8()==2.
 };
+
+/// STRATA_QSA_KEYF16=1: the indexer's POOLED keys are stored as fp16 (2 B/elem) instead of fp32.  Read once
+/// (static getenv, the STRATA_QSA_ROWS pattern).  Every pooled-key writer (indexer_key_append, the native
+/// indexer's appends) stores with __float2half_rn - the rotation happens in fp32 registers and rounds ONCE,
+/// the value the fp32 path would have stored - and every reader (qsa_index, the block-scores family) converts
+/// to fp32 at load, so the selection arithmetic is unchanged; only the buffer's width changes.  The state
+/// sizing (qsa_state_bytes, layer.cpp's alloc/memset) reads this gate too.  Always false on HIP.
+bool qsa_key_f16();
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and
 /// run the pooling if this cell COMPLETES a block.
@@ -252,6 +263,10 @@ struct QsaIndexerBuffers {
 void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_base, const float* w_k_norm,
                         float eps, const QsaIndexerBuffers& b, const QsaShapes& s, const float* cos_tab,
                         const float* sin_tab, void* stream);
+
+/// STRATA_QSA_KEYF16: write the fp32 `dead` row (`dim` values) into pooled row `row` as __half - the
+/// conversion the conversation checkpoint's dead-row-into-pool copy needs when the pool is fp16.
+void qsa_pooled_set_dead(float* pooled, const float* dead, int64_t row, int64_t dim, void* stream);
 
 /// Per-CELL indexer scores, `n_kv = pos + 1` of them, fp32.
 ///
@@ -284,6 +299,10 @@ void qsa_index(const float* pooled, int64_t n_bid, const float* q_idx, const flo
 /// ascending tie rule deterministic without a second pass over global memory.  Phase 3 replaces this with a
 /// radix select and Phase 7 raises the cap; until then a longer context is refused loudly.
 inline constexpr int64_t kTopkMaxCells = 32768;
+
+/// The two-stage scan's stage-1 candidate capacity (qsa_2s): the selection width at the compiled geometry
+/// (idx_top_k 2048 + idx_block 4 - 1 = 2051), which is what qsa_block_topk enforces for a kTopkMaxCells cap.
+inline constexpr int64_t kQsa2sCandCap = 8192;
 
 void topk_512(const float* cell_scores, int64_t n_kv, const QsaShapes& s, int64_t cap, int32_t* ids,
               void* stream);

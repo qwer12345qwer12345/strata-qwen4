@@ -17,6 +17,7 @@
 // the norm's FP16 output once against the host reference's normalized values.
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -36,7 +37,13 @@
 
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;
+// Follow the engine geometry, as prefill/kernels.cu does: the compiled ssm_* constants (q4_lite: S=128, HK=16,
+// HV=32, C=8192). The old literals were the Flash-Next defaults (HV=48, C=10240) and mis-strided the fixture
+// against kernels compiled for a different geometry.
+constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size,
+              HK = (int) strata::core::kCompiledGeometry.ssm_k_heads,
+              HV = (int) strata::core::kCompiledGeometry.ssm_v_heads,
+              C = (int) strata::core::kCompiledGeometry.ssm_conv_channels;
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {

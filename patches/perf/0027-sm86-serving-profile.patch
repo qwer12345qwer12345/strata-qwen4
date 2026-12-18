@@ -1,0 +1,148 @@
+From 668c46ceafac893faf6e5b6814af970b740e0c02 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 22:31:07 +0800
+Subject: [PATCH] feat(sm86): make Single MMA the explicit v009 serving build
+ default
+
+Keep reference tools and generic builds unchanged. Validate storage compatibility before startup and report the selected layout after decode.
+---
+ upstream/strata-v0.2.29/engine/CMakeLists.txt |  3 +++
+ .../engine/cmake/strata_gpu_engine.cmake      |  9 +++++++++
+ .../include/strata/kernels/single_layout.hpp  | 10 +++++++---
+ .../engine/src/kernels/cuda/qsa_keyi8.cu      |  2 +-
+ .../engine/src/program/generate.cpp           | 20 +++++++++++++++++++
+ .../engine/tests/cpu/v009_test.cpp            |  3 ++-
+ 6 files changed, 42 insertions(+), 5 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/CMakeLists.txt b/upstream/strata-v0.2.29/engine/CMakeLists.txt
+index ffdabb1..c3c8cc5 100644
+--- a/upstream/strata-v0.2.29/engine/CMakeLists.txt
++++ b/upstream/strata-v0.2.29/engine/CMakeLists.txt
+@@ -303,6 +303,9 @@ if(STRATA_BUILD_TESTS)
+   set_tests_properties(ready_expert_dag_test PROPERTIES TIMEOUT 60)
+   add_executable(v009_test tests/cpu/v009_test.cpp)
+   target_include_directories(v009_test PRIVATE include)
++  add_test(NAME v009_profile COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_SINGLE_MMA STRATA_QSA_KEYI8=2 $<TARGET_FILE:v009_test> profile auto)
++  add_test(NAME v009_override COMMAND v009_test profile explicit off)
++  set_tests_properties(v009_override PROPERTIES ENVIRONMENT "STRATA_QSA_KEYI8=2;STRATA_SINGLE_MMA=0")
+   add_test(NAME v009_dp4a COMMAND v009_test)
+   set_tests_properties(v009_dp4a PROPERTIES ENVIRONMENT "STRATA_QSA_KEYI8=2;STRATA_SINGLE_MMA=0")
+   add_test(NAME v009_single COMMAND v009_test single)
+diff --git a/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake b/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
+index 638825d..23713d8 100644
+--- a/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
++++ b/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
+@@ -620,6 +620,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+ 
+   add_executable(strata src/program/generate.cpp)
++  option(STRATA_V009_SM86 "Use the Sakura Q6_K SM86 serving defaults" OFF)
++  if(STRATA_V009_SM86)
++    if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906 OR STRATA_ENABLE_HIP OR
++       NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "86" OR NOT STRATA_GEOMETRY STREQUAL "q4_lite" OR
++       STRATA_GEOMETRY_FILE OR NOT STRATA_Q6K_EXPERTS OR NOT STRATA_NATIVE_EXPERTS)
++      message(FATAL_ERROR "v009 requires CUDA SM86, q4_lite and native Q6_K experts")
++    endif()
++    target_compile_definitions(strata PRIVATE STRATA_V009_SM86=1)
++  endif()
+   strata_utf8_manifest(strata)
+   if(MSVC)
+     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp b/upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp
+index 49b52d5..2ec1d5b 100644
+--- a/upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp
++++ b/upstream/strata-v0.2.29/engine/include/strata/kernels/single_layout.hpp
+@@ -4,14 +4,18 @@
+ #include <cstring>
+ #include <cstdint>
+ namespace singleq {
++// Set once by the dedicated serving executable before any layout is queried.
++// Other executables, including reference benchmarks, keep the generic default.
++inline bool serving_default = false;
+ inline bool enabled(){
+     static const bool on=[](){
+         const char *s=std::getenv("STRATA_SINGLE_MMA");
+-        if(!s || std::strcmp(s,"1")) return false;
++        if (s ? std::strcmp(s, "1") != 0 : !serving_default) return false;
+         const char *mode=std::getenv("STRATA_QSA_KEYI8");
+-        if(!mode || std::strcmp(mode,"2") || std::getenv("STRATA_QSA_CAPTURE") ||
++        const char* f16 = std::getenv("STRATA_QSA_KEYF16");
++        if(!mode || std::strcmp(mode,"2") || (f16 && !std::strcmp(f16, "1")) || std::getenv("STRATA_QSA_CAPTURE") ||
+            std::getenv("STRATA_QSA_2S") || std::getenv("STRATA_QSA_DXMMA")){
+-            std::fprintf(stderr,"SINGLE_MMA requires KEYI8=2, no capture/2S/DXMMA\n"); std::abort();
++            std::fprintf(stderr,"SINGLE_MMA requires KEYI8=2, no KEYF16/capture/2S/DXMMA\n"); std::abort();
+         }
+         return true;
+     }();
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu
+index 0d22110..8809304 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_keyi8.cu
+@@ -64,7 +64,7 @@ int qsa_key_i8() {
+         // Gate-active marker (the e2e A/B's proof arm B really engaged the gate): printed exactly once, at the
+         // first query - engine start.  "off" prints too, so arm A's log states the baseline positively.
+         if (singleq::enabled()) {
+-            std::fprintf(stderr, "strata: STRATA_SINGLE_MMA=1 INT8 m16n8k32, 16 rows/2112 B, 132 B per key\n");
++            std::fprintf(stderr, "strata: QSA Single MMA INT8 m16n8k32, 16 rows/2112 B, 132 B per key\n");
+             return c;
+         }
+         std::fprintf(stderr, "strata: STRATA_QSA_KEYI8=%d (%s) pooled rows %s\n", c,
+diff --git a/upstream/strata-v0.2.29/engine/src/program/generate.cpp b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+index 12c0c67..034eaba 100644
+--- a/upstream/strata-v0.2.29/engine/src/program/generate.cpp
++++ b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+@@ -39,6 +39,9 @@
+ #include "strata/core/gfx12_chunk.hpp"
+ #include "strata/core/nv_chunk.hpp"
+ #include "strata/core/nv_defaults.hpp"
++#ifdef STRATA_V009_SM86
++#include "strata/kernels/single_layout.hpp"
++#endif
+ #include "strata/core/watchdog_limits.hpp"
+ #include "strata/core/adapt_coverage_rules.hpp"
+ #include "strata/core/low_vram_rules.hpp"
+@@ -3816,6 +3819,19 @@ static bool g_deterministic = false;
+ static int engine_main(int argc, char** argv) {   // main() is at the end of this file (#3431)
+ #else
+ int main(int argc, char** argv) {
++#endif
++#ifdef STRATA_V009_SM86
++    // A serving profile owns its storage format. Never infer the format
++    // from an executable name or from the launcher's production release.
++    singleq::serving_default = true;
++    if (!std::getenv("STRATA_QSA_KEYI8")) {
++#ifdef _WIN32
++        _putenv_s("STRATA_QSA_KEYI8", "2");
++#else
++        setenv("STRATA_QSA_KEYI8", "2", 0);
++#endif
++    }
++    std::fprintf(stderr, "strata v009 SM86: QSA=%s\n", singleq::enabled() ? "Single MMA" : "explicit override");
+ #endif
+     // **UNBUFFERED, BECAUSE THE INTERESTING OUTPUT IS THE OUTPUT BEFORE A CRASH.**  `stdout` redirected to a
+     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
+@@ -25000,6 +25016,10 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+             if (dec_timing && dec_windows > 0) {
++#ifdef STRATA_V009_SM86
++                std::fprintf(stderr, "strata v009: completed %lld windows with QSA=%s\n",
++                             (long long) dec_windows, singleq::enabled() ? "Single MMA" : "explicit override");
++#endif
+                 const DecSnap d1 = dec_snap();
+                 const double w = (double) dec_windows, L = (double) g.n_layers;
+                 if (!pl_ran) {
+diff --git a/upstream/strata-v0.2.29/engine/tests/cpu/v009_test.cpp b/upstream/strata-v0.2.29/engine/tests/cpu/v009_test.cpp
+index fec8336..5f1a3ac 100644
+--- a/upstream/strata-v0.2.29/engine/tests/cpu/v009_test.cpp
++++ b/upstream/strata-v0.2.29/engine/tests/cpu/v009_test.cpp
+@@ -18,7 +18,8 @@ int main(int argc, char**) {
+         !ple_covers(rows, 4, rows, 4)) return 1;
+ 
+     // Each CTest invocation has its own cached environment.
+-    const bool single = argc > 1;
++    singleq::serving_default = argc >= 3;
++    const bool single = argc == 2 || argc == 3;
+     if (singleq::enabled() != single) return 2;
+     for (uint64_t n = 0; n <= 4097; ++n) {
+         const auto rounded = single ? ((n + 15) / 16) * 16 : n;

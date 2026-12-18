@@ -37,8 +37,13 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
-                      int64_t active_blocks = -1);   ///< perf-review C-1: > 0 launches only this many blocks (the
+                      int64_t active_blocks = -1,   ///< perf-review C-1: > 0 launches only this many blocks (the
                                                      ///< batch's largest n_bid + 1; not for a captured graph)
+                      int key_f16 = -1,            ///< STRATA_QSA_KEYF16: -1 consults the gate (qsa.hpp), 0/1
+                                                     ///< forces the pooled rows' dtype (the parity tests)
+                      const float* bsum = nullptr,  ///< STRATA_QSA_2S: per-block chunk means (pooled_rows, 4 floats);
+                      float* s1 = nullptr,          ///< stage-1 scratch (max_blocks + 2 floats)
+                      int32_t* cand = nullptr);     ///< candidate block ids (>= 2051 int32)
 
 /// qsa_block_scores for `nq` queries of different slots, query i scoring its own slot's keys (pooled[i], dead[i]; host
 /// arrays of device pointers): one launch whose blocks each compute exactly what the single-query call computes.
@@ -67,7 +72,7 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups& groups, const float* q_i
 /// qsa_block_scores takes it with STRATA_QSA_ROWS=1; false (nothing launched) above 4 queries or on another geometry.
 /// For qsa_rows_bench's parity and timing it is callable on its own.
 bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int key_f16 = -1);
 
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
@@ -95,21 +100,35 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);
 
-/// The long-context decode select (the verifier's STRATA_SELECT_LONG=1 windows; CUDA builds with
-/// STRATA_EXPERIMENTAL_SM60, elsewhere the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
+/// The long-context decode select (the verifier's select-long window graphs, STRATA_SELECT_LONG: auto by default
+/// since audit W8, "0" off, "1" force; the multi-CTA top-k is compiled for every CUDA build since the 2026-12 audit
+/// patch — its runtime switch is unchanged — while the DX scorer still needs STRATA_EXPERIMENTAL_SM60; HIP and every
+/// fall-through are the plain calls).  qsa_block_topk_long: qsa_block_topk's ids; a call with
 /// `multi_scratch` (qsa_topk_multi_scratch_ints(nq) device ints, one call at a time per scratch, no initial value), no
 /// active count and <= 16 queries runs several CTAs per query (block_topk_multi_*: STRATA_TOPK_MULTI=0 off, =1 on any
-/// card, default compute capability 6.x past the register kernel's reach); otherwise it is qsa_block_topk.
-/// qsa_block_scores_long: qsa_block_scores's bits; a call of <= 8 queries with no active count runs
-/// block_scores_dx_kernel (STRATA_SCORES_DX=0 off, =1 on any card, default compute capability 6.x); otherwise it is
-/// qsa_block_scores.
+/// card unconditionally, unset since audit W8: size-aware auto — multi past the register kernel's reach,
+/// TK_T * TK_PER blocks; a captured graph's max_blocks is the arena capacity, a direct call's is its own); otherwise
+/// it is qsa_block_topk.
+/// qsa_block_scores_long: qsa_block_scores's bits; a call of 2..8 queries with no active count runs
+/// block_scores_dx_kernel when STRATA_SCORES_DX is not 0 (default-on for every CUDA card, audit W9 deployment;
+/// single-query calls keep the plain kernel - the one shape where DX loses); otherwise it is qsa_block_scores.
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch);
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           int key_f16 = -1,   ///< STRATA_QSA_KEYF16: -1 consults the gate (qsa.hpp), 0/1 forces
+                                               ///< the pooled rows' dtype (the parity tests)
+                           int key_i8 = -1,   ///< STRATA_QSA_KEYI8: -1 consults the gate (qsa.hpp), 0/1/2 forces;
+                                               ///< nonzero requires the DX scorer (nq 2..8) or the call is refused
+                           const float* bsum = nullptr,  ///< STRATA_QSA_2S: per-block chunk means (pooled_rows, 4 floats)
+                           float* s1 = nullptr,          ///< stage-1 scratch (max_blocks + 2 floats)
+                           int32_t* cand = nullptr);     ///< candidate block ids (>= 2051 int32)
 /// Device ints a qsa_block_topk_long call of `nq` queries may use as multi_scratch (0 on a build without the multi-CTA
 /// path: pass null).
 int64_t qsa_topk_multi_scratch_ints(int64_t nq);
+/// Audit W8: STRATA_TOPK_MULTI set to a nonzero value (the unconditional force; false on HIP).  The verifier's batch
+/// path asks this to keep the force's every-window semantics under the select-long dual graphs.
+bool qsa_topk_multi_forced();
 
 /// STRATA_SELECT_TWO_PASS=1 (the prompt path, CUDA sm_80+; the bound and the rule: qsa_two_pass.hpp).  A scores row
 /// that qsa_block_topk turns into exactly the ids of qsa_block_scores_tc's row: every block is scored once in

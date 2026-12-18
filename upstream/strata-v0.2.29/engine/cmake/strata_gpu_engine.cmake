@@ -94,6 +94,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
+                          src/kernels/cuda/qsa_keyi8.cu
+                          src/kernels/cuda/qsa_capture.cu
                           src/kernels/cuda/qsa_pattn.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/tree_verify_kernels.cu
@@ -107,6 +109,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata_kernels PRIVATE src/kernels/cuda/fixed_k.cu)
+  endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
@@ -223,6 +228,48 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(qsa_two_pass_parity PRIVATE strata_kernels CUDA::cudart)
     add_test(NAME qsa_two_pass_parity COMMAND qsa_two_pass_parity)
     set_tests_properties(qsa_two_pass_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_SELECT_TWO_PASS=1")
+    # PR-2 quality gate: quantizing the indexer's pooled keys (fp16, per-row int8) vs the fp32 selection, ids-diff
+    # rate + Jaccard (synthetic, no model, no kernel change; informational - prints metrics, exit 0).  STRATA_QSA_KEYQ
+    # picks one mode; unset runs both.
+    add_executable(qsa_keyq_parity src/kernels/qsa_keyq_parity.cpp)
+    target_include_directories(qsa_keyq_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_keyq_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME qsa_keyq_parity COMMAND qsa_keyq_parity)
+    set_tests_properties(qsa_keyq_parity PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME qsa_keyq_parity_fp16 COMMAND qsa_keyq_parity)
+    add_test(NAME qsa_keyq_parity_int8 COMMAND qsa_keyq_parity)
+    set_tests_properties(qsa_keyq_parity_fp16 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_QSA_KEYQ=fp16")
+    set_tests_properties(qsa_keyq_parity_int8 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_QSA_KEYQ=int8")
+    # PR-2 kernel gate: fp16 pooled-key STORAGE (STRATA_QSA_KEYF16's __half rows) vs fp32, the real decode
+    # selection path (qsa_block_scores_long + qsa_block_topk_long), selected ids REQUIRED identical.  Synthetic,
+    # no model.  exit 0: identical; 1: a window differs; 77: no GPU.
+    add_executable(qsa_keyf16_parity src/kernels/qsa_keyf16_parity.cpp)
+    target_include_directories(qsa_keyf16_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_keyf16_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME qsa_keyf16_parity COMMAND qsa_keyf16_parity)
+    set_tests_properties(qsa_keyf16_parity PROPERTIES SKIP_RETURN_CODE 77)
+    # STRATA_QSA_KEYI8 (the int8_g32 pooled-key hybrid): does int8 STORAGE keep the decode selection within the
+    # boundary gate (median Jaccard >= 0.98, swapped-out members within 1% of the cut)?  The DX scorer is the only
+    # reader, so nq >= 2.  Synthetic, no model.  exit 0: within gate; 1: a window differs; 77: no GPU; 2: bad arg.
+    # mode 1 = dequant->fp16 dot (STRATA_QSA_KEYI8=1); mode 2 = the __dp4a consumer (STRATA_QSA_KEYI8=2).
+    add_executable(qsa_keyi8_parity src/kernels/qsa_keyi8_parity.cpp)
+    target_include_directories(qsa_keyi8_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_keyi8_parity PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME qsa_keyi8_parity COMMAND qsa_keyi8_parity --mode 1)
+    set_tests_properties(qsa_keyi8_parity PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME qsa_keyi8_parity_dp4a COMMAND qsa_keyi8_parity --mode 2)
+    set_tests_properties(qsa_keyi8_parity_dp4a PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(qsa_tc_i8_parity src/kernels/qsa_tc_i8_parity.cpp)
+    target_include_directories(qsa_tc_i8_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_tc_i8_parity PRIVATE strata_kernels CUDA::cudart)
+    # Phase 0 replay: quantization schemes on the REAL captured decode keys/queries (STRATA_QSA_CAPTURE's
+    # cap-l*.rec; host-side round-trip + the real select path, algorithm-level).  The ctest run carries a dir
+    # that holds no captures (77: skip); a real run is `qsa_keyreal --dir <capture dir> [--scheme all]`.
+    add_executable(qsa_keyreal src/kernels/qsa_keyreal.cpp)
+    target_include_directories(qsa_keyreal PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_keyreal PRIVATE strata_kernels CUDA::cudart)
+    add_test(NAME qsa_keyreal COMMAND qsa_keyreal --dir ${CMAKE_CURRENT_BINARY_DIR}/qsa_keyreal_no_captures)
+    set_tests_properties(qsa_keyreal PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long
   # context (block scores, top-k, attention over each row's selection, indexer append), row by row; GPU, synthetic, no
@@ -231,6 +278,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(qsa_rows_bench EXCLUDE_FROM_ALL src/kernels/qsa_rows_bench.cpp)
     target_include_directories(qsa_rows_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_rows_bench PRIVATE strata_kernels CUDA::cudart)
+    # STRATA_QSA_KEYI8's scores latency: the DX scorer over the four pooled-key encodings (fp32 / fp16 / int8_g32
+    # dequant->fp16 dot / int8_g32 __dp4a) at one context.  Manual bench, not a default test:
+    # `cmake --build <dir> --target qsa_keyi8_bench`.
+    add_executable(qsa_keyi8_bench EXCLUDE_FROM_ALL src/kernels/qsa_keyi8_bench.cpp)
+    target_include_directories(qsa_keyi8_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(qsa_keyi8_bench PRIVATE strata_kernels CUDA::cudart)
+    # pure-compute rate probe (FFMA vs IDP.4A peak, chain vs ILP) for the int8-scores decision - perf_classify.md.
+    # Manual: `cmake --build <dir> --target qsa_dp4a_rate`; no strata_kernels dependency (cudart only).
+    add_executable(qsa_dp4a_rate EXCLUDE_FROM_ALL src/kernels/cuda/qsa_dp4a_rate.cu)
+    target_link_libraries(qsa_dp4a_rate PRIVATE CUDA::cudart)
   endif()
   # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
   # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
@@ -563,6 +620,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
+  option(STRATA_V009_SM86 "Use the Sakura Q6_K SM86 serving defaults" OFF)
+  if(STRATA_V009_SM86)
+    if(NOT STRATA_ENABLE_CUDA OR STRATA_HIP_GFX906 OR STRATA_ENABLE_HIP OR
+       NOT CMAKE_CUDA_ARCHITECTURES STREQUAL "86" OR NOT STRATA_GEOMETRY STREQUAL "q4_lite" OR
+       STRATA_GEOMETRY_FILE OR NOT STRATA_Q6K_EXPERTS OR NOT STRATA_NATIVE_EXPERTS)
+      message(FATAL_ERROR "v009 requires CUDA SM86, q4_lite and native Q6_K experts")
+    endif()
+    target_compile_definitions(strata PRIVATE STRATA_V009_SM86=1)
+  endif()
   strata_utf8_manifest(strata)
   if(MSVC)
     # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.

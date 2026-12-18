@@ -14,6 +14,7 @@
 //
 // It is a replay with synthetic routing calibrated on observed means, not an engine run: it says what the kernels do to the pool's time, not what a
 // request's tokens/s do.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
@@ -42,7 +43,7 @@ namespace cpu = strata::kernels::cpu;
 
 namespace {
 
-constexpr int64_t kH = 2560, kFF = 640;
+constexpr int64_t kH = strata::core::kCompiledGeometry.n_embd, kFF = strata::core::kCompiledGeometry.n_ff;   // was Flash-Next's 2560/640
 constexpr int kMaxT = 8;
 
 struct Pair {

@@ -1,0 +1,5 @@
+name: v009-ple
+ask: Does ple affect sustained decode on v009 at 32768 tokens with fixed Sakura weights and seed?
+overrides: {candidate: sakura}
+change: {STRATA_PLE_EG: [1, 0, 2, 3], STRATA_SM86_Q6K_DOWN_CLEAN: 1}
+measure: {type: long_decode, lengths: [32768], seed: 42, max_tokens: 512}

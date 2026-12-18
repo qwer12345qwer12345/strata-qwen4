@@ -1,0 +1,5 @@
+name: v009-decode
+ask: Does the v009 SM86 Single MMA build sustain a 512-token decode with mode 8 on the live Q6_K pair?
+overrides: {candidate: sha256-@SHA256@}
+change: {STRATA_SM86_Q6K_DOWN_CLEAN: 1}
+measure: {type: long_decode, lengths: [32768], seed: 42, max_tokens: 512}

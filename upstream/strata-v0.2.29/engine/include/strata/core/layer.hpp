@@ -251,10 +251,15 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim); __half rows under STRATA_QSA_KEYF16
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
     int32_t* idx_block_pos = nullptr;
+    // Two-stage block scan (STRATA_QSA_2S, qsa.hpp): the per-block chunk-mean summary written by
+    // indexer_key_append, the stage-1 scratch and the candidate block ids.  Null unless the gate is on.
+    float* idx_bsum = nullptr;        ///< (idx_pooled_rows, 4 floats = 8 __half)
+    float* idx_s1 = nullptr;          ///< (idx_pooled_rows + 2,) stage-1 scratch
+    int32_t* idx_cand = nullptr;      ///< (kQsa2sCandCap,) candidate block ids from the stage-1 top-k
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it

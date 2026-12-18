@@ -30,6 +30,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
+#include "strata/kernels/cpu/ready_expert_dag.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -456,7 +457,27 @@ private:
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti
     bool dep_on_ = true;                 // STRATA_POOL_DEP, read once in the constructor
     int dep_nb_ = 0, dep_k_gu_ = 1, dep_k_dn_ = 1;   // the current batch: experts, gate/up tasks per expert, down tasks per expert
-    void dep_task(int i);
+    // Diagnostic (STRATA_POOL_TICK_DIAG=1, a measuring build only): per-ticket timestamps that decompose where a
+    // phase's time goes.  wake = publish→first claim (workers that slept); gap = previous ticket's end→this claim
+    // (head_ CAS contention); qspin/qwork = dep_task's down-path wait / the piggybacked quantization; span = the
+    // per-batch drain wall.  Compute is counted in DiagW::busy, which the tick gate also enables.  Per-worker
+    // sums are not wall (workers run in parallel): compare busy with span for utilization, and the host's phase_ms
+    // for the tail + re-park residual.
+    struct alignas(64) TickW {
+        std::atomic<int64_t> wake{0}, gap{0}, qspin{0}, qwork{0}, span{0};
+        // v0.1 (the production form is the per_worker static-slice batch, whose drain returns before the claim
+        // path): pfspan = mode-9 prefetch_task wall per worker; hist[b] = expert-batch wake latency in log2 ns
+        // buckets (b: [2^b, 2^b+1)), telling a spin-detect wake from a sleep (cv) wake from a deschedule.
+        std::atomic<int64_t> pfspan{0};
+        std::atomic<int64_t> hist[24];
+    };
+    std::unique_ptr<TickW[]> tick_;      // n_ workers, then the host
+    void tick_print(const char* why);
+    void dep_task(int i, bool ready = false, TickW* tk = nullptr);
+    // Mode 10: a ready-only epoch (STRATA_POOL_READY=1, port of upstream PR #20); mode 9 remains the L3 prefetch path.
+    std::unique_ptr<ReadyExpertDag> ready_;
+    bool ready_host_ = false;
+    void ready_drain(int diagnostic_worker);
     // Diagnostic (STRATA_DIAG_POOL=1, a measuring build only): where the time of run_split_multi_native goes.
     struct alignas(64) DiagW {
         std::atomic<int64_t> busy{0}, wake{0}, tasks{0};

@@ -1,0 +1,69 @@
+From 2ed0fcd8e476f8621fb64ca8ca67f9124db6c176 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:24:00 +0800
+Subject: [PATCH] perf(hc): recover v002 two-row HC down with released RMS
+ order
+
+---
+ .../engine/src/kernels/cuda/fused_gr.cu       | 34 ++++++++++++++++++-
+ 1 file changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu
+index d9898fe..a4b8d14 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu
+@@ -4002,7 +4002,7 @@ gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
+                         r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
+                         r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
+                     }
+-                    if (rg == 0) ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
++                    if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // released RMS order (matches gr_down_q8_fast_kernel); the fmaf chain moved RMS by an ulp
+                     *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+                 }
+             }
+@@ -4755,6 +4755,21 @@ static int hc_q8_bf16tc_mode() {
+ #endif
+ }
+ 
++// STRATA_HC_DOWN_Q4=1 (default OFF): route the sm_80+ HC down read (T>=2) through gr_down_q8_q4_kernel<T,2,true>
++// (released RMS order, __launch_bounds__(THREADS,2) -> 60-94 regs, 2-4 CTA/SM) instead of gr_down_q8_fast_kernel<T,4,true>
++// (191-210 regs, 1 CTA/SM).  hc_probe on sm_86: byte-exact to the fast read, 11/11 paired wins at T=3..6, ~4us/pair faster.
++static bool hc_down_q4_rpw2() {
++#if defined(__HIPCC__)
++    return false;
++#else
++    static const int env = [] {
++        const char* v = std::getenv("STRATA_HC_DOWN_Q4");
++        return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : 0;   // default OFF
++    }();
++    return env > 0 && hc_q8_sm80_fast();
++#endif
++}
++
+ // STRATA_GR_DOWN_RPW=1|2|4 (default 1 for T = 1, 4 for windows; the variable sets every T): rows per warp of the down kernel; fewer rows per warp = more blocks (the T = 1 decode read runs 72 blocks on a 170-SM card).  The per-row arithmetic does not depend on it.
+ template <int T>
+ static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
+@@ -4822,6 +4837,23 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
+             }
+             return;
+         }
++        // STRATA_HC_DOWN_Q4=1: sm_86 HC down (T>=2) through gr_down_q8_q4_kernel<T,2,true> (released RMS,
++        // __launch_bounds__(THREADS,2) -> 60-94 regs, 2-4 CTA/SM) instead of gr_down_q8_fast_kernel<T,4,true>
++        // (191-210 regs, 1 CTA/SM). Byte-exact to the fast read (hc_probe parity ok 11/11, T=3-6, ~4us/pair faster).
++        if constexpr (T >= 2) {
++            if (hc_down_q4_rpw2() && (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0) {
++                static thread_local bool q4_down_said = false;   // one-shot "q4 down really ran" channel
++                if (!q4_down_said) {
++                    q4_down_said = true;
++                    std::fprintf(stderr, "strata hc-down-q4: gr_down_q8_q4_kernel<T=%d,2,true> fired (released RMS, 2-4 CTA/SM)\n", T);
++                }
++                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
++                gr_down_q8_q4_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
++                if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
++                gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
++                return;
++            }
++        }
+     }
+ #endif
+     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {

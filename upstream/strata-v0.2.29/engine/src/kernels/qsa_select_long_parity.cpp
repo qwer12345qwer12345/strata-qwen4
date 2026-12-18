@@ -3,8 +3,10 @@
 // bit for bit (GPU, synthetic data, no model).
 //
 // Needs the CUDA build with STRATA_EXPERIMENTAL_SM60 (elsewhere the _long calls forward to the plain ones and there is
-// nothing to compare; the test skips with 77) and STRATA_SCORES_DX=1 STRATA_TOPK_MULTI=1 in the environment, which make
-// the new kernels run on any card (on compute capability 6.x they are the default).  STRATA_TOPK_MULTI_N=<n> fixes the
+// nothing to compare; the test skips with 77) and STRATA_SCORES_DX=1 in the environment.  STRATA_TOPK_MULTI=1 forces
+// the multi kernels on every case; UNSET runs the audit-W8 size-aware auto default (mode 2: multi past the register
+// kernel's reach - the capacity-stride cases above it take multi, the smaller-capacity case below it falls through to
+// the plain topk, so the gate itself is exercised).  STRATA_TOPK_MULTI_N=<n> fixes the
 // CTAs per query (the ctest "n3" case), otherwise one per 2,048 blocks of capacity.
 //
 //   scores: random pooled keys, queries and a dead key; nq 1..8 queries with their own n_bid (a decode window's
@@ -180,15 +182,17 @@ int main(int argc, char** argv) {
     }
     const char* dx = std::getenv("STRATA_SCORES_DX");
     const char* mt = std::getenv("STRATA_TOPK_MULTI");
-    if (dx == nullptr || dx[0] != '1' || mt == nullptr || mt[0] != '1') {
-        std::fprintf(stderr, "qsa_select_long_parity: set STRATA_SCORES_DX=1 and STRATA_TOPK_MULTI=1 (the kernels are "
-                             "otherwise default only on compute capability 6.x)\n");
+    if (dx == nullptr || dx[0] != '1') {
+        std::fprintf(stderr, "qsa_select_long_parity: set STRATA_SCORES_DX=1 (STRATA_TOPK_MULTI=1 forces the multi "
+                             "kernels on every case; unset runs the audit-W8 size-aware auto default)\n");
         return 2;
     }
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
-    std::printf("qsa_select_long_parity on device %d (%s, %d.%d), STRATA_TOPK_MULTI_N=%s\n", device, prop.name, prop.major,
-                prop.minor, std::getenv("STRATA_TOPK_MULTI_N") ? std::getenv("STRATA_TOPK_MULTI_N") : "(per capacity)");
+    std::printf("qsa_select_long_parity on device %d (%s, %d.%d), STRATA_TOPK_MULTI=%s, STRATA_TOPK_MULTI_N=%s\n", device,
+                prop.name, prop.major, prop.minor,
+                mt != nullptr && mt[0] != '\0' ? mt : "(unset: auto)",
+                std::getenv("STRATA_TOPK_MULTI_N") ? std::getenv("STRATA_TOPK_MULTI_N") : "(per capacity)");
 
     const k::QsaShapes s = k::qsa_real_shapes();
     std::mt19937 rng(20261026u);

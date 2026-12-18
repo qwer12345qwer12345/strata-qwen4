@@ -7,6 +7,7 @@
 
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -54,7 +55,14 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
-    constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
+    // Follow the engine geometry, as fused_gr.cu does: the compiled constants (q4_lite: N=2048, HC=4, LR=256,
+    // D=8192). FusedGrArgs carries no geometry fields, so the fused-write comparisons below only line up when
+    // these match the compiled layout; the old Flash-Next literals (2560/320/10240) could not.
+    constexpr int64_t L = 48, T = 5;
+    constexpr int64_t N = (int64_t) strata::core::kCompiledGeometry.n_embd,
+                    HC = (int64_t) strata::core::kCompiledGeometry.hc,
+                    LR = (int64_t) strata::core::kCompiledGeometry.hc_lr,
+                    D = HC * N;
     constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);

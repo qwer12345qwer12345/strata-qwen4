@@ -1,0 +1,5 @@
+name: v009-host
+ask: Does host affect sustained decode on v009 at 32768 tokens with fixed Sakura weights and seed?
+overrides: {candidate: sakura}
+change: {STRATA_POOL_READY: 1, STRATA_POOL_READY_HOST: [0, 1]}
+measure: {type: long_decode, lengths: [32768], seed: 42, max_tokens: 512}

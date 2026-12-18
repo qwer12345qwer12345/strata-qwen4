@@ -582,6 +582,33 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 #endif
 }
 
+// STRATA_PLE_EG=3: queue kernel readahead for the pages of scattered rows (the same hint gather_batch's large
+// batches use, exposed for a caller that knows the rows before it gathers).  A hint cannot change a value.
+void PleTable::hint_rows(const uint32_t* rows, size_t nr) {
+    if (rows == nullptr || nr == 0) return;
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
+#if defined(_WIN32)
+    constexpr size_t kWinHint = 4096;
+    WIN32_MEMORY_RANGE_ENTRY ranges[kWinHint];
+    ULONG_PTR n = 0;
+    for (size_t i = 0; i < nr && n < kWinHint; ++i) {
+        if (rows[i] >= impl_->n_rows) continue;
+        ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
+        ranges[n].NumberOfBytes = impl_->rb;
+        ++n;
+    }
+    if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
+#else
+    for (size_t i = 0; i < nr; ++i) {
+        if (rows[i] >= impl_->n_rows) continue;
+        const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
+    }
+#endif
+}
+
 void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();

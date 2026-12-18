@@ -38,7 +38,10 @@ int main() {
     std::mt19937 rng(706);
     std::normal_distribution<float> nd(0.f, 1.f);
     int fail = 0;
-    for (const int n : {128, 256, 1024, 2560}) {   // 2560 = 40 blocks: an even count of pairs; 128 = one pair
+    // Follow the engine geometry: c::H is the compiled n_embd (q4_lite: 2048). The old constant 2560 was the
+    // Flash-Next H and exceeds c::H, breaking the "n at most H" contract of act_quant (expert.hpp) and writing
+    // out of bounds. Widths stay multiples of 64; the widest is an even count of pairs (H/64 blocks).
+    for (const int n : {128, 256, 1024, c::H}) {   // c::H = compiled geometry; 128 = one pair
         const int nblocks = n / 64;
         const size_t row_bytes = (size_t) nblocks * 18;
         const int rows = 37;   // not a multiple of 4: the 4-row path and the tail
