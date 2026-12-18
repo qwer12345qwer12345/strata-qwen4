@@ -75,6 +75,10 @@ def check():
     capacity = (free - reserve) // cost
     assert min(12, free // cost) * cost > free - reserve
     assert min(4, capacity) == 4 < capacity
+    # Gaussian generation uses platform libm. Discard sub-picounit noise
+    # when serializing sums, after all checks at full precision.
+    score_sse = [round(e, 10) for e in score_sse]
+    errors = [round(e, 10) for e in errors]
     return dict(dot_sse=dict(zip(('full', 'no_rotation', 'no_ls', 'no_low_byte'), score_sse)),
                 split_values=65279, rotated_pairs=256, key_sse_absmax=errors[0],
                 key_sse_ls=errors[1], grids=129 * 64, one_pass_incomplete=missed,
