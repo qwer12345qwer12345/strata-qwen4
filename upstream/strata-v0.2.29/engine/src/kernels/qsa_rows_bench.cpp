@@ -94,7 +94,8 @@ constexpr int HD = (int) strata::core::kCompiledGeometry.head_dim;
 constexpr int NKV = (int) strata::core::kCompiledGeometry.n_head_kv;
 constexpr int IQ = (int) strata::core::kCompiledGeometry.idx_q_heads;
 constexpr int ID = (int) strata::core::kCompiledGeometry.idx_key_dim;
-constexpr int MAXT = 4;
+constexpr int MAXT = 8;   // Audit W9-A2: was 4; the DX resource table and the production verify window span NQ 1-8
+                          // (STRATA_VERIFY_MAX_T=8), so the scoresX column covers the whole range.
 
 struct Table {   // us[T] for T = 1..MAXT
     double us[MAXT + 1] = {};
@@ -142,10 +143,11 @@ int main(int argc, char** argv) {
     const int64_t pages = cells / PS, prows = pages * NKV * PS;
     const int64_t dense_win = 32768, dense_cap = dense_win;                       // the drafter's --mtp-window
     std::printf("qsa_rows_bench on device %d (%s, %d.%d), %d iterations: context %lld, capacity %lld cells (max_blocks "
-                "%lld), selection cap %lld, int8 pools over %lld cells%s\n",
+                "%lld), selection cap %lld, int8 pools over %lld cells%s%s\n",
                 device, prop.name, prop.major, prop.minor, iters, (long long) ctx, (long long) max_cells,
                 (long long) max_blocks, (long long) cap, (long long) cells,
-                std::getenv("STRATA_QSA_ROWS") ? ", STRATA_QSA_ROWS set" : "");
+                std::getenv("STRATA_QSA_ROWS") ? ", STRATA_QSA_ROWS set" : "",
+                std::getenv("STRATA_TOPK_MULTI") ? ", STRATA_TOPK_MULTI set" : "");
     std::mt19937 rng(20261012u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
@@ -224,9 +226,16 @@ int main(int argc, char** argv) {
     const k::QsaIndexerBuffers ib{tail, dead, pooled, block_pos};
     const k::RopeScaling scaling;
 
+    // Audit W6c: the top-k goes through qsa_block_topk_long so STRATA_TOPK_MULTI=1 measures the multi-CTA kernels
+    // the engine's batch decode calls; with the switch off it falls through to the same qsa_block_topk.
+    int32_t* mt_scratch = nullptr;
+    const int64_t mt_ints = k::qsa_topk_multi_scratch_ints(MAXT);
+    if (mt_ints > 0) mt_scratch = dalloc<int32_t>((size_t) mt_ints);
+    auto topk_call = [&](int nq) { k::qsa_block_topk_long(scores, steps, nq, max_blocks, cap, s, ids, st, -1, mt_scratch); };
+
     // ---- the selections once (the attention's inputs), and how much the rows' selections overlap
     k::qsa_block_scores(pooled, dead, q_idx, steps, MAXT, max_blocks, s, scores, st);
-    k::qsa_block_topk(scores, steps, MAXT, max_blocks, cap, s, ids, st);
+    topk_call(MAXT);
     ck(cudaDeviceSynchronize(), "selection");
     {
         const std::vector<int32_t> hid = download(ids, (size_t) (MAXT * cap));
@@ -241,10 +250,15 @@ int main(int argc, char** argv) {
     }
 
     Timer tm;
-    Table t_scores, t_topk, t_attn, t_append, t_layer, t_dense;
+    Table t_scores, t_scores_long, t_topk, t_attn, t_append, t_layer, t_dense;
     for (int T = 1; T <= MAXT; ++T) {
         t_scores.us[T] = tm.us([&] { k::qsa_block_scores(pooled, dead, q_idx, steps, T, max_blocks, s, scores, st); }, iters);
-        t_topk.us[T] = tm.us([&] { k::qsa_block_topk(scores, steps, T, max_blocks, cap, s, ids, st); }, iters);
+        // Audit W9-A2: the same scores through the _long entry - STRATA_SCORES_DX=1 runs block_scores_dx_kernel +
+        // block_scores_tail_kernel on any card (<= 8 queries), unset forwards to the plain kernel above (the two
+        // columns then agree, a self-check); this is the DX-vs-plain net-gain column per NQ.
+        t_scores_long.us[T] =
+            tm.us([&] { k::qsa_block_scores_long(pooled, dead, q_idx, steps, T, max_blocks, s, scores, nullptr, -1); }, iters);
+        t_topk.us[T] = tm.us([&] { topk_call(T); }, iters);
         t_attn.us[T] = tm.us([&] { k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, T, st); }, iters);
         // the append writes the tail / pooled / block_pos the scores read; its own cells (ctx .. ctx + T - 1) land in
         // the tail (ctx % 4 == 0) and, at T == 4, complete block ctx / 4: the same state every call
@@ -256,7 +270,7 @@ int main(int argc, char** argv) {
             k::native_qsa_indexer_append_steps(raw, steps + k::kStepPos, (int) k::kStepCount, T, 0, gamma, 1e-6f, ib, s,
                                                max_cells, scaling, st);
             k::qsa_block_scores(pooled, dead, q_idx, steps, T, max_blocks, s, scores, st);
-            k::qsa_block_topk(scores, steps, T, max_blocks, cap, s, ids, st);
+            topk_call(T);
             k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, T, st);
         }, iters);
         if (dense)
@@ -266,7 +280,8 @@ int main(int argc, char** argv) {
     }
     std::puts("-- a QSA layer's decode kernels at the verification window's shape (us a call, median of 3 runs)");
     t_scores.print("scores  qsa_block_scores (multi)");
-    t_topk.print("topk    qsa_block_topk");
+    t_scores_long.print("scoresX qsa_block_scores_long (DX on when STRATA_SCORES_DX=1)");
+    t_topk.print("topk    qsa_block_topk_long");
     t_attn.print("attn    qsa_decode_attn_batch cap 2051");
     t_append.print("append  native_qsa_indexer_append_steps");
     t_layer.print("layer   append + scores + topk + attn");
@@ -279,15 +294,49 @@ int main(int argc, char** argv) {
                 4 * per_row / 1000.0, 8 * per_row / 1000.0);
 
     bool ok = true;
+    {   // The experiment matrix's partials bit for bit against the default kernel's (id 0), on the same selections
+        // (explicit chunk-pass kernel ids; independent of the env the timing arms above ran under).  Ids 3..7 are
+        // int8-only (the wrappers bind KV_MODE 1); this bench's pools are int8.
+        constexpr int IDS_N = 8;
+        std::puts("-- experiment-matrix bitwise check: qsa_decode_attn_chunks_only ids 1..7 vs id 0");
+        const size_t sf = (size_t) k::qsa_decode_attn_scratch_floats(cap, s);
+        const size_t bytes = sf * (size_t) MAXT * 4;
+        std::vector<float*> scr(IDS_N, nullptr);
+        for (int i = 0; i < IDS_N; ++i) scr[i] = dalloc<float>(sf * MAXT);
+        std::vector<unsigned char> ref(bytes), got(bytes);
+        long long cases = 0, failed = 0;
+        for (int T = 1; T <= MAXT; ++T) {
+            const size_t bytesT = sf * (size_t) T * 4;
+            for (int i = 0; i < IDS_N; ++i) ck(cudaMemset(scr[i], 0, sf * (size_t) T * 4), "fill");
+            for (int i = 0; i < IDS_N; ++i)
+                k::qsa_decode_attn_chunks_only(q, pools, ids, steps, cap, s, scr[i], T, i, st);
+            ck(cudaDeviceSynchronize(), "exp sync");
+            ck(cudaMemcpy(ref.data(), scr[0], bytesT, cudaMemcpyDeviceToHost), "cpref");
+            ++cases;
+            for (int i = 1; i < IDS_N; ++i) {
+                ck(cudaMemcpy(got.data(), scr[i], bytesT, cudaMemcpyDeviceToHost), "cp");
+                if (std::memcmp(ref.data(), got.data(), bytesT) != 0) {
+                    ++failed;
+                    std::printf("  FAIL T=%d id=%d: partials DIFFER\n", T, i);
+                }
+            }
+        }
+        std::printf("  bitwise: %lld cases x %d ids, %lld differ -> %s\n", cases, IDS_N - 1, failed,
+                    failed ? "FAIL" : "bit-identical");
+        ok = ok && failed == 0;
+        for (int i = 0; i < IDS_N; ++i) ck(cudaFree(scr[i]), "free");
+    }
     if (rows) {
         // QSAROWS: block_scores_rows_kernel (STRATA_QSA_ROWS=1) against block_scores_multi_kernel, bit for bit on the scores
-        // and on the ids the top-k draws from them, at every T; then the microseconds of the two
-        std::puts("-- STRATA_QSA_ROWS: qsa_block_scores_rows against qsa_block_scores (multi), scores and ids bit for bit");
+        // and on the ids the top-k draws from them, at every T the kernel takes (it refuses nq > 4 by design; above
+        // that the dispatcher falls back to the multi body, so T=5..8 are not parity cases); then the microseconds
+        std::puts("-- STRATA_QSA_ROWS: qsa_block_scores_rows against qsa_block_scores (multi), scores and ids bit for bit (T<=4)");
+        constexpr int ROWS_MAXT = 4;   // qsa_block_scores_rows' own bound
         float* scores_b = dalloc<float>((size_t) (MAXT * max_blocks));
         int32_t* ids_b = dalloc<int32_t>((size_t) (MAXT * cap));
         long long cases = 0, failed = 0;
         Table t_rows;
-        for (int T = 1; T <= MAXT; ++T) {
+        for (int T = 1; T <= ROWS_MAXT; ++T) {
             ck(cudaMemset(scores, 0xFF, (size_t) MAXT * max_blocks * 4), "fill");
             ck(cudaMemset(scores_b, 0xFF, (size_t) MAXT * max_blocks * 4), "fill");
             ck(cudaMemset(ids, 0x7F, (size_t) MAXT * cap * 4), "fill");
@@ -329,7 +378,7 @@ int main(int argc, char** argv) {
                 hs2[(size_t) t * k::kStepCount + k::kStepWidth] = (int32_t) k::qsa_selection_width(n_kv, s);
             }
             int32_t* steps2 = upload(hs2);
-            for (int T = 1; T <= MAXT; ++T) {
+            for (int T = 1; T <= ROWS_MAXT; ++T) {
                 ck(cudaMemset(scores, 0xFF, (size_t) MAXT * max_blocks * 4), "fill");
                 ck(cudaMemset(scores_b, 0xFF, (size_t) MAXT * max_blocks * 4), "fill");
                 k::qsa_block_scores(pooled, dead, q_idx, steps2, T, max_blocks, s, scores, st);
