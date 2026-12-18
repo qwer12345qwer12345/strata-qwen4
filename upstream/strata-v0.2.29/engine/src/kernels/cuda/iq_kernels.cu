@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/expert_down.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -4840,6 +4841,178 @@ bool sm86_down_ws(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, c
     return true;
 }
 
+// ---------------------------------------------------------------- Audit W7 (2026-12-11): STRATA_SM86_Q6K_DOWN_CLEAN
+// NC=1 fallback for SM86 Q6_K when the effective layout cannot use LDS.
+// On the production
+// geometry (d_type 14, n_ff 512 -> hb 16, SUB_DOWN, no staging) native_down_multi_kernel<14> takes the generic
+// no-staging path below: row_dot_multi<14, GRP_NC=4, false> with the runtime `c < n` guard, so even a single-entry
+// group carries the NC=4 static structure (s[4]/off[4] accumulators, four unrolled applies).  W5 ncu on the 3080:
+// down_multi<14> 28.51 us at T=1 vs down<13> 14.21 us, Block Limit Registers 3 (vs 6), achieved occupancy 45.6%
+// (vs 85.45%), DRAM SOL 34.15% (vs 55.49%) - the register budget the generic multi kernel forces, not the +19%
+// bytes (420 vs 352 per row), is the cost.  This kernel keeps the production row shape (8 rows a 256-thread block,
+// one warp a row, the same grid) and Split<14>'s exact operation graph - same lane-to-iqs mapping (iqs = lane;
+// Fmt<14>: qk 256, ipb 32, step 1, so k = lane + 32*kbx), same unpack (__vsubss4(vil|vih, 0x20202020)), same two
+// dp4a per sub-block with the same operand and correction order (dp4a(vi, u, 0) * sc, then d8 * that, accumulated
+// i = 0 then 1), same kbx order, same warp_sum butterfly (16..1), same s * sd epilogue (sd = 1.0f: Q6_K has no
+// tail) - with one accumulator instead of four.  Entries are walked one at a time (the NC=4 template's per-entry
+// n = 1 semantics), which is bit for bit native_down_multi_kernel<14>'s for every group distribution: each output
+// element gets the same float operations in the same order.  The only difference on a multi-entry group is the
+// weight re-read per entry (worst case T=8 in one group: ~7 x 107 KB extra per row set against the 20.6 MB
+// all-experts scan); NC=2 weight sharing is the phase-2 experiment, not this first cut.
+// Modes: 1 = the entry's 16 q8_1 blocks staged through shared memory word for word (the hb == 20 branch's staging
+// idiom, at hb = 16 and one entry), 2 = read straight from global like the production generic path.  Both run the
+// same expressions; staging only changes where the activation words come from.  STRATA_SM86_Q6K_DOWN_SWAR swaps
+// __vsubss4 for q6_sub32_exact - an independent experiment, kept only if SASS and time improve (E05).
+// Env: STRATA_SM86_Q6K_DOWN_CLEAN = 1 (staged, default fallback) / 2 (direct) / 0 (off); 3 (further geometry
+// specialization) and 4 (NC=2 weight sharing) are phase-2 experiments: logged once and treated as off.  The
+// iq_set_q6k_down_clean /
+// iq_set_q6k_down_swar setters override for the parity harness; iq_q6k_clean_launch_count() is the harness's
+// fallback check (a cell whose clean launch never fired is INVALID, not a pass).
+__device__ __forceinline__ int q6_sub32_exact(int v) {
+    // __vsubss4(v, 0x20202020) restricted to v's byte domain 0..63 - the Q6_K unpack's vil|vih (low nibble 0..15 |
+    // high bits 0..0x30).  Per byte b: __vsubss4 gives b - 32 (no saturation: b - 32 is in [-32, 31]); the SWAR
+    // form gives ((b | 0x80) - 0x20) ^ 0x80 = (b + 0x60) ^ 0x80: for b < 0x20 that is 0xE0..0xFF = -32..-1, for
+    // b >= 0x20 it is 0x00..0x1F = 0..31 - the same signed bytes.  (b | 0x80) >= 0x80 > 0x20, so the 32-bit
+    // subtract never borrows across bytes.  Equal by construction on this domain; E05 microtests it.
+    return (int) ((((unsigned) v | 0x80808080u) - 0x20202020u) ^ 0x80808080u);
+}
+
+template<int CLEAN_MODE, bool Q6K_SWAR>
+__global__ void __launch_bounds__(256) sm86_down_q6k_clean_kernel(const unsigned long long* __restrict__ grp_ptr,
+        const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+        const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    constexpr int HB = 16;   // q8_1 blocks of a down row at n_ff 512 (the host guard checks L.n_ff == 512)
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ uint32_t s_hq_buf[HB * 9];   // CLEAN_MODE 1: this entry's 16 q8_1 blocks, word for word (576 bytes)
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int r = (int) blockIdx.x * 8 + warp;   // the production grid's mapping: 8 rows a block, one warp a row
+    const bool valid_r = r < (int) L.n_embd;
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    const float sd = 1.0f;   // Q6_K has no tail scale (the guard checks L.tail_off == 0), as native_down_multi_kernel's sd
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        for (int e = e0; e < e1; ++e) {   // one entry at a time: the NC=4 template's per-entry n = 1 semantics
+            const block_q8_1* xs;
+            if constexpr (CLEAN_MODE == 1) {
+                if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * HB);
+                for (int i = tid; i < HB * 9; i += 256) s_hq_buf[i] = src[i];
+                iq_sync_lds();
+                xs = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            } else {
+                xs = hq + (size_t) e * HB;
+            }
+            if (!valid_r) continue;
+            float s = 0.0f;
+            // The k loop, in row_dot_multi's runtime form and NOT unrolled (no pragma): inlining the two kbx bodies
+            // side by side was the first cut's peak-pressure point - cuobjdump on sm_86 showed <2,0> at REG:40
+            // STACK:8, the slot carrying `ng` (*n_groups) across the early-exit and the whole body (the production
+            // native_down_multi_kernel<14,true,false> carries the same 8B under its historical ALLOWED entry, at
+            // REG:80).  The clean kernel gets no exemption (the audit rule: new kernels ship at STACK 0), so the
+            // runtime-loop form is the fix; the loop's values are identical either way (k = lane, lane + 32;
+            // kbx = k / 32; iqs = step * (k % ipb) = lane).
+#pragma unroll 1
+            for (int k = lane; k < 2 * Fmt<14>::ipb; k += 32) {
+                const int kbx = k / Fmt<14>::ipb;   // iqs = lane (Fmt<14>: ipb 32, step 1)
+                const block_q6_K* bq6_K = (const block_q6_K*) wr + kbx;
+                // Split<14>::load, verbatim (QI6_K 32, QR6_K 2): the same words, the same shifts and masks
+                const int scale_offset = (QI6_K / 4) * (lane / (QI6_K / 2)) + (lane % (QI6_K / 2)) / (QI6_K / 8);
+                const int vh_shift = 2 * ((lane % (QI6_K / 2)) / (QI6_K / 4));
+                const int vl = get_int_b2(bq6_K->ql, lane);
+                const int vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (lane / (QI6_K / 2)) + lane % (QI6_K / 4)) >> vh_shift;
+                const int8_t* scales = bq6_K->scales + scale_offset;
+                int vi[QR6_K], sc[QR6_K];
+#pragma unroll
+                for (int i = 0; i < QR6_K; ++i) {
+                    sc[i] = scales[4 * i];
+                    const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+                    const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+                    vi[i] = Q6K_SWAR ? q6_sub32_exact(vil | vih) : __vsubss4(vil | vih, 0x20202020);
+                }
+                const float d = __half2float(bq6_K->d);
+                // Split<14>::apply, verbatim: the kbx slice's 8 q8_1 blocks, sumf += d8 * (dp4a(vi, u, 0) * sc)
+                // for i = 0 then 1, and d * sumf per kbx - the same float expressions and order row_dot_multi's s[c] gets
+                const block_q8_1* xb = xs + kbx * (Fmt<14>::qk / 32);
+                const int bq8_offset = 2 * QR6_K * (lane / (QI6_K / 2)) + (lane % (QI6_K / 2)) / (QI6_K / 4);
+                float sumf = 0.0f;
+#pragma unroll
+                for (int i = 0; i < QR6_K; ++i) {
+                    const int u = get_int_b4(xb[bq8_offset + 2 * i].qs, lane % QI8_1);
+                    const float d8 = __low2float(xb[bq8_offset + 2 * i].ds);
+                    sumf += d8 * (STRATA_DP4A(vi[i], u, 0) * sc[i]);
+                }
+                s += d * sumf;
+            }
+            s = warp_sum(s);   // the butterfly 16..1, as row_dot_multi's
+            if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s * sd;
+        }
+    }
+}
+
+int g_q6k_clean_mode = -1;   // -1: read STRATA_SM86_Q6K_DOWN_CLEAN at first use; the setter overrides (as g_expdec)
+int g_q6k_clean_swar = -1;
+std::atomic<long long> g_q6k_clean_launches{0};
+int q6k_clean_mode() {
+    if (g_q6k_clean_mode < 0) g_q6k_clean_mode = [&] {
+        const char* raw = std::getenv("STRATA_SM86_Q6K_DOWN_CLEAN");
+        const int v = env_int_or("STRATA_SM86_Q6K_DOWN_CLEAN", 1);
+        if (raw != nullptr && (v == 3 || v == 4))
+            std::fprintf(stderr, "strata sm86-q6k-down-clean: mode %d is a phase-2 experiment (not implemented); running the original kernel\n", v);
+        return (v == 1 || v == 2) ? v : 0;
+    }();
+    return g_q6k_clean_mode;
+}
+bool q6k_clean_swar() {
+    if (g_q6k_clean_swar < 0) g_q6k_clean_swar = env_int_or("STRATA_SM86_Q6K_DOWN_SWAR", 0) != 0;
+    return g_q6k_clean_swar;
+}
+// the iq_set_q6k_down_clean / iq_q6k_down_clean_mode / iq_set_q6k_down_swar / iq_q6k_down_swar /
+// iq_q6k_clean_launch_count public wrappers live after the anonymous namespace closes (with iq_set_old_kernels)
+
+bool sm86_q6k_down_clean_ok(const NativeExpertLayout& L) {
+    int dev = 0, maj = 0, mnr = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    return maj == 8 && mnr == 6 && L.d_type == 14 && L.n_ff == 512 && L.n_embd == 2048 && L.d_row == 420 &&
+           L.had_block == 0 && !L.gu_nib && L.tail_off == 0;
+}
+void sm86_q6k_down_clean_note(const NativeExpertLayout& L, int mode, bool swar, cudaStream_t s, int64_t gy, int64_t cap_groups) {
+    static bool seen[64] = {};
+    if (L.d_type < 0 || L.d_type >= 64 || seen[L.d_type]) return;
+    seen[L.d_type] = true;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    (void) cudaStreamIsCapturing(s, &cs);
+    int dev = -1;
+    (void) cudaGetDevice(&dev);
+    std::fprintf(stderr, "strata sm86-q6k-down-clean: CUDA%d down type %d: sm86_down_q6k_clean_kernel (mode=%d %s swar=%d), grid %d x %lld (cap %lld)%s\n",
+                 dev, L.d_type, mode, mode == 1 ? "staged" : "direct", swar ? 1 : 0,
+                 (int) ((L.n_embd + 7) / 8), (long long) gy, (long long) cap_groups,
+                 cs != cudaStreamCaptureStatusNone ? ", captured into a graph" : "");
+}
+bool sm86_q6k_down_clean(const NativeExpertLayout& L, int64_t gy, int64_t cap_groups, cudaStream_t s,
+                         const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+                         const int32_t* ent_dst, const block_q8_1* hq, float* out) {
+    const int mode = q6k_clean_mode();
+    if (mode == 0 || g_old_kernels || g_no_sub16_gu || split_off<14>() || !sm86_q6k_down_clean_ok(L)) return false;
+    const bool swar = q6k_clean_swar();
+    sm86_q6k_down_clean_note(L, mode, swar, s, gy, cap_groups);
+    const dim3 grid((unsigned) ((L.n_embd + 7) / 8), (unsigned) gy);   // native_down_multi_kernel's gd at d_rows = 8
+#define STRATA_Q6K_CLEAN_LAUNCH(M, W) \
+    sm86_down_q6k_clean_kernel<M, W><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
+    g_q6k_clean_launches.fetch_add(1, std::memory_order_relaxed);
+    if (mode == 1) {
+        if (swar) { STRATA_Q6K_CLEAN_LAUNCH(1, true) } else { STRATA_Q6K_CLEAN_LAUNCH(1, false) }
+    } else {
+        if (swar) { STRATA_Q6K_CLEAN_LAUNCH(2, true) } else { STRATA_Q6K_CLEAN_LAUNCH(2, false) }
+    }
+#undef STRATA_Q6K_CLEAN_LAUNCH
+    return true;
+}
+
 template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
@@ -5948,6 +6121,13 @@ constexpr bool nib_layout(const NativeExpertLayout& L) {
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 bool iq_old_kernels() { return g_old_kernels; }
+// Audit W7: the Q6_K down clean kernel's dev switches (STRATA_SM86_Q6K_DOWN_CLEAN / _SWAR), as iq_set_q6k_down_*
+// below - the engine leaves them at the env defaults; the parity harness and experiments override.
+void iq_set_q6k_down_clean(int mode) { if (mode >= 0 && mode <= 2) g_q6k_clean_mode = mode; }
+int iq_q6k_down_clean_mode() { return q6k_clean_mode(); }
+void iq_set_q6k_down_swar(bool swar) { g_q6k_clean_swar = swar ? 1 : 0; }
+bool iq_q6k_down_swar() { return q6k_clean_swar(); }
+long long iq_q6k_clean_launch_count() { return g_q6k_clean_launches.load(std::memory_order_relaxed); }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
 // BF16 and Q6_K: embedding only (dq_dispatch has them; no expert or prompt-path kernels take them)
@@ -7772,7 +7952,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
-    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+    const int em0 = compact_expert_grid(grid_groups, cap_groups) ? 0 : exp_mode();
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
@@ -8006,7 +8186,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 16 || L.d_type == 17 || L.d_type == 18 || L.d_type == 21 ||
                               L.d_type == 22 || L.d_type == 23 ||
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
-    if ((em0d == 7 || em0d == 8) && lds_down_ok) {
+    if (use_lds_down(em0d, lds_down_ok)) {
+        // Report host selection once. A graph capture alone does not prove a replay.
+        if (L.d_type == 14) {
+            static thread_local bool reported = false;
+            if (!reported) {
+                reported = true;
+                std::fprintf(stderr, "strata Q6_K: selected native_down_lds_kernel mode=%d groups=%lld\n",
+                             em0d, (long long) cap_groups);
+            }
+        }
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
@@ -8077,6 +8266,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         check("native_expert_grouped/down");
         return;
     }
+#endif
+    // Clean improves on multi for this shape, but loses weight reuse against LDS.
+    // Even an inherited CLEAN=1 must leave an eligible mode-8 launch intact.
+    if (sm86_q6k_down_clean(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out)) {   // Audit W7
+        check("native_expert_grouped/down sm86_q6k_clean");
+        return;
+    }
+#if STRATA_EXP_LAYOUTS
     const int em = em0d >= 5 ? kExpFallback : em0d;
     const dim3 gd_amd((unsigned) ((L.n_embd + (em == 1 ? 3 : em == 4 ? 31 : 15)) / (em == 1 ? 4 : em == 4 ? 32 : 16)), (unsigned) cap_groups);
 #define STRATA_D_AMD(T) \
