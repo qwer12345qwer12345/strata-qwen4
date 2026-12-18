@@ -4541,6 +4541,14 @@ int main(int argc, char** argv) {
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
     }
+    if (const char* v = std::getenv("STRATA_POOL_WORKERS"); v && v[0] != '\0') {
+        const int x = std::atoi(v);
+        if (x > 0) o.pool_workers = x;
+    }
+    if (const char* v = std::getenv("STRATA_VRAM_RESERVE_MIB"); v && v[0] != '\0') {
+        const int x = std::atoi(v);
+        if (x >= 0) { o.vram_reserve_mib = x; o.vram_reserve_given = true; }
+    }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
         bool verify_device_plan = false;
@@ -10021,7 +10029,12 @@ int main(int argc, char** argv) {
         // verify buffers, CUDA graph captures) came out of the reserve, so a card ended under the reserve it was asked
         // to keep. On Windows WDDM discrete GPUs, price kWddmLateAllocMib (384 MiB) so post-load free VRAM stays above
         // the WDDM floor after all late allocations and graph captures.
-        const int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        const int64_t late_mib_def = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+        static const int64_t late_mib_env = []() -> int64_t {
+            const char* v = std::getenv("STRATA_LATE_ALLOC_MIB");
+            return (v && v[0] != '\0') ? std::max<int64_t>(0, std::atoll(v)) : -1;
+        }();
+        const int64_t late_mib = late_mib_env >= 0 ? late_mib_env : late_mib_def;
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
@@ -12651,6 +12664,27 @@ int main(int argc, char** argv) {
         aa.adapt_overlap = adapt_overlap();
         aa.fetch = adapt_fetch();   // #5814
         o.adapt_async_self = strata::core::adapt_async_self_decides(aa);
+        if (aa.env > 0) {
+            o.adapt_async = 1;
+            o.adapt_async_given = 1;
+            o.adapt_async_self = false;
+        }
+    }
+    if (const char* v = std::getenv("STRATA_ADAPT_EVERY"); v && v[0] != '\0') {
+        const int x = std::atoi(v);
+        if (x >= 0) { o.adapt_every = x; o.adapt_every_given = true; }
+    }
+    if (const char* v = std::getenv("STRATA_ADAPT_SWAPS"); v && v[0] != '\0') {
+        const int x = std::atoi(v);
+        if (x >= 0) { o.adapt_swaps = x; o.adapt_swaps_given = true; }
+    }
+    if (const char* v = std::getenv("STRATA_ADAPT_MIN_GAIN"); v && v[0] != '\0') {
+        const float x = (float) std::atof(v);
+        if (x >= 0.0f) o.adapt_min_gain = x;
+    }
+    if (const char* v = std::getenv("STRATA_ADAPT_DECAY"); v && v[0] != '\0') {
+        o.adapt_decay = strata::program::adapt_decay_checked(std::atof(v));
+        o.adapt_decay_given = true;
     }
     if (o.adapt_async) {
         static const bool pl_async = [] {
@@ -16360,8 +16394,12 @@ int main(int argc, char** argv) {
                 vict.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
+                static const float adapt_min_u = [] {
+                    const char* v = std::getenv("STRATA_ADAPT_MIN_U");
+                    return (v && v[0] != '\0') ? (float) std::atof(v) : 2.0f;
+                }();
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
+                    if (r[e] < 0) { if (u[e] >= adapt_min_u && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
                     else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
                 }
                 if (cand.empty() || vict.empty()) continue;
@@ -16580,6 +16618,11 @@ int main(int argc, char** argv) {
         strata::program::AdaptiveCopyRange a_rng;   // the batch being copied in (a_copy_in), and where the next one starts
         std::vector<AHome> ahomes;   // [0] = CUDA0's cache, [k] = layer split stage k's
         std::unique_ptr<JobThread> ajob;
+        std::unique_ptr<JobThread> adapt_worker;   // v010: persistent blocking-tier thread (avoids 1.4-5.2ms first-in-thread cudaMemcpyAsync stall)
+        static const bool adapt_persist = [] {
+            const char* v = std::getenv("STRATA_ADAPT_PERSIST");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
         // the arena mode (srcp == &arena_src): every expert is in the arena already, so a round is a copy in only - no
         // exchange buffers, no RAM moves (see a_arena below)
         const bool a_arena = srcp == &arena_src;
@@ -24710,20 +24753,31 @@ int main(int argc, char** argv) {
                 }
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                bool adapt_posted = false;
+                auto wait_adapt = [&]() {
+                    if (adapt_posted && adapt_worker) { adapt_worker->wait(); adapt_posted = false; }
+                    if (adapt_thr.joinable()) adapt_thr.join();
+                };
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
-                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    if (adapt_persist) {
+                        if (!adapt_worker) adapt_worker = std::make_unique<JobThread>();
+                        adapt_posted = true;
+                        adapt_worker->post([&, u = std::move(usnap)] { adapt_ok = adapt(u); });
+                    } else {
+                        adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    }
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    wait_adapt();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    wait_adapt();
                     if (!adapt_ok) {
                         std::printf("ERR an adaptive refill failed\n");
                         return 1;
@@ -24733,7 +24787,7 @@ int main(int argc, char** argv) {
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    wait_adapt();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
@@ -24746,10 +24800,10 @@ int main(int argc, char** argv) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
-                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { wait_adapt(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     } else if (use_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { wait_adapt(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -24788,9 +24842,9 @@ int main(int argc, char** argv) {
                 // leave a hole of a + 1 positions behind it, which a later turn that resumes after this one finds blank (and cannot rebuild). Update them now.
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
-                    if (!flush_solo_df2(p)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (!flush_solo_df2(p)) { wait_adapt(); std::printf("ERR %s\n", err.c_str()); return 1; }
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
-                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { wait_adapt(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
@@ -24804,9 +24858,9 @@ int main(int argc, char** argv) {
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
-                if (adapt_thr.joinable()) {
+                if (adapt_posted || adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
-                    adapt_thr.join();
+                    wait_adapt();
                     const double asw_join = std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
                     dt_adapt_join += asw_join;
                     asw_wait_ms += asw_join;
