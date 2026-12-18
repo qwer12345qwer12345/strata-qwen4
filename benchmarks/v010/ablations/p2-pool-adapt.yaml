@@ -1,0 +1,80 @@
+runner: engine
+metadata:
+  name: v010-p2-pool-adapt
+spec:
+  candidate: sha256-f007d35af50ef8ac83c3b84a6bed18cacc97e1ee831929356b64486ea09d411e
+  cycles: 1
+  variants:
+    - name: pool19_ref
+      parameters:
+        STRATA_ADAPT_FETCH: "0"
+        STRATA_QSA_KEYI8: "2"
+        STRATA_EXP_MODE: "8"
+        STRATA_SM86_Q6K_DOWN_CLEAN: "1"
+        STRATA_HC_DOWN_Q4: "1"
+        STRATA_GDN_FIXED_K: "1"
+        STRATA_SH_FORK_LATE: "0"
+        STRATA_ADAPT_PERSIST: "1"
+        STRATA_DENSE_I8_TC: "1"
+        STRATA_DENSE_I8_TC_MIN_T: "3"
+        STRATA_HC_Q8_Q4: "1"
+        STRATA_HC_Q8_FAST: "2"
+        STRATA_POOL_WORKERS: "19"
+    - name: pool7_pcores
+      parameters:
+        STRATA_ADAPT_FETCH: "0"
+        STRATA_QSA_KEYI8: "2"
+        STRATA_EXP_MODE: "8"
+        STRATA_SM86_Q6K_DOWN_CLEAN: "1"
+        STRATA_HC_DOWN_Q4: "1"
+        STRATA_GDN_FIXED_K: "1"
+        STRATA_SH_FORK_LATE: "0"
+        STRATA_ADAPT_PERSIST: "1"
+        STRATA_DENSE_I8_TC: "1"
+        STRATA_DENSE_I8_TC_MIN_T: "3"
+        STRATA_HC_Q8_Q4: "1"
+        STRATA_HC_Q8_FAST: "2"
+        STRATA_POOL_WORKERS: "7"
+    - name: pool11
+      parameters:
+        STRATA_ADAPT_FETCH: "0"
+        STRATA_QSA_KEYI8: "2"
+        STRATA_EXP_MODE: "8"
+        STRATA_SM86_Q6K_DOWN_CLEAN: "1"
+        STRATA_HC_DOWN_Q4: "1"
+        STRATA_GDN_FIXED_K: "1"
+        STRATA_SH_FORK_LATE: "0"
+        STRATA_ADAPT_PERSIST: "1"
+        STRATA_DENSE_I8_TC: "1"
+        STRATA_DENSE_I8_TC_MIN_T: "3"
+        STRATA_HC_Q8_Q4: "1"
+        STRATA_HC_Q8_FAST: "2"
+        STRATA_POOL_WORKERS: "11"
+    - name: adapt_calm
+      parameters:
+        STRATA_ADAPT_FETCH: "0"
+        STRATA_QSA_KEYI8: "2"
+        STRATA_EXP_MODE: "8"
+        STRATA_SM86_Q6K_DOWN_CLEAN: "1"
+        STRATA_HC_DOWN_Q4: "1"
+        STRATA_GDN_FIXED_K: "1"
+        STRATA_SH_FORK_LATE: "0"
+        STRATA_ADAPT_PERSIST: "1"
+        STRATA_DENSE_I8_TC: "1"
+        STRATA_DENSE_I8_TC_MIN_T: "3"
+        STRATA_HC_Q8_Q4: "1"
+        STRATA_HC_Q8_FAST: "2"
+        STRATA_ADAPT_EVERY: "4"
+        STRATA_ADAPT_SWAPS: "64"
+        STRATA_ADAPT_MIN_GAIN: "3.0"
+  workload:
+    type: long_decode
+    seed: 42
+    repetitions: 1
+    max_tokens: 1024
+    context_lengths: [4096]
+  cache:
+    mode: cold
+  evaluation:
+    type: nonempty
+  metrics: [tokens, wall_ms, ttft_ms, prefill_tps, decode_tps, expert_cache_hit, peak_vram_mib]
