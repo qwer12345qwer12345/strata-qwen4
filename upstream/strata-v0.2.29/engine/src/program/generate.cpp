@@ -210,6 +210,9 @@
 #endif
 
 #include <cuda_runtime.h>
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#include <cuda_profiler_api.h>
+#endif
 #include "strata/core/nv8211.hpp"
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
@@ -17406,6 +17409,14 @@ int main(int argc, char** argv) {
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+        // v008 profiling contract: exclude initialization and expert cache fill.
+        if (const char* hook = std::getenv("STRATA_NCU_HOOK"); hook && std::strcmp(hook, "1") == 0) {
+            const auto status = cudaProfilerStart();
+            if (status != cudaSuccess)
+                std::fprintf(stderr, "strata: cudaProfilerStart failed: %s\n", cudaGetErrorString(status));
+        }
+#endif
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
