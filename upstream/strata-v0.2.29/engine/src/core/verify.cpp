@@ -159,6 +159,12 @@ bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev,
 }  // namespace strata::metal_engine
 #endif
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#define STRATA_FIXED_K_CUDA 1
+// R3 fixed-K: sm_86 Q8_0 x Q8_1 K=2048 GDN projection kernel (src/kernels/cuda/fixed_k.cu); gated by gdn_fixed_k_on().
+extern "C" void fixed_run(const void* w, const void* x, float* y, int n, int t, cudaStream_t st);
+#endif
+
 namespace strata::core {
 namespace {
 
@@ -456,6 +462,24 @@ bool batch_gdn_groups_on() { static const bool v = env_nonzero("STRATA_BATCH_GDN
 #define g_batch_attn_rows (batch_attn_rows_on())
 #define g_batch_gdn_groups (batch_gdn_groups_on())
 bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
+// STRATA_GDN_FIXED_K=1 (opt-in, default OFF): route the GDN side-proj QKV/Z projections through the fixed-K kernel
+// (fixed_k.cu) instead of mm()/native_mmvq() when the window is n==3 tokens and both weights are Q8 (native_type 8).
+#ifdef STRATA_FIXED_K_CUDA
+bool gdn_fixed_k_on() {
+    static const bool enabled = env_nonzero("STRATA_GDN_FIXED_K");
+    if (!enabled) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    static thread_local int supported[64] = {};
+    if (!supported[dev]) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
+        supported[dev] = major == 8 && minor == 6 ? 1 : -1;
+    }
+    return supported[dev] == 1;
+}
+#endif
 
 // every row of a batch window is another slot's (no slot has proposal rows)
 bool one_row_per_slot(const int* rows, int S) {
@@ -2436,9 +2460,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         il_ready = true;
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
-                    mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+#ifdef STRATA_FIXED_K_CUDA
+                    // STRATA_GDN_FIXED_K=1: the fixed-K kernel replaces both projections for n==3 windows; byte-exact
+                    // with mm()/native_mmvq() (engine-r2 W0/W3). Mirrors the R3 kit's r2go gate, narrowed to T3.
+                    const bool gdn_fk = n == 3 && gdn_fixed_k_on() && !batch_rec_ && !prof_on_ && !g_il && N == 2048 && C == 8192 &&
+                                        ZV == 4096 && wqkv->native_type == 8 && wg->native_type == 8 &&
+                                        !(g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C));
+                    if (gdn_fk) fixed_run(wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) C, n, (cudaStream_t) cs);
+                    else
+#endif
+                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
                     if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
                                                               (int) N, (int) ZV, n, side2_);
+#ifdef STRATA_FIXED_K_CUDA
+                    else if (gdn_fk) fixed_run(wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) ZV, n, (cudaStream_t) side2_);
+#endif
                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
                 }
