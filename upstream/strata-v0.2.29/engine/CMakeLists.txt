@@ -293,6 +293,13 @@ target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
 if(STRATA_BUILD_TESTS)
+  # Standalone C++20 Ready DAG test (port of upstream Strata PR #20's ready_expert_dag.hpp); no model required.
+  find_package(Threads REQUIRED)
+  add_executable(ready_expert_dag_test tests/cpu/ready_expert_dag_test.cpp)
+  target_include_directories(ready_expert_dag_test PRIVATE include)
+  target_compile_features(ready_expert_dag_test PRIVATE cxx_std_20)
+  target_link_libraries(ready_expert_dag_test PRIVATE Threads::Threads)
+  add_test(NAME ready_expert_dag_test COMMAND ready_expert_dag_test)
   add_executable(batch_telemetry_test src/core/batch_telemetry_test.cpp)
   target_include_directories(batch_telemetry_test PRIVATE include)
   add_test(NAME batch_telemetry_test COMMAND batch_telemetry_test)
