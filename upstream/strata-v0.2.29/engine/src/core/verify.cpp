@@ -2461,9 +2461,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     if (!branch(pfork_, cs, side2_, "fork")) return false;
 #ifdef STRATA_FIXED_K_CUDA
-                    // STRATA_GDN_FIXED_K=1: the fixed-K kernel replaces both projections for n==3 windows; byte-exact
-                    // with mm()/native_mmvq() (engine-r2 W0/W3). Mirrors the R3 kit's r2go gate, narrowed to T3.
-                    const bool gdn_fk = n == 3 && gdn_fixed_k_on() && !batch_rec_ && !prof_on_ && !g_il && N == 2048 && C == 8192 &&
+                    // STRATA_GDN_FIXED_K=1: n==3 windows (v009); =2: n=2..8 windows (v010)
+                    static const int gdn_fk_mode = [] {
+                        const char* v = std::getenv("STRATA_GDN_FIXED_K");
+                        return (v && v[0] != '\0') ? std::atoi(v) : 0;
+                    }();
+                    const bool gdn_fk_n = (gdn_fk_mode >= 2) ? (n >= 2 && n <= 8) : (gdn_fk_mode > 0 && n == 3);
+                    const bool gdn_fk = gdn_fk_n && !batch_rec_ && (gdn_fk_mode >= 2 || !prof_on_) && !g_il && N == 2048 && C == 8192 &&
                                         ZV == 4096 && wqkv->native_type == 8 && wg->native_type == 8 &&
                                         !(g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C));
                     if (gdn_fk) fixed_run(wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) C, n, (cudaStream_t) cs);
