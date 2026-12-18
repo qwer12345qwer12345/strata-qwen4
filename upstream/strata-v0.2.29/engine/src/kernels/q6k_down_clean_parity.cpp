@@ -157,14 +157,14 @@ struct RunResult { std::vector<float> out; long long launched = 0; size_t sentin
 
 // one native_expert_grouped run under the given switches; the output is sentinel-filled before the run, so the
 // returned sentinel count finds every element the down kernel did not write
-RunResult run_cell(Setup& S, const Cell& c, int nt, int mode, bool swar, bool old_kernels) {
+RunResult run_cell(Setup& S, const Cell& c, int nt, int mode, bool swar, bool old_kernels, int grid = 0) {
     strata::kernels::iq_set_q6k_down_swar(swar);
     strata::kernels::iq_set_old_kernels(old_kernels);
     strata::kernels::iq_set_q6k_down_clean(mode);
     const long long before = strata::kernels::iq_q6k_clean_launch_count();
     cudaMemset(S.dout, 0xFF, (size_t) nt * H * 4);
     strata::kernels::native_expert_grouped(S.L, S.dptr, S.dstart, S.dn, S.ddst, S.dtok, (int64_t) c.dists.size(),
-                                           nt, S.dxq, S.dscr, S.dout, S.s);
+                                           nt, S.dxq, S.dscr, S.dout, S.s, grid);
     cuda_ok("grouped");
     RunResult rr;
     rr.launched = strata::kernels::iq_q6k_clean_launch_count() - before;
@@ -288,6 +288,19 @@ int main(int argc, char** argv) {
                 if (c.nt > max_nt || (int) c.dists.size() > max_g) continue;
                 set_group_arrays(S, c);
                 const char* fill = edge ? "edge" : "random";
+                if (GU == 14 && c.dists.size() > 1 && !edge) {
+                    strata::kernels::native_expert_set_mode(8, 0);
+                    const auto full = run_cell(S, c, c.nt, 1, false, false);
+                    for (int grid = 1; grid < (int) c.dists.size(); ++grid) {
+                        const auto compact = run_cell(S, c, c.nt, 1, false, false, grid);
+                        if (compact.launched || full.launched || compact.sentinel || full.sentinel ||
+                            std::memcmp(full.out.data(), compact.out.data(), full.out.size() * sizeof(float))) {
+                            std::printf("FAIL mode 8 grid=%d groups=%zu\n", grid, c.dists.size());
+                            ++failures;
+                        }
+                    }
+                    strata::kernels::native_expert_set_mode(0, 0);
+                }
                 const RunResult orig = run_cell(S, c, c.nt, 0, false, false);
                 if (!edge) {
                     bool nonzero = false;
