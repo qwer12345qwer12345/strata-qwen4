@@ -239,6 +239,19 @@ int main(int argc, char** argv) {
                 const RunResult g = run_cell(S, c, c.nt, 1, false, true);
                 if (g.launched != 0) { std::printf("guard old-kernels: FAIL (clean launched %lld time(s) under iq_set_old_kernels(true))\n", g.launched); ++failures; }
                 else std::printf("guard old-kernels: ok (clean suppressed, original path ran)\n");
+#ifdef STRATA_Q6K_EXPERTS
+                // The same mode-8 plan must produce the same output with the
+                // legacy production setting and with the clean fallback disabled.
+                strata::kernels::native_expert_set_mode(8, 0);
+                const auto lds = run_cell(S, c, c.nt, 0, false, false);
+                const auto legacy = run_cell(S, c, c.nt, 1, false, false);
+                if (legacy.launched || lds.launched || legacy.sentinel || lds.sentinel ||
+                    std::memcmp(legacy.out.data(), lds.out.data(), legacy.out.size() * sizeof(float))) {
+                    std::puts("guard mode 8: FAIL");
+                    ++failures;
+                }
+                strata::kernels::native_expert_set_mode(0, 0);
+#endif
                 const int m0 = strata::kernels::iq_q6k_down_clean_mode();
                 strata::kernels::iq_set_q6k_down_clean(7);
                 if (strata::kernels::iq_q6k_down_clean_mode() != m0) { std::printf("guard setter-range: FAIL (7 was accepted)\n"); ++failures; }
