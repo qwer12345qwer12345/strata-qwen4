@@ -8,4 +8,4 @@
 
 ## 消融
 
-历史 KEYI8=2 parity 中位 Jaccard 0.9942，0 个越界交换。[storage](../ablations/storage.yaml) 与[检索](../ablations/storage-needle.yaml)比较 2、1、0。2 对 1 固定存储，1 对 0 同时改变存储和消费精度。要拆出 padding 效应需固定打分顺序另做 bank 冲突计数。这里只保留旧链作实验对照，生产用 [Single MMA](single.md)。
+历史 KEYI8=2 parity 中位 Jaccard 0.9942，0 个越界交换。[storage](../ablations/storage.yaml) 与[检索](../ablations/storage-needle.yaml)仅比较 2、0，同时改变存储和消费精度。模式 1 仅有旧 DX 实现，在 v009 整机启动时被通用路径拒绝，见[失败定位](../ablation-results.md)。要拆出 padding 效应需固定打分顺序另做 bank 冲突计数。这里只保留旧链作实验对照，生产用 [Single MMA](single.md)。

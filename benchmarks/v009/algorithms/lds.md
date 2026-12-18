@@ -8,4 +8,6 @@
 
 ## 消融
 
+[首批 v009 分周期结果](../ablation-results.md)已收录整机比较，单核归因仍需独立验证。
+
 历史 MODE8_RESULTS 的 12/14、T=1 down 约 13.6 µs，clean 约 16.4 µs，multi 28.51 µs。该表不代表 14/14。[mode8](../ablations/mode8.yaml) 用 8 与 0 比较整体。下钻要固定 gate/up，按 m=1、2、4、5 分桶，记录 down 耗时、权重读取和重放次数。仅在 mode 8 下翻转 CLEAN 可能两臂同核。

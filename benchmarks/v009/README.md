@@ -46,5 +46,5 @@ benchmarks/v009/build.sh /path/to/build-v009
 2026-12-18 22:46:29 UTC+8，生产指针切至 v009 后，管理器验证推理回答 OK 并恢复 1161 个会话 token，状态 PRODUCTION_READY。运行进程路径和二进制摘要与上述候选一致。保留 KEYI8=2、Single MMA=1、EXP_MODE=8、CLEAN=1。参数契约随晋级更新，候选实验时的原始记录保持不变。
 
 - [14 项算法说明与证据](algorithms/README.md)及[离线数学复算结果](math-results.json)。复算命令为 `python3 benchmarks/v009/check_math.py`。
-- [逐批消融提示词](ablate.md)与[14 份计划](ablations/)。晋级后通过管理器 validate，预计共 172 个样本。没有提交这些计划，预检不计为消融证据。
+- [逐批消融提示词](ablate.md)与[14 份计划](ablations/)。[首批消融与生产参数裁决](ablation-results.md)覆盖四项完整试验和一项启动失败。修订后全套 156 个样本，剩余 104 个。
 - [版本管理前的定向检索提示词](recover.md)。本次未开展该检索。

@@ -10,6 +10,8 @@
 
 ## 消融
 
+[首批 v009 分周期结果](../ablation-results.md)已收录整机比较，单核归因仍需独立验证。
+
 KEYI8=2 且 Single MMA 生效时，DX 和批量 TC 共用布局。TC 每 8 查询成组，余 1…7 独立实例。历史 b8a05aac011142cf9ca268d371f42a47 的 18 窗口中位 Jaccard 0.9961，切点最差偏移 0.90%，越界 0。v009 两次任务记录 DX/TC 选择。[single](../ablations/single.yaml) 和[检索](../ablations/single-needle.yaml)测整套布局与消费者。分离旋转、最小二乘定标和高低位编码用[离线复算](../check_math.py)，不冒充 GPU 加速。
 
 ### 可复算的标量消融
