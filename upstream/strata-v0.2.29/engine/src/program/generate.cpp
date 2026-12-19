@@ -4549,6 +4549,17 @@ int main(int argc, char** argv) {
         const int x = std::atoi(v);
         if (x >= 0) { o.vram_reserve_mib = x; o.vram_reserve_given = true; }
     }
+    if (const char* v = std::getenv("STRATA_KV_MODE"); v && v[0] != '\0') {
+        o.kv = v;
+        o.kv_given = true;
+    }
+    if (const char* v = std::getenv("STRATA_PCIE_MODE"); v && v[0] != '\0') {
+        o.pcie_mode = v;
+    }
+    if (const char* v = std::getenv("STRATA_PLE_IO"); v && v[0] != '\0') {
+        o.ple_io = v;
+        o.ple_io_explicit = true;
+    }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
         bool verify_device_plan = false;
@@ -24724,6 +24735,29 @@ int main(int argc, char** argv) {
                 }
                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                // v011 opt-in relaxed speculative verification (default 0.0 = exact greedy):
+                // accept a mismatched draft token when logit(argmax) - logit(draft) <= STRATA_LOOSE_GAP.
+                static const float loose_gap = [] {
+                    const char* v = std::getenv("STRATA_LOOSE_GAP");
+                    return (v && v[0] != '\0') ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
+                }();
+                if (loose_gap > 0.0f && !merged && !first_window && a < T - 1 && fol == nullptr && hist_n == 0) {
+                    static std::vector<float> loose_row;
+                    if ((int) loose_row.size() != ver.vocab()) loose_row.resize((size_t) ver.vocab());
+                    while (a < T - 1) {
+                        const int32_t target_tok = outv[(size_t) a];
+                        const int32_t draft_tok = window[(size_t) a + 1];
+                        if (draft_tok == target_tok) { ++a; continue; }
+                        if (draft_tok < 0 || draft_tok >= ver.vocab() || target_tok < 0 || target_tok >= ver.vocab()) break;
+                        if (!ver.copy_logits(a, loose_row.data())) break;
+                        if (loose_row[(size_t) target_tok] - loose_row[(size_t) draft_tok] <= loose_gap) {
+                            outv[(size_t) a] = draft_tok;
+                            ++a;
+                            continue;
+                        }
+                        break;
+                    }
+                }
                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
                     for (int i = 0; i <= a; ++i) {
