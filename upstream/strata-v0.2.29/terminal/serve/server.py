@@ -3445,6 +3445,7 @@ class Vision:
             vcache = self.__dict__.get("vcache")       # an instance built without __init__ (the tests') has no video cache
             if vcache is not None:
                 vcache.clear()
+                self.vcache_bytes = 0                  # the files are gone, so is the budget they were charged against
             return True
         return False
 
@@ -3784,17 +3785,29 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+
+    def _vcache_drop(self, key):
+        """Drop one video: its record, its timestamp sidecar, and its share of the byte budget.  Every eviction goes
+        through here, so the counter cannot drift away from what is on disk and evict videos that are still live."""
+        vcache = self.__dict__.get("vcache")
+        if vcache is None or key not in vcache:
+            return
+        vout, _, _, _, _ = vcache.pop(key)
+        try:
+            self.vcache_bytes -= vout.stat().st_size
+        except OSError:
+            pass
+        vout.unlink(missing_ok=True)
+        Path(str(vout) + ".meta").unlink(missing_ok=True)
+
     def _trim_cache(self):
         """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
         while len(self.cache) > 64:
             old = next(iter(self.cache))
             self.cache.pop(old)[0].unlink(missing_ok=True)
         vcache = self.__dict__.get("vcache")             # an instance built without __init__ (the tests') has no video cache
-        while vcache is not None and len(vcache) > 16:                          # videos are far bigger than pictures: fewer, and their .meta sidecars go too
-            old = next(iter(vcache))
-            vout, _, _, _, _ = vcache.pop(old)
-            vout.unlink(missing_ok=True)
-            Path(str(vout) + ".meta").unlink(missing_ok=True)
+        while vcache is not None and len(vcache) > 16:                          # videos are far bigger than pictures: fewer
+            self._vcache_drop(next(iter(vcache)))
 
 
     @contextlib.contextmanager
@@ -3850,7 +3863,8 @@ class Vision:
             grid_t = int(words[2])
             timestamps = [float(x) for x in words[8].split(",")] if len(words) > 8 else []
             return {"nf_padded": int(words[1]), "grid_t": grid_t, "grid_h": int(words[3]), "grid_w": int(words[4]),
-                    "frame_seqlen": int(words[3]) * int(words[4]) // 4, "src_fps": float(words[6]),
+                    "frame_seqlen": int(words[5]),          # the reader's own: (grid_h * grid_w) / merge^2, and
+                    "src_fps": float(words[6]),              # merge is the tower's, not a constant to assume here
                     "sample_fps": float(words[7]), "n_groups": grid_t, "timestamps": timestamps}
 
     def encode_video_all(self, sources: list, cancel=None, plans=None) -> list[tuple[Path, int, int, list[float], str]]:
@@ -3921,7 +3935,10 @@ class Vision:
             timestamps = [float(x) for x in meta[1:]]
             if len(timestamps) != n_groups:
                 raise ValueError("the video reader's plan sidecar and its OK line disagree")
-            self.vcache[key] = (out, n_groups, grid_h * grid_w // 4, timestamps, key)
+            # the reader's own frame_seqlen: it is (grid_h * grid_w) / merge^2, and merge is the tower's, not a
+            # constant this file gets to assume.  The fallback keeps that assumption for a caller that planned nothing.
+            fsl = plan["frame_seqlen"] if plan is not None else grid_h * grid_w // 4
+            self.vcache[key] = (out, n_groups, fsl, timestamps, key)
             self.vcache_bytes = getattr(self, "vcache_bytes", 0) + out.stat().st_size
             if not self.cache_batches:
                 held = {str(p) for p in keep} | {str(out)}
@@ -3929,13 +3946,7 @@ class Vision:
                     if len(self.vcache) <= 16 and self.vcache_bytes <= VIDEO_CACHE_MAX_BYTES:
                         break
                     if str(self.vcache[old][0]) not in held:
-                        vout, _, _, _, _ = self.vcache.pop(old)
-                        try:
-                            self.vcache_bytes -= vout.stat().st_size
-                        except OSError:
-                            pass
-                        vout.unlink(missing_ok=True)
-                        Path(str(vout) + ".meta").unlink(missing_ok=True)
+                        self._vcache_drop(old)
             return self.vcache[key]
 
 
@@ -6246,6 +6257,16 @@ class Service:
             self.prompts.forget(ids)
 
 
+    def _video_group_tokens(self, tstamp, frame_seqlen, start, vpad_id, vend_id):
+        """One frame group's replacement for the template's <|video_pad|>: the timestamp, then this group's
+        <|vision_start|> / <|video_pad|> run / <|vision_end|>.  The template's own outer pair stays where it was:
+        the official _expand_pad_ids replaces each single pad id and passes every other token through, and the image
+        branch of prepare() likewise replaces only the pad run.  prepare() counts the projected prompt through this
+        same builder, so the budget check cannot drift from what is emitted."""
+        return (self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)
+                + [start] + [vpad_id] * frame_seqlen + [vend_id])
+
+
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
@@ -6395,10 +6416,10 @@ class Service:
                         plans = [self.vision.plan_video(src) for src in videos]
                         projected = len(ids)
                         for pl in plans:
-                            run = 0
+                            projected -= 1              # the template's <|video_pad|> is replaced by the groups below
                             for tstamp in pl["timestamps"]:
-                                run += len(self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)) + 3 + pl["frame_seqlen"] + 1
-                            projected += run - 3        # the template already wrote one timestamp-less triple
+                                projected += len(self._video_group_tokens(tstamp, pl["frame_seqlen"],
+                                                                          start, vpad_id, vend_id))
                         ctx0 = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
                         if ctx0 > 0 and projected > ctx0 - CTX_SLACK:
                             self.forget_prompt(encoded_ids)
@@ -6420,17 +6441,18 @@ class Service:
                 j = 0
                 while j < len(ids):
                     t = ids[j]
-                    if t == start and j + 2 < len(ids) and ids[j + 1] == vpad_id and ids[j + 2] == vend_id:
-                        # one native frame-group triple (start, video_pad, end) as the template wrote it: the group's
-                        # timestamped runs replace the whole triple, so no marker of the template is left behind
+                    if t == vpad_id and j > 0 and ids[j - 1] == start:
+                        # the template's <|video_pad|> for a video, right after <|vision_start|>: it becomes one
+                        # timestamped run per native frame group.  The pair around it stays where it was - the
+                        # official processor replaces each single pad id and passes every other token through, and
+                        # the image branch below likewise replaces only the pad run.
                         if kv == len(video_encoded):
                             raise ValueError("the prompt and its videos do not match")
                         _vout, n_groups, fsl, timestamps, _vkey = video_encoded[kv]
                         for tstamp in timestamps:
-                            out += self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)
-                            out += [start] + [vpad_id] * fsl + [vend_id]
+                            out += self._video_group_tokens(tstamp, fsl, start, vpad_id, vend_id)
                         kv += 1
-                        j += 3
+                        j += 1
                         continue
                     if t == pad and j > 0 and ids[j - 1] == start:
                         # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)

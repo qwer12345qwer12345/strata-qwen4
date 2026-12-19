@@ -129,10 +129,12 @@ class VideoPrompt(unittest.TestCase):
         self.assertEqual(ids[at0:at0 + len(first)], first)
         at1 = runs[1][0] - 1 - len(second)
         self.assertEqual(ids[at1:at1 + len(second)], second)
-        # the outer boundaries of the video's expansion: the template's own markers were consumed, not left behind
-        self.assertEqual(ids.count(start), 2)                    # exactly the two frame groups' vision_start
-        self.assertEqual(ids.count(vend), 2)                     # exactly the two frame groups' vision_end
-        self.assertNotEqual(ids[at0 - 1], start)                 # no stray marker before the first timestamp
+        # the outer boundaries of the video's expansion: the template's own pair stays around the groups.  The
+        # official processor replaces each single <|video_pad|> id and passes every other token through, so a video of
+        # n frame groups carries n+1 of each marker - see test_video_golden.py, which checks that against golden.json.
+        self.assertEqual(ids.count(start), 3)                    # the template's outer one, plus the two groups'
+        self.assertEqual(ids.count(vend), 3)                     # ditto for vision_end
+        self.assertEqual(ids[at0 - 1], start)                    # the outer vision_start sits just before the first timestamp
         self.assertGreater(ids.index(vend, runs[1][0]), runs[1][0])   # the last group's vision_end follows its run
         self.assertEqual(self.vision.plans, ["clip.mp4"])           # planned before any encoding
         self.assertEqual(self.vision.encoded_videos, ["clip.mp4"])
