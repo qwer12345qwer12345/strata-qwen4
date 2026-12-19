@@ -5541,7 +5541,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
-    if (!d.usage.empty())
+    // Bandwidth-bound misses read one expert blob per window, even when several
+    // speculative rows use it. Reuse the plan's first-occurrence grouping.
+    static const bool window_heat = [] {
+        const char* v = std::getenv("STRATA_ADAPT_WINDOW_HEAT");
+        return v && v[0] == '1' && !v[1];
+    }();
+    const bool grouped_heat = window_heat && !d.usage.empty() && d.plan != nullptr &&
+                              n_tok * k <= kMaxWindowEntries && n_tok * k <= d.plan->cap;
+    if (!grouped_heat && !d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
@@ -5567,6 +5575,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
+                if (grouped_heat && e >= 0 && e < d.n_expert)
+                    d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] += 1.0f;
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
             }
