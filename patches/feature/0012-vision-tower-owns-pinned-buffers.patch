@@ -1,0 +1,268 @@
+From 3d4aafbace864a135c8728a9f06dd0af60e89d4b Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Sat, 19 Dec 2026 22:26:59 +0800
+Subject: [PATCH] [Engine] The vision tower owns its pinned buffers
+
+VitGpuImpl keeps two host-pinned buffers across frame groups so cudaMemcpyAsync
+can use the DMA engine.  pin_alloc() was handed the member's capacity counter but
+a fresh local pointer, so the counter grew while the pointer never did:
+
+- h_pin_pm / h_pin_rows were declared and freed in the destructor but never
+  assigned, so every buffer pin_alloc() took was leaked and the destructor's two
+  free calls were dead code.
+- on the second frame group the counter already satisfied the request, so
+  pin_alloc() returned true without writing the pointer the caller had just
+  initialised to null, and the caller wrote the group's patch matrix through it.
+  Every frame group of a video has the same patch count, so this hit the second
+  group of every GPU video encode.  The GPU path had never been run, so nothing
+  had seen it.
+
+pin_alloc() now delegates to pin_grow() in pin_buf.h, which refuses the fast path
+unless the pointer is usable and nulls the pointer before reallocating, so a
+failed allocation leaves nothing for a retry or the destructor to free twice.
+Alloc and Release are injected, so test_pin_buf.cpp checks the invariant on a
+counting host allocator with no GPU: three frame groups all get a usable pointer,
+the buffers are reused rather than reallocated, the destructor frees them, and a
+failed grow leaves the pointer null and the counter unchanged.
+
+vit_gpu.cu still cannot be compiled here (no CUDA on this machine).  The helper's
+plumbing was checked by compiling the same body against stubbed host allocators
+and running it; the .cu file itself needs a build on the target.
+---
+ .../terminal/tools/vision/own/CMakeLists.txt  |   2 +
+ .../terminal/tools/vision/own/pin_buf.h       |  35 ++++++
+ .../tools/vision/own/test_pin_buf.cpp         | 100 ++++++++++++++++++
+ .../terminal/tools/vision/own/vit_gpu.cu      |  31 +++---
+ 4 files changed, 153 insertions(+), 15 deletions(-)
+ create mode 100644 upstream/strata-v0.2.29/terminal/tools/vision/own/pin_buf.h
+ create mode 100644 upstream/strata-v0.2.29/terminal/tools/vision/own/test_pin_buf.cpp
+
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt b/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt
+index 26fbdff..e4ba02e 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/CMakeLists.txt
+@@ -194,6 +194,8 @@ target_link_libraries(strata-vision-own-video-test PRIVATE strata_vit_own)
+ # the native temporal patch against the folded still weights, on a synthetic tower (VitRef oracle)
+ add_executable(strata-vision-own-video-pair-test test_video_pair.cpp)
+ target_link_libraries(strata-vision-own-video-pair-test PRIVATE strata_vit_own)
++# the pinned buffer's growth invariant on a counting host allocator: header-only, so no GPU and no library
++add_executable(strata-vision-own-pin-buf-test test_pin_buf.cpp)
+ add_executable(strata-vision-own-compare compare_sve.cpp)
+ # the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
+ add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/pin_buf.h b/upstream/strata-v0.2.29/terminal/tools/vision/own/pin_buf.h
+new file mode 100644
+index 0000000..9598c4a
+--- /dev/null
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/pin_buf.h
+@@ -0,0 +1,35 @@
++// tools/vision/own/pin_buf.h - the host-pinned buffer's growth invariant, kept out of the GPU source so a CPU build can test it.
++//
++// VitGpu keeps two pinned host buffers across frame groups: the group's patch matrix and the projector's output rows.  Pinned memory
++// lets cudaMemcpyAsync use the DMA engine, and keeping the buffers means a video's groups reuse them instead of allocating per group.
++// Two rules make that safe, and vit_gpu.cu broke both before this header existed:
++//
++//   - The capacity counter and the pointer must never disagree.  pin_alloc() was handed the member's counter but a fresh local pointer,
++//     so on the second frame group - same patch count, so cap >= n - it returned true without writing the pointer, and the caller wrote
++//     the patch matrix through a null pointer.  A video's groups all have the same patch count, so this hit every GPU video after its
++//     first group.  The pointer is now the member the counter belongs to, and the fast path also checks the pointer.
++//   - A failed allocation must leave no dangling pointer.  The old buffer was freed and the caller's pointer still referred to it, so a
++//     retry and the destructor each freed it a second time.
++//
++// Alloc and Release are injected so the invariant is checkable without a GPU: test_pin_buf.cpp drives it with a counting allocator.
++#pragma once
++
++#include <cstddef>
++#include <string>
++
++namespace strata_vit {
++
++// Grows *p so it holds at least n elements of elem bytes.  -> true when it does.  On failure *p is null and cap is unchanged, so neither
++// a retry nor the destructor can free the same buffer twice; alloc sets err when it returns false.
++template <class Alloc, class Release>
++bool pin_grow(void*& p, size_t& cap, size_t n, size_t elem, Alloc&& alloc, Release&& release, std::string& err) {
++    if (cap >= n && p != nullptr) return true;
++    if (p != nullptr) { release(p); p = nullptr; }
++    void* q = nullptr;
++    if (!alloc(q, n * elem, err)) return false;
++    p = q;
++    cap = n;
++    return true;
++}
++
++}  // namespace strata_vit
+\ No newline at end of file
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/test_pin_buf.cpp b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_pin_buf.cpp
+new file mode 100644
+index 0000000..2b04afa
+--- /dev/null
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/test_pin_buf.cpp
+@@ -0,0 +1,100 @@
++// test_pin_buf.cpp - the pinned buffer's growth invariant, checked without a GPU.
++//
++// vit_gpu.cu's encode_run asks for the same patch count on every frame group of a video, so the second group takes the
++// "already big enough" path.  That path has to hand back a usable pointer, and a failed allocation has to leave nothing behind
++// to free twice.  Both are checked here against the growth helper the GPU source uses.
++#include "pin_buf.h"
++
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <set>
++#include <string>
++
++using namespace strata_vit;
++
++namespace {
++
++// A host allocator that counts: every buffer it has handed out and not taken back, and how many of each call happened.
++struct Pool {
++    std::set<void*> live;
++    size_t alloc_calls = 0, release_calls = 0;
++    size_t fail_from = SIZE_MAX;                       // every allocation from this call number on fails
++
++    bool alloc(void*& q, size_t bytes, std::string& err) {
++        ++alloc_calls;
++        if (alloc_calls >= fail_from) { err = "pinned memory: allocation failed"; return false; }
++        q = std::malloc(bytes);
++        if (q == nullptr) { err = "pinned memory: the host is out of memory"; return false; }
++        live.insert(q);
++        return true;
++    }
++    void release(void* p) { ++release_calls; live.erase(p); std::free(p); }
++};
++
++// pin_grow with this pool behind it and float-sized elements, the way VitGpu calls it.
++template <class P>
++auto grower(P& pool) {
++    return [&pool](void*& p, size_t& cap, size_t n, std::string& err) {
++        return pin_grow(p, cap, n, sizeof(float),
++                        [&](void*& q, size_t bytes, std::string& e) { return pool.alloc(q, bytes, e); },
++                        [&](void* q) { pool.release(q); }, err);
++    };
++}
++
++}  // namespace
++
++int main() {
++    int fails = 0, checked = 0;
++    auto check = [&](const char* what, bool ok) {
++        ++checked;
++        if (!ok) { std::printf("FAIL %s\n", what); ++fails; }
++    };
++
++    {   // the fast path must hand back a usable pointer, not merely a satisfied counter
++        Pool pool;
++        auto grow = grower(pool);
++        void* p = nullptr; size_t cap = 0; std::string err;
++        check("the first grow allocates", grow(p, cap, 10, err) && p != nullptr && cap == 10 && err.empty());
++        void* first = p;
++        check("the second grow at the same size keeps the pointer usable", grow(p, cap, 10, err) && p == first);
++        check("the second grow at the same size allocates nothing", pool.alloc_calls == 1);
++        check("a smaller ask keeps the buffer", grow(p, cap, 4, err) && p == first && cap == 10);
++        // asserted on the accounting, not on the address: freeing the old buffer and asking for a new one can hand back
++        // the same address, so "the pointer changed" proves nothing here
++        check("a larger ask replaces the buffer once",
++              grow(p, cap, 20, err) && p != nullptr && cap == 20 && pool.alloc_calls == 2 && pool.release_calls == 1);
++        check("only the new buffer is live", pool.live.size() == 1 && pool.live.count(p) == 1);
++        pool.release(p);
++        check("teardown frees the held buffer once", pool.live.empty() && pool.release_calls == 2);
++    }
++
++    {   // a failed grow must leave no dangling pointer: neither a retry nor the destructor frees the same buffer twice
++        Pool pool;
++        auto grow = grower(pool);
++        void* p = nullptr; size_t cap = 0; std::string err;
++        check("the first grow allocates", grow(p, cap, 8, err) && p != nullptr);
++        pool.fail_from = 2;                            // the grow to 32 fails
++        check("a failed grow reports failure", !grow(p, cap, 32, err));
++        check("a failed grow leaves the pointer null and the counter unchanged", p == nullptr && cap == 8);
++        check("a failed grow names the cause", !err.empty());
++        check("a failed grow frees the old buffer exactly once", pool.release_calls == 1 && pool.live.empty());
++        pool.fail_from = SIZE_MAX;
++        check("a retry after a failure does not free twice", grow(p, cap, 32, err) && p != nullptr && pool.release_calls == 1);
++        pool.release(p);
++        check("teardown frees exactly once", pool.live.empty() && pool.release_calls == 2);
++    }
++
++    {   // a first grow that fails leaves nothing at all behind
++        Pool pool;
++        pool.fail_from = 1;
++        auto grow = grower(pool);
++        void* p = nullptr; size_t cap = 7; std::string err;
++        check("a failing first grow returns false", !grow(p, cap, 16, err));
++        check("a failing first grow leaves the pointer null and the counter alone", p == nullptr && cap == 7);
++        check("a failing first grow releases nothing", pool.release_calls == 0 && pool.live.empty());
++    }
++
++    std::printf("%d checks, %d failures\n", checked, fails);
++    return fails ? 1 : 0;
++}
+\ No newline at end of file
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
+index 3bc1632..687973e 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/vit_gpu.cu
+@@ -1,6 +1,7 @@
+ // tools/vision/own/vit_gpu.cu - see vit_gpu.h.  One source for CUDA and HIP (STRATA_VIT_HIP maps the few runtime / BLAS names).
+ #include "vit_gpu.h"
+ #include "vit_f16.h"
++#include "pin_buf.h"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -724,16 +725,18 @@ struct VitGpuImpl {
+         return true;
+     }
+     // A host-pinned float buffer of at least n floats, grown on demand and kept for the next encode (pinned memory
+-    // lets cudaMemcpyAsync use the DMA engine; the destructor frees it).
++    // lets cudaMemcpyAsync use the DMA engine; the destructor frees it).  p must be the member cap belongs to - a caller's
++    // temporary would let the fast path report success while handing back a buffer nobody holds.
+     bool pin_alloc(void*& p, size_t& cap, size_t n, std::string& err) {
+-        if (cap >= n) return true;
+-        if (p) (void) cudaFreeHost(p);
+-        void* q = nullptr;
+-        const cudaError_t e = cudaHostAlloc(&q, n * sizeof(float), cudaHostAllocDefault);
+-        if (e != cudaSuccess) { err = std::string("pinned memory: ") + cudaGetErrorString(e); (void) cudaGetLastError(); return false; }
+-        p = q;
+-        cap = n;
+-        return true;
++        return pin_grow(p, cap, n, sizeof(float),
++                        [&](void*& q, size_t bytes, std::string& e) {
++                            const cudaError_t s = cudaHostAlloc(&q, bytes, cudaHostAllocDefault);
++                            if (s == cudaSuccess) return true;
++                            e = std::string("pinned memory: ") + cudaGetErrorString(s);
++                            (void) cudaGetLastError();
++                            return false;
++                        },
++                        [](void* q) { (void) cudaFreeHost(q); }, err);
+     }
+     bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
+         const GgufTensorInfo* t = gg.tensor(name);
+@@ -1134,9 +1137,8 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
+     const int K = img2 ? 2 * K0 : K0;   // the pair GEMM's column count: the two temporal taps side by side
+     {   // the patch matrix [N][K], channel-major per patch (a frame group's features are [c][tap][ky][kx]), tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
+         const size_t pm_need = (size_t) N * K;
+-        void* pmv = nullptr;
+-        if (!m.pin_alloc(pmv, m.h_pin_pm_bytes, pm_need, err)) return false;
+-        float* pm = (float*) pmv;
++        if (!m.pin_alloc(m.h_pin_pm, m.h_pin_pm_bytes, pm_need, err)) return false;
++        float* pm = (float*) m.h_pin_pm;
+         const size_t plane = (size_t) img.w * img.h;
+         const size_t K1 = (size_t) P * P;
+         for (int t = 0; t < N; ++t) {
+@@ -1266,9 +1268,8 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
+     rows.resize((size_t) M * g.out_dim);
+     // The rows land in pinned memory and move back on the pinned stream; the sync before the assign keeps the result
+     // ordered, and the pinned buffer is reused by the next group.
+-    void* rowsv = nullptr;
+-    if (!m.pin_alloc(rowsv, m.h_pin_rows_bytes, rows.size(), err)) return false;
+-    float* rows_p = (float*) rowsv;
++    if (!m.pin_alloc(m.h_pin_rows, m.h_pin_rows_bytes, rows.size(), err)) return false;
++    float* rows_p = (float*) m.h_pin_rows;
+     if (m.pin_stream) {
+         if (cudaMemcpyAsync(rows_p, m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost, m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+         if (cudaStreamSynchronize(m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,304 @@
+From 1f946a2e97fed97196b04dc27b82e673d3cf843e Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Sat, 19 Dec 2026 22:32:59 +0800
+Subject: [PATCH] [Test] Native video: official fixtures for the pixel-bound
+ clamp and the sub-factor upscale
+
+The six committed fixtures were all 256x256 or 640x360: inside both pixel
+bounds, no rotation, nothing under the resize factor.  So the max_pixels
+downscale clamp and the sub-factor upscale in plan_video were exercised by
+nothing, and the generator that produced the fixtures could not run anywhere
+else.
+
+- golden.json: two more entries from the pinned official processor (Qwen4-35B-A3B
+  c93e56b8, transformers v5.27.1).  vid_big (2560x2560) lands at t_pix 26214400,
+  over the 25165824 bound, and the processor's own grid is [2,156,156] - target
+  2496, which is what the clamp gives.  vid_tiny (16x16) is under the factor 32
+  and comes back at grid [2,2,2], frame_seqlen 1: one token per frame group, the
+  smallest plan the processor will produce.  vid_big's input_ids are 12211 tokens
+  and would have added some 24k lines to a committed fixture for no extra
+  signal, so its sequence is committed as input_ids_length plus marker_counts,
+  with input_ids null and a note saying how to regenerate it; the plan fields the
+  C++ test reads are all present.
+- plan_fixture.txt: regenerated from golden.json.  strata-vision-own-video-test
+  goes from 78 checks to 102, still 0 failures.
+- gen_plan_fixture.py: rewritten.  It hardcoded an absolute path under /Users and
+  wrote plan_fixture.txt into the refs checkout rather than the repo, so neither
+  fixture could be reproduced from the repo.  It now takes no arguments and reads
+  and writes next to itself.
+
+The six existing entries are byte-identical: golden.json +177/-0,
+plan_fixture.txt +6/-0.
+
+Run: the generator reproduces the committed plan_fixture.txt exactly from
+golden.json alone, and strata-vision-own-video-test passes on it (102 checks,
+0 failures).
+---
+ .../vision/own/testdata/gen_plan_fixture.py   |  50 ++++-
+ .../tools/vision/own/testdata/golden.json     | 177 ++++++++++++++++++
+ .../vision/own/testdata/plan_fixture.txt      |   6 +
+ 3 files changed, 223 insertions(+), 10 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/gen_plan_fixture.py b/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/gen_plan_fixture.py
+index 5f402dc..3eaaed9 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/gen_plan_fixture.py
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/gen_plan_fixture.py
+@@ -1,11 +1,41 @@
++#!/usr/bin/env python3
++"""plan_fixture.txt from golden.json: both pin the native video plan to the official Qwen4 reference.
++
++golden.json is what the pinned official processor produced (refs/qwen4-official/gen_golden.py, at HF
++Qwen/Qwen4-35B-A3B c93e56b8 and transformers v5.27.1); this script only reshapes it into the three lines per
++video that test_video_prep.cpp reads.  It reads and writes next to itself and takes no arguments, so it runs on
++any machine that has the two files - the refs checkout it was generated from is not needed and never hardcoded.
++
++    python3 testdata/gen_plan_fixture.py
++
++A fixture's provenance (the source video's absolute path and sha256) stays in golden.json, where the C++ test does
++not read it; this file carries only the numbers plan_video must reproduce.
++"""
+ import json
+-d = json.load(open('/Users/a1111/Documents/deepseek-harness/default-workspace/refs/qwen4-official/golden/golden.json'))
+-out = []
+-for k, v in d.items():
+-    p = v['probe']
+-    g = v['video_grid_thw']
+-    out.append(' '.join([k, str(p['n']), repr(p['fps']), str(p['w']), str(p['h']), str(v['num_frames_sampled']), str(g[0]), str(g[1]), str(g[2]), str(v['frame_seqlen'])]))
+-    out.append('IDX ' + ' '.join(map(str, v['sampled_indices'])))
+-    out.append('TS ' + ' '.join(repr(t) for t in v['timestamps']))
+-open('/Users/a1111/Documents/deepseek-harness/default-workspace/refs/qwen4-official/golden/plan_fixture.txt', 'w').write('\n'.join(out) + '\n')
+-print('written')
+\ No newline at end of file
++from pathlib import Path
++
++HERE = Path(__file__).resolve().parent
++
++
++def fixture_lines(golden):
++    out = []
++    for name, v in golden.items():
++        p, g = v["probe"], v["video_grid_thw"]
++        # name total fps w h nf grid_t grid_h grid_w frame_seqlen
++        out.append(" ".join([name, str(p["n"]), repr(float(p["fps"])), str(p["w"]), str(p["h"]),
++                             str(v["num_frames_sampled"]), str(g[0]), str(g[1]), str(g[2]),
++                             str(v["frame_seqlen"])]))
++        out.append("IDX " + " ".join(str(int(i)) for i in v["sampled_indices"]))
++        # float(): a numpy timestamp reprs as np.float64(...), which std::atof reads as 0
++        out.append("TS " + " ".join(repr(float(t)) for t in v["timestamps"]))
++    return out
++
++
++def main():
++    golden = json.loads((HERE / "golden.json").read_text())
++    (HERE / "plan_fixture.txt").write_text("\n".join(fixture_lines(golden)) + "\n")
++    print(f"plan_fixture.txt: {len(golden)} videos, {len(fixture_lines(golden))} lines")
++
++
++if __name__ == "__main__":
++    main()
+\ No newline at end of file
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/golden.json b/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/golden.json
+index 9f100cc..f709d39 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/golden.json
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/golden.json
+@@ -3784,5 +3784,182 @@
+    0,
+    0
+   ]
++ },
++ "vid_big": {
++  "file": "/Users/a1111/Documents/deepseek-harness/default-workspace/refs/qwen4-official/videos/vid_big.mp4",
++  "sha256": "7e64f1d7131409c0fa5563e71a7ae611c9853d0859fdf5452b9f06c9769f9d09",
++  "probe": {
++   "duration": 1.0,
++   "w": 2560,
++   "h": 2560,
++   "fps": 8.0,
++   "n": 8
++  },
++  "sampled_indices": [
++   0,
++   2,
++   5,
++   7
++  ],
++  "video_grid_thw": [
++   2,
++   156,
++   156
++  ],
++  "num_frames_sampled": 4,
++  "frame_seqlen": 6084,
++  "video_tokens_total": 12168,
++  "timestamps": [
++   0.125,
++   0.75
++  ],
++  "pixel_values_shape": [
++   48672,
++   1536
++  ],
++  "pixel_values_sum": -282028.75,
++  "input_ids": null,
++  "mm_token_type_ids": null,
++  "input_ids_length": 12211,
++  "marker_counts": {
++   "vision_start": 3,
++   "vision_end": 3,
++   "video_pad": 12168
++  },
++  "input_ids_note": "the official token sequence is 12211 tokens (frame_seqlen 6084 x 2 frame groups plus the prompt); omitted for size, its marker_counts and input_ids_length carry what the structure test needs.  Regenerate with refs/qwen4-official/gen_golden.py."
++ },
++ "vid_tiny": {
++  "file": "/Users/a1111/Documents/deepseek-harness/default-workspace/refs/qwen4-official/videos/vid_tiny.mp4",
++  "sha256": "67eed3a720b9288706bcf3ce32ca0b0de3ad7b1ed40ba0073136292feeb002e8",
++  "probe": {
++   "duration": 1.0,
++   "w": 16,
++   "h": 16,
++   "fps": 8.0,
++   "n": 8
++  },
++  "sampled_indices": [
++   0,
++   2,
++   5,
++   7
++  ],
++  "video_grid_thw": [
++   2,
++   2,
++   2
++  ],
++  "num_frames_sampled": 4,
++  "frame_seqlen": 1,
++  "video_tokens_total": 2,
++  "timestamps": [
++   0.125,
++   0.75
++  ],
++  "pixel_values_shape": [
++   8,
++   1536
++  ],
++  "pixel_values_sum": -36.988037109375,
++  "input_ids": [
++   248045,
++   8678,
++   198,
++   24342,
++   286,
++   4879,
++   369,
++   716,
++   310,
++   1496,
++   13,
++   248046,
++   198,
++   248045,
++   846,
++   198,
++   248053,
++   27,
++   15,
++   13,
++   16,
++   6283,
++   29,
++   248053,
++   248057,
++   248054,
++   27,
++   15,
++   13,
++   23,
++   6283,
++   29,
++   248053,
++   248057,
++   248054,
++   248054,
++   3710,
++   8311,
++   30,
++   248046,
++   198,
++   248045,
++   74455,
++   198,
++   248068
++  ],
++  "mm_token_type_ids": [
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   2,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   2,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0,
++   0
++  ],
++  "input_ids_length": 45,
++  "marker_counts": {
++   "vision_start": 3,
++   "vision_end": 3,
++   "video_pad": 2
++  }
+  }
+ }
+\ No newline at end of file
+diff --git a/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/plan_fixture.txt b/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/plan_fixture.txt
+index a644521..7a782d1 100644
+--- a/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/plan_fixture.txt
++++ b/upstream/strata-v0.2.29/terminal/tools/vision/own/testdata/plan_fixture.txt
+@@ -16,3 +16,9 @@ TS 0.3333333333333333 1.6333333333333333
+ vid_640x360 28 25.0 640 360 4 2 22 40 220
+ IDX 0 9 18 27
+ TS 0.18 0.9
++vid_big 8 8.0 2560 2560 4 2 156 156 6084
++IDX 0 2 5 7
++TS 0.125 0.75
++vid_tiny 8 8.0 16 16 4 2 2 2 1
++IDX 0 2 5 7
++TS 0.125 0.75
+-- 
+2.54.0 (Apple Git-157)
+
