@@ -1,0 +1,84 @@
+From 6e94a2151eac3fa3ef22b9286d60f1644482c6da Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Sat, 19 Dec 2026 10:48:06 +0800
+Subject: [PATCH 33/33] perf(sm86): v011 opt-in kv/pcie/ple overrides,
+ fetch_blocks, and loose_gap
+
+---
+ .../engine/src/kernels/cuda/verify_kernels.cu |  7 +++-
+ .../engine/src/program/generate.cpp           | 34 +++++++++++++++++++
+ 2 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/verify_kernels.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/verify_kernels.cu
+index d2cc0a3..2ccdc9b 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/verify_kernels.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/verify_kernels.cu
+@@ -1283,7 +1283,12 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst,
+                  const unsigned long long* dst2) {
+     if (cap <= 0) return;
+     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
+-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
++    static const int blocks = [] {
++        const char* v = std::getenv("STRATA_FETCH_BLOCKS");
++        const int x = (v && v[0] != '\0') ? std::atoi(v) : 48 * 8;
++        return x > 0 ? x : 48 * 8;
++    }();
++    fetch_blobs_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+     check("fetch_blobs");
+ }
+ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
+diff --git a/upstream/strata-v0.2.29/engine/src/program/generate.cpp b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+index 4952064..c69f0b9 100644
+--- a/upstream/strata-v0.2.29/engine/src/program/generate.cpp
++++ b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+@@ -4549,6 +4549,17 @@ int main(int argc, char** argv) {
+         const int x = std::atoi(v);
+         if (x >= 0) { o.vram_reserve_mib = x; o.vram_reserve_given = true; }
+     }
++    if (const char* v = std::getenv("STRATA_KV_MODE"); v && v[0] != '\0') {
++        o.kv = v;
++        o.kv_given = true;
++    }
++    if (const char* v = std::getenv("STRATA_PCIE_MODE"); v && v[0] != '\0') {
++        o.pcie_mode = v;
++    }
++    if (const char* v = std::getenv("STRATA_PLE_IO"); v && v[0] != '\0') {
++        o.ple_io = v;
++        o.ple_io_explicit = true;
++    }
+     struct Rdna23UserEnv {
+         bool attn_lanecell = false;
+         bool verify_device_plan = false;
+@@ -24724,6 +24735,29 @@ int main(int argc, char** argv) {
+                 }
+                 int a = merged ? T - 1 : 0;   // a merged window commits every row, as the prompt windows do
+                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
++                // v011 opt-in relaxed speculative verification (default 0.0 = exact greedy):
++                // accept a mismatched draft token when logit(argmax) - logit(draft) <= STRATA_LOOSE_GAP.
++                static const float loose_gap = [] {
++                    const char* v = std::getenv("STRATA_LOOSE_GAP");
++                    return (v && v[0] != '\0') ? std::max(0.0f, (float) std::atof(v)) : 0.0f;
++                }();
++                if (loose_gap > 0.0f && !merged && !first_window && a < T - 1 && fol == nullptr && hist_n == 0) {
++                    static std::vector<float> loose_row;
++                    if ((int) loose_row.size() != ver.vocab()) loose_row.resize((size_t) ver.vocab());
++                    while (a < T - 1) {
++                        const int32_t target_tok = outv[(size_t) a];
++                        const int32_t draft_tok = window[(size_t) a + 1];
++                        if (draft_tok == target_tok) { ++a; continue; }
++                        if (draft_tok < 0 || draft_tok >= ver.vocab() || target_tok < 0 || target_tok >= ver.vocab()) break;
++                        if (!ver.copy_logits(a, loose_row.data())) break;
++                        if (loose_row[(size_t) target_tok] - loose_row[(size_t) draft_tok] <= loose_gap) {
++                            outv[(size_t) a] = draft_tok;
++                            ++a;
++                            continue;
++                        }
++                        break;
++                    }
++                }
+                 if (fol != nullptr && fol_lp != nullptr) {   // rows 0..a have valid logits (their inputs are the accepted tokens)
+                     std::vector<int32_t> fol_tg((size_t) a + 1, -1);
+                     for (int i = 0; i <= a; ++i) {
+-- 
+2.54.0 (Apple Git-157)
+
