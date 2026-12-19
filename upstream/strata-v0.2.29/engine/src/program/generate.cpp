@@ -16371,6 +16371,10 @@ int main(int argc, char** argv) {
         }
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
+        struct Churn {
+            int epoch = 0, unique = 0, loads = 0, reloaded = 0, quick = 0, medium = 0;
+            std::vector<int> last, seen;
+        } churn;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
@@ -16438,6 +16442,21 @@ int main(int argc, char** argv) {
                 return {&xcache, adapt_stream, -1};
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
+            if (!churn.last.empty()) {
+                ++churn.epoch;
+                for (const auto& s : swaps) {
+                    const auto base = s.layer * g.n_expert;
+                    const int last = churn.last[base + s.in];
+                    ++churn.loads;
+                    if (!churn.seen[base + s.in]++) ++churn.unique;
+                    if (last) {
+                        ++churn.reloaded;
+                        churn.quick += churn.epoch - last <= 2;
+                        churn.medium += churn.epoch - last <= 8;
+                    }
+                    churn.last[base + s.out] = churn.epoch;
+                }
+            }
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
@@ -23437,6 +23456,11 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_DECODE_AUDIT");
                 return v && v[0] == '1' && !v[1];
             }();
+            if (audit_on) {
+                churn = {};
+                churn.last.resize(g.n_layers * g.n_expert);
+                churn.seen.resize(churn.last.size());
+            }
             strata::spec::DecodeAudit audit;
             if (audit_on) audit.ids.reserve(strata::spec::DecodeAudit::limit);
             const int64_t decode_hits0 = drive.d.cache_hits;
@@ -25104,6 +25128,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (audit_on && dec_windows > 0) {
+                std::fprintf(stderr, "churn epoch=%d unique=%d loads=%d reloaded=%d quick=%d medium=%d\n",
+                             churn.epoch, churn.unique, churn.loads, churn.reloaded, churn.quick, churn.medium);
                 std::fprintf(stderr, "strata decode audit: tokens=%zu repeated16=%zu bypass=%lld",
                              audit.ids.size(), audit.duplicates(), (long long) audit.bypass);
                 for (int i = 0; i < 8; ++i) {
