@@ -1,0 +1,341 @@
+From 318f1d89115e72440825ce5c8d1571c15b55ef16 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Sat, 19 Dec 2026 22:26:59 +0800
+Subject: [PATCH] [Engine] Native video: the prompt keeps the template's outer
+ marker pair, and the server stops guessing the plan
+
+The prompt fix:
+
+- server.py: the video branch of prepare() consumed the template's whole
+  (vision_start, video_pad, vision_end) triple and emitted only the per-group
+  runs, so a video of n frame groups carried n vision_start and n vision_end.
+  The official processor does not: processing_qwen4.py's _expand_pad_ids replaces
+  each single <|video_pad|> id and passes every other token through, and
+  chat_template.jinja writes the triple, so the official prompt carries n+1 of
+  each.  Every fixture in testdata/golden.json already agrees - 3/3 for two
+  groups, 5/5 for four - and the image branch of the same loop has always
+  replaced only the pad run and left its markers alone.  This reverses 9d980ee's
+  "no outer marker pair is left behind", which the golden data contradicts.
+  Nothing crashed and nothing was truncated: the model saw a prompt shape its
+  training did not have, which reads as worse video comprehension and is only
+  visible by running real video.
+- server.py: the context projection now counts through the builder that emits the
+  groups (Service._video_group_tokens).  It had been adding 3+frame_seqlen+1 per
+  group against an expansion of 1+frame_seqlen+1, so with its -3 correction it
+  over-estimated by exactly 2 per group - about 768 tokens at max_frames - and
+  could refuse a video that fits.
+- test_video_input.py: the marker assertions pinned the wrong shape (count==2 for
+  two groups) and asserted the outer <|vision_start|> away.
+- test_video_golden.py: new.  Reads testdata/golden.json, so the official
+  processor's own output is the authority for the marker structure rather than a
+  prior review's reasoning.
+
+The plan and cache fixes, from the same review:
+
+- server.py: plan_video() discarded the reader's own frame_seqlen (PLANOK's fifth
+  field) and recomputed grid_h*grid_w//4.  That is (grid_h*grid_w)/merge^2 with
+  merge hardcoded to 2; the tower owns merge, and a checkpoint with another
+  merge_size would leave the C++ and the server silently disagreeing about every
+  token count.  encode_video() now takes the plan's value the same way.
+- server.py: the video cache's byte budget only ever grew.  _ensure_dir() cleared
+  the cache without resetting vcache_bytes and _trim_cache()'s count-based
+  eviction popped entries without decrementing it, while the byte-cap eviction
+  did it correctly.  Both now go through one _vcache_drop(), so the counter
+  cannot drift from what is on disk and evict videos that are still live.
+---
+ .../strata-v0.2.29/terminal/serve/server.py   |  68 ++++++----
+ .../terminal/serve/test_video_golden.py       | 119 ++++++++++++++++++
+ .../terminal/serve/test_video_input.py        |  10 +-
+ 3 files changed, 170 insertions(+), 27 deletions(-)
+ create mode 100644 upstream/strata-v0.2.29/terminal/serve/test_video_golden.py
+
+diff --git a/upstream/strata-v0.2.29/terminal/serve/server.py b/upstream/strata-v0.2.29/terminal/serve/server.py
+index 36f8450..c3ebc65 100644
+--- a/upstream/strata-v0.2.29/terminal/serve/server.py
++++ b/upstream/strata-v0.2.29/terminal/serve/server.py
+@@ -3445,6 +3445,7 @@ class Vision:
+             vcache = self.__dict__.get("vcache")       # an instance built without __init__ (the tests') has no video cache
+             if vcache is not None:
+                 vcache.clear()
++                self.vcache_bytes = 0                  # the files are gone, so is the budget they were charged against
+             return True
+         return False
+ 
+@@ -3784,17 +3785,29 @@ class Vision:
+         im.save(out, format="PNG")
+         return out.getvalue()
+ 
++
++    def _vcache_drop(self, key):
++        """Drop one video: its record, its timestamp sidecar, and its share of the byte budget.  Every eviction goes
++        through here, so the counter cannot drift away from what is on disk and evict videos that are still live."""
++        vcache = self.__dict__.get("vcache")
++        if vcache is None or key not in vcache:
++            return
++        vout, _, _, _, _ = vcache.pop(key)
++        try:
++            self.vcache_bytes -= vout.stat().st_size
++        except OSError:
++            pass
++        vout.unlink(missing_ok=True)
++        Path(str(vout) + ".meta").unlink(missing_ok=True)
++
+     def _trim_cache(self):
+         """The caller holds self.lock; keep at most 64 images once no batch still needs their paths."""
+         while len(self.cache) > 64:
+             old = next(iter(self.cache))
+             self.cache.pop(old)[0].unlink(missing_ok=True)
+         vcache = self.__dict__.get("vcache")             # an instance built without __init__ (the tests') has no video cache
+-        while vcache is not None and len(vcache) > 16:                          # videos are far bigger than pictures: fewer, and their .meta sidecars go too
+-            old = next(iter(vcache))
+-            vout, _, _, _, _ = vcache.pop(old)
+-            vout.unlink(missing_ok=True)
+-            Path(str(vout) + ".meta").unlink(missing_ok=True)
++        while vcache is not None and len(vcache) > 16:                          # videos are far bigger than pictures: fewer
++            self._vcache_drop(next(iter(vcache)))
+ 
+ 
+     @contextlib.contextmanager
+@@ -3850,7 +3863,8 @@ class Vision:
+             grid_t = int(words[2])
+             timestamps = [float(x) for x in words[8].split(",")] if len(words) > 8 else []
+             return {"nf_padded": int(words[1]), "grid_t": grid_t, "grid_h": int(words[3]), "grid_w": int(words[4]),
+-                    "frame_seqlen": int(words[3]) * int(words[4]) // 4, "src_fps": float(words[6]),
++                    "frame_seqlen": int(words[5]),          # the reader's own: (grid_h * grid_w) / merge^2, and
++                    "src_fps": float(words[6]),              # merge is the tower's, not a constant to assume here
+                     "sample_fps": float(words[7]), "n_groups": grid_t, "timestamps": timestamps}
+ 
+     def encode_video_all(self, sources: list, cancel=None, plans=None) -> list[tuple[Path, int, int, list[float], str]]:
+@@ -3921,7 +3935,10 @@ class Vision:
+             timestamps = [float(x) for x in meta[1:]]
+             if len(timestamps) != n_groups:
+                 raise ValueError("the video reader's plan sidecar and its OK line disagree")
+-            self.vcache[key] = (out, n_groups, grid_h * grid_w // 4, timestamps, key)
++            # the reader's own frame_seqlen: it is (grid_h * grid_w) / merge^2, and merge is the tower's, not a
++            # constant this file gets to assume.  The fallback keeps that assumption for a caller that planned nothing.
++            fsl = plan["frame_seqlen"] if plan is not None else grid_h * grid_w // 4
++            self.vcache[key] = (out, n_groups, fsl, timestamps, key)
+             self.vcache_bytes = getattr(self, "vcache_bytes", 0) + out.stat().st_size
+             if not self.cache_batches:
+                 held = {str(p) for p in keep} | {str(out)}
+@@ -3929,13 +3946,7 @@ class Vision:
+                     if len(self.vcache) <= 16 and self.vcache_bytes <= VIDEO_CACHE_MAX_BYTES:
+                         break
+                     if str(self.vcache[old][0]) not in held:
+-                        vout, _, _, _, _ = self.vcache.pop(old)
+-                        try:
+-                            self.vcache_bytes -= vout.stat().st_size
+-                        except OSError:
+-                            pass
+-                        vout.unlink(missing_ok=True)
+-                        Path(str(vout) + ".meta").unlink(missing_ok=True)
++                        self._vcache_drop(old)
+             return self.vcache[key]
+ 
+ 
+@@ -6246,6 +6257,16 @@ class Service:
+             self.prompts.forget(ids)
+ 
+ 
++    def _video_group_tokens(self, tstamp, frame_seqlen, start, vpad_id, vend_id):
++        """One frame group's replacement for the template's <|video_pad|>: the timestamp, then this group's
++        <|vision_start|> / <|video_pad|> run / <|vision_end|>.  The template's own outer pair stays where it was:
++        the official _expand_pad_ids replaces each single pad id and passes every other token through, and the image
++        branch of prepare() likewise replaces only the pad run.  prepare() counts the projected prompt through this
++        same builder, so the budget check cannot drift from what is emitted."""
++        return (self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)
++                + [start] + [vpad_id] * frame_seqlen + [vend_id])
++
++
+     def prepare(self, messages, tools, kwargs, max_new=None, force=None, req=None, cancel=None):
+         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
+         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
+@@ -6395,10 +6416,10 @@ class Service:
+                         plans = [self.vision.plan_video(src) for src in videos]
+                         projected = len(ids)
+                         for pl in plans:
+-                            run = 0
++                            projected -= 1              # the template's <|video_pad|> is replaced by the groups below
+                             for tstamp in pl["timestamps"]:
+-                                run += len(self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)) + 3 + pl["frame_seqlen"] + 1
+-                            projected += run - 3        # the template already wrote one timestamp-less triple
++                                projected += len(self._video_group_tokens(tstamp, pl["frame_seqlen"],
++                                                                          start, vpad_id, vend_id))
+                         ctx0 = self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                         if ctx0 > 0 and projected > ctx0 - CTX_SLACK:
+                             self.forget_prompt(encoded_ids)
+@@ -6420,17 +6441,18 @@ class Service:
+                 j = 0
+                 while j < len(ids):
+                     t = ids[j]
+-                    if t == start and j + 2 < len(ids) and ids[j + 1] == vpad_id and ids[j + 2] == vend_id:
+-                        # one native frame-group triple (start, video_pad, end) as the template wrote it: the group's
+-                        # timestamped runs replace the whole triple, so no marker of the template is left behind
++                    if t == vpad_id and j > 0 and ids[j - 1] == start:
++                        # the template's <|video_pad|> for a video, right after <|vision_start|>: it becomes one
++                        # timestamped run per native frame group.  The pair around it stays where it was - the
++                        # official processor replaces each single pad id and passes every other token through, and
++                        # the image branch below likewise replaces only the pad run.
+                         if kv == len(video_encoded):
+                             raise ValueError("the prompt and its videos do not match")
+                         _vout, n_groups, fsl, timestamps, _vkey = video_encoded[kv]
+                         for tstamp in timestamps:
+-                            out += self.tok.encode(f"<{tstamp:.1f} seconds>", parse_special=False)
+-                            out += [start] + [vpad_id] * fsl + [vend_id]
++                            out += self._video_group_tokens(tstamp, fsl, start, vpad_id, vend_id)
+                         kv += 1
+-                        j += 3
++                        j += 1
+                         continue
+                     if t == pad and j > 0 and ids[j - 1] == start:
+                         # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
+diff --git a/upstream/strata-v0.2.29/terminal/serve/test_video_golden.py b/upstream/strata-v0.2.29/terminal/serve/test_video_golden.py
+new file mode 100644
+index 0000000..2a0a7ae
+--- /dev/null
++++ b/upstream/strata-v0.2.29/terminal/serve/test_video_golden.py
+@@ -0,0 +1,119 @@
++"""The video prompt's marker structure, pinned to the official processor's own output.
++
++`terminal/tools/vision/own/testdata/golden.json` is what the pinned official reference produced (refs/qwen4-official:
++HF Qwen/Qwen4-35B-A3B at c93e56b8 with transformers v5.27.1's Qwen3VLVideoProcessor).  Its token sequence carries the
++contract `prepare()` has to meet, and nothing read it before:
++
++    processing_qwen4.py's _expand_pad_ids replaces *each single* <|video_pad|> id and passes every other token
++    through, while chat_template.jinja writes the whole <|vision_start|><|video_pad|><|vision_end|> triple.  So a
++    video of n frame groups ends up with n+1 vision_start and n+1 vision_end - the template's own outer pair, kept -
++    and n * frame_seqlen video_pad tokens.
++
++Both halves are checked here: that the fixture still carries that structure, and that prepare() emits it for every
++fixture's own group count and frame_seqlen.  Counts rather than ids, because the tests' ByteTokenizer numbers its
++specials from 256 and only the shape is comparable across the two tokenizers.
++"""
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from serve.frontend import ChatTemplate
++from serve.server import ByteTokenizer, Service
++from serve.test_video_input import ROOT, VideoVision, sve_records
++from serve.test_vram import VramEngine
++
++GOLDEN = ROOT / "tools" / "vision" / "own" / "testdata" / "golden.json"
++OFFICIAL_VISION_START, OFFICIAL_VISION_END, OFFICIAL_VIDEO_PAD = 248053, 248054, 248057
++
++
++def fixture():
++    return json.loads(GOLDEN.read_text())
++
++
++class TheOfficialFixtureCarriesTheStructure(unittest.TestCase):
++    """The fixture is the ground truth; if its own counts stop matching n+1, the reference moved and the contract moved."""
++
++    def setUp(self):
++        self.golden = fixture()
++
++    def test_every_fixture_has_one_more_marker_pair_than_frame_groups(self):
++        self.assertTrue(self.golden, "the golden fixture is empty")
++        for name, e in self.golden.items():
++            groups, fsl = e["video_grid_thw"][0], e["frame_seqlen"]
++            if e.get("input_ids") is None:
++                # vid_big: 12211 official tokens, committed as counts only (see its input_ids_note)
++                counts = e["marker_counts"]
++                self.assertEqual(counts["vision_start"], groups + 1, name)
++                self.assertEqual(counts["vision_end"], groups + 1, name)
++                self.assertEqual(counts["video_pad"], groups * fsl, name)
++                continue
++            ids = e["input_ids"]
++            self.assertEqual(ids.count(OFFICIAL_VISION_START), groups + 1,
++                             f"{name}: the official prompt kept the template's outer pair")
++            self.assertEqual(ids.count(OFFICIAL_VISION_END), groups + 1, name)
++            self.assertEqual(ids.count(OFFICIAL_VIDEO_PAD), groups * fsl, name)
++            self.assertEqual(len(e["timestamps"]), groups, f"{name}: one timestamp per frame group")
++
++
++class PrepareEmitsTheOfficialStructure(unittest.TestCase):
++    """prepare(), driven by each fixture's own plan numbers, must produce that fixture's marker counts."""
++
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        self.d = Path(self.tmp.name)
++
++    def build(self, entry):
++        groups, fsl = entry["video_grid_thw"][0], entry["frame_seqlen"]
++        stamps = [float(t) for t in entry["timestamps"]]
++
++        class FixtureVision(VideoVision):
++            """VideoVision reporting one fixture's plan and encoding, so the official numbers drive prepare()."""
++
++            def plan_video(self, source):
++                self.plans.append(source)
++                return {"nf_padded": groups * 2, "grid_t": groups, "grid_h": 16, "grid_w": 16,
++                        "frame_seqlen": fsl, "src_fps": 30.0, "sample_fps": 2.0, "n_groups": groups,
++                        "timestamps": stamps}
++
++            def encode_video_all(self, sources, cancel=None, plans=None):
++                out = []
++                for i, s in enumerate(sources):
++                    p = self.dir / f"vid{i}.vidsve"
++                    p.write_bytes(sve_records(groups, fsl, 8))
++                    out.append((p, groups, fsl, stamps, f"vkey{i}"))
++                    self.encoded_videos.append(s)
++                return out
++
++        tok = ByteTokenizer()
++        engine = VramEngine(tok)
++        engine.loaded = True
++        engine.max_context = 1 << 20                 # the budget is not what this test is about
++        vision = FixtureVision(self.d)
++        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vision)
++        svc.free_vram_mib = lambda: None
++        self.addCleanup(getattr(svc, "close", lambda: None))
++        ids, _t, _m = svc.prepare([{"role": "user", "content": [
++            {"type": "text", "text": "what happens"}, {"type": "video", "source": "clip.mp4"}]}], None, {}, max_new=8)
++        return ids, tok
++
++    def test_prepare_matches_every_fixture(self):
++        start, ipad, vpad, vend = (ByteTokenizer().encode(s, parse_special=True)[0] for s in
++                                   ("<|vision_start|>", "<|image_pad|>", "<|video_pad|>", "<|vision_end|>"))
++        checked = 0
++        for name, e in fixture().items():
++            ids, _tok = self.build(e)
++            groups, fsl = e["video_grid_thw"][0], e["frame_seqlen"]
++            with self.subTest(fixture=name):
++                self.assertEqual(ids.count(start), groups + 1,
++                                 f"{name}: the template's outer <|vision_start|> must survive the expansion")
++                self.assertEqual(ids.count(vend), groups + 1, f"{name}: ditto <|vision_end|>")
++                self.assertEqual(ids.count(vpad), groups * fsl, f"{name}: one run of frame_seqlen per group")
++                self.assertNotIn(ipad, ids, f"{name}: a video prompt carries no image pad")
++            checked += 1
++        self.assertEqual(checked, len(fixture()))
++
++
++if __name__ == "__main__":
++    unittest.main()
+\ No newline at end of file
+diff --git a/upstream/strata-v0.2.29/terminal/serve/test_video_input.py b/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
+index f6c59e2..c13e696 100644
+--- a/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
++++ b/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
+@@ -129,10 +129,12 @@ class VideoPrompt(unittest.TestCase):
+         self.assertEqual(ids[at0:at0 + len(first)], first)
+         at1 = runs[1][0] - 1 - len(second)
+         self.assertEqual(ids[at1:at1 + len(second)], second)
+-        # the outer boundaries of the video's expansion: the template's own markers were consumed, not left behind
+-        self.assertEqual(ids.count(start), 2)                    # exactly the two frame groups' vision_start
+-        self.assertEqual(ids.count(vend), 2)                     # exactly the two frame groups' vision_end
+-        self.assertNotEqual(ids[at0 - 1], start)                 # no stray marker before the first timestamp
++        # the outer boundaries of the video's expansion: the template's own pair stays around the groups.  The
++        # official processor replaces each single <|video_pad|> id and passes every other token through, so a video of
++        # n frame groups carries n+1 of each marker - see test_video_golden.py, which checks that against golden.json.
++        self.assertEqual(ids.count(start), 3)                    # the template's outer one, plus the two groups'
++        self.assertEqual(ids.count(vend), 3)                     # ditto for vision_end
++        self.assertEqual(ids[at0 - 1], start)                    # the outer vision_start sits just before the first timestamp
+         self.assertGreater(ids.index(vend, runs[1][0]), runs[1][0])   # the last group's vision_end follows its run
+         self.assertEqual(self.vision.plans, ["clip.mp4"])           # planned before any encoding
+         self.assertEqual(self.vision.encoded_videos, ["clip.mp4"])
+-- 
+2.54.0 (Apple Git-157)
+

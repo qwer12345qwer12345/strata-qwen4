@@ -448,3 +448,25 @@ The Compact, Balanced and Ultra builds (strata-q4-lite, HIP, engine 0.1.76 or ne
 EXACT gives the same greedy answers and golden top-1 / KL inside the band as the engine without it. Measured on the Strix Halo against the released 0.1.75.1 engine (Compact, Balanced, Ultra, 3 interleaved pairs): decode +15 to +16 %, MTP (`--spec 2`) +19 to +21 %, prompt +9 to +11 %, answers and logits byte-identical, 11 GB less RAM at the start. `--spec 4` to `8` is new with the switch and its MTP output is not guaranteed identical to plain decode. The FAST form (lossy parts: prompt x2) stays an opt-in: `STRATA_HALO_Q4=1` without `STRATA_HALO_Q4_EXACT`.
 
 Turning it off: put `STRATA_HALO_Q4=0` (Strix Halo) or `STRATA_RDNA23=0` (RX 7900) in the run config's `env` section or in the environment of the Control. A value of your own for either name of a pair, whatever it is, is kept and the Control adds nothing to that pair. The GGUF builds (Unsloth UD, GSQ-RCO) get no default.
+
+## 16. Native video input (the `strata` GGUF engine + the own-tower reader)
+
+Qwen4-35B-A3B reads video natively: the processor samples the stream at 2 fps (`Qwen3VLVideoProcessor` defaults: `fps=2`, `min_frames=4`, `max_frames=768`), pairs the sampled frames into temporal groups of two (`temporal_patch_size=2`), resizes every frame to a multiple of 32 px (`patch_size=16`, `merge_size=2`), and the vision tower encodes each group with the two temporal patch taps kept apart: `Y = W0 x X0 + W1 x X1 + b` (the GGUF's `v.patch_embd.weight` and `v.patch_embd.weight.1`).  The picture path folds the two taps into one weight and stays as it was.
+
+Build the reader with FFmpeg (the video decode; the plan maths needs no FFmpeg):
+
+```sh
+cmake -S terminal/tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+      -DSTRATA_PORTABLE=OFF -DSTRATA_VIT_OWN_FFMPEG=ON
+cmake --build build-vision --target strata-vision -j 8
+```
+
+The run config's `vision` section is unchanged (section 10); a reader built with FFmpeg answers `READY <out_dim> own vid`, and the server then advertises `video` in the model card's `input_modalities` and accepts `video` / `video_url` content parts.  A reader without FFmpeg refuses video requests with an explicit error instead of degrading them to pictures.
+
+How one request runs:
+
+- the server asks the reader for the plan first (`PLAN <video>`): sampled frame indices (linspace, half-to-even rounding), the resize target, `video_grid_thw`, one timestamp per frame group (`(t[2k] + t[2k+1]) / 2`, the processor's default `timestamp_anchor`), and the token total.  The context-budget check happens before any encoding.
+- `VID <video> <out>` streams the video: a producer thread decodes, rotates, resizes (bicubic) and normalises; the encoder consumes frame groups through a bounded queue of two groups, so RAM holds a few groups, not the whole video, and CPU prep overlaps GPU encode.  One session per request: the weights load once and the work buffers are reused across groups.
+- the engine gets one SVE1 record per frame group (in group order), and the prompt is built per the official `replace_video_token()`: per group `<t seconds>` + `<|vision_start|>` + `<|video_pad|>` x frame-group tokens + `<|vision_end|>`.  M-RoPE treats each group as a `T=1` spatial grid at the current position; PLE keeps the original token ids.
+
+Verified on macOS (static analysis and CPU tests): the planning maths matches the pinned official references (transformers v5.27.1 `Qwen3VLVideoProcessor`, `processing_qwen4.py` at revision `c93e56b88723044caa5fb44d752795e41f7a0cc8`) on six synthetic videos - 78 checks, 0 failures (`strata-vision-own-video-test`); the pair encoding matches the float32 reference tower - `pair(A,A)` equals the folded static path to 1.2e-07, `pair(A,B)` differs from `pair(B,A)` as the temporal weights require, tap-swap towers agree to 8.9e-08 (`strata-vision-own-video-pair-test`).  Not yet run: the FFmpeg build, the GPU encode, and the end-to-end request on the target Linux box (RTX 3080 12 GB).

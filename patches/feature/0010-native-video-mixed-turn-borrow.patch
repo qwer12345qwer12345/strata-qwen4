@@ -1,0 +1,63 @@
+From 3142fc932b3a0141fd8ac368b5e49e64a9e67d2d Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Tue, 15 Dec 2026 20:59:53 +0800
+Subject: [PATCH] [Engine] Native video: a mixed picture-and-video turn borrows
+ the VRAM for its pictures too
+
+---
+ .../strata-v0.2.29/terminal/serve/server.py   |  5 ++++-
+ .../terminal/serve/test_video_input.py        | 22 +++++++++++++++++++
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/upstream/strata-v0.2.29/terminal/serve/server.py b/upstream/strata-v0.2.29/terminal/serve/server.py
+index 9cb6c81..36f8450 100644
+--- a/upstream/strata-v0.2.29/terminal/serve/server.py
++++ b/upstream/strata-v0.2.29/terminal/serve/server.py
+@@ -6376,7 +6376,10 @@ class Service:
+                 vpad_id = self.tok.encode(VIDEO_PAD, parse_special=True)[0]
+                 vend_id = self.tok.encode(VISION_END, parse_special=True)[0]
+                 if videos:
+-                    self._vision_reader_up()   # the plan comes from the reader: it starts before any VRAM is borrowed
++                    if images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
++                        self._vision_up()      # a mixed turn also encodes pictures: they borrow the VRAM like an image turn
++                    else:
++                        self._vision_reader_up()   # the plan comes from the reader: it starts before any VRAM is borrowed
+                 elif images and not (hasattr(self.vision, "all_cached") and self.vision.all_cached(images)):
+                     self._vision_up()
+                 if videos and not getattr(self.vision, "video", False):
+diff --git a/upstream/strata-v0.2.29/terminal/serve/test_video_input.py b/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
+index 3a47e0a..f6c59e2 100644
+--- a/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
++++ b/upstream/strata-v0.2.29/terminal/serve/test_video_input.py
+@@ -175,6 +175,28 @@ class VideoPrompt(unittest.TestCase):
+         found = any(ids[i:i + len(literal)] == literal for i in range(len(ids) - len(literal) + 1))
+         self.assertTrue(found)                                      # the text's one stayed byte tokens
+ 
++    def test_a_mixed_turn_borrows_the_vram_for_the_pictures_too(self):
++        engine = VramEngine(self.tok, elastic=True)
++        engine.loaded = True
++        vision = VideoVision(self.d)
++        vision.elastic, vision.elastic_mib = True, 2048
++        calls_at_image_encode = []
++        base_encode_all = vision.encode_all
++        def encode_all(sources, cancel=None):
++            calls_at_image_encode.append(list(engine.calls))
++            return base_encode_all(sources, cancel)
++        vision.encode_all = encode_all
++        svc = Service(engine, self.tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=vision)
++        svc.free_vram_mib = lambda: None
++        _ids, _t, _m = svc.prepare([{"role": "user", "content": [
++            {"type": "text", "text": "what happens"},
++            {"type": "image", "source": "pic.png"},
++            {"type": "video", "source": "clip.mp4"}]}], None, {}, max_new=8)
++        self.assertTrue(calls_at_image_encode and calls_at_image_encode[0],
++                        "the mixed turn encoded its pictures before borrowing any VRAM")
++        self.assertEqual(vision.images, ["pic.png"])
++        self.assertEqual(vision.encoded_videos, ["clip.mp4"])
++
+ 
+ class VideoFrontend(unittest.TestCase):
+     def setUp(self):
+-- 
+2.54.0 (Apple Git-157)
+

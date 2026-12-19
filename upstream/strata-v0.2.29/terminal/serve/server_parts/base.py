@@ -18,6 +18,10 @@ IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 
 
+VIDEO_PAD = "<|video_pad|>"
+VISION_END = "<|vision_end|>"
+
+
 def rttime_limit_note() -> str:
     """#3238: Linux only. A hard RLIMIT_RTTIME that is not unlimited (PipeWire's client module sets it to 0 when rtkit is
     missing; every program started from that desktop inherits it) makes the kernel SIGKILL a process as soon as it

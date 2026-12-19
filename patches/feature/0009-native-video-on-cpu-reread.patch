@@ -1,0 +1,25 @@
+From 83a47706afef561c2569f7655ae3212fb17ca632 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <q4573426@gmail.com>
+Date: Tue, 15 Dec 2026 20:51:51 +0800
+Subject: [PATCH] [Engine] Native video: re-read on_cpu after the reader
+ restart falls back to the CPU
+
+---
+ upstream/strata-v0.2.29/terminal/serve/server.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/upstream/strata-v0.2.29/terminal/serve/server.py b/upstream/strata-v0.2.29/terminal/serve/server.py
+index 9867d0d..9cb6c81 100644
+--- a/upstream/strata-v0.2.29/terminal/serve/server.py
++++ b/upstream/strata-v0.2.29/terminal/serve/server.py
+@@ -5374,6 +5374,7 @@ class Service:
+                 v.restart()
+             except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+                 raise EngineDied(f"the image encoder failed to start: {e}") from e
++            on_cpu = getattr(v, "on_cpu", False)      # the restart may have fallen back to the CPU reader: re-read it
+             free1 = self.free_vram_mib()
+             took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
+             print(f"[strata] images: the image encoder started in {time.time() - t0:.1f} s{', on the CPU' if on_cpu else took}", flush=True)
+-- 
+2.54.0 (Apple Git-157)
+
