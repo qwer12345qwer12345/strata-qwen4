@@ -1,15 +1,20 @@
 """Native video input: the frontend's video parts, prepare()'s frame-group prompt expansion (one timestamped run per
 native frame group), the combined SVE1 embeddings file in media order, the context budget checked against the
-reader's plan before any encoding, and the refusals (a reader without video, a plan that does not fit)."""
+reader's plan before any encoding, the refusals (a reader without video, a plan that does not fit), and the plan
+line the reader answers a PLAN with."""
 import contextlib
 import hashlib
 import struct
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve.frontend import ChatTemplate, media_of, openai_to_messages, videos_of
-from serve.server import ByteTokenizer, ContextOverflow, Service
+from serve.server import ByteTokenizer, ContextOverflow, Service, Vision
 from serve.test_vram import VramEngine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -227,6 +232,63 @@ class VideoFrontend(unittest.TestCase):
         ]})
         prompt = self.template.render(messages, tools=tools, **kwargs)
         self.assertIn("<|vision_start|><|video_pad|><|vision_end|>", prompt)
+
+
+#: A stand-in reader answering a PLAN with the line own_reader.cpp prints:
+#: "PLANOK <nf_padded> <grid_t> <grid_h> <grid_w> <frame_seqlen> <src_fps> <sample_fps> <ts,ts>".  The geometry is
+#: plan_fixture.txt's vid_640x360 (grid 22x40) except frame_seqlen, which is 22 * 40 / 16 - what a tower with
+#: merge 4 reports.  A server that recomputed grid_h * grid_w // 4 would answer 220, so the two are told apart.
+PLAN_READER = """
+import sys
+print("READY 2560 own vid", flush=True)
+for line in sys.stdin:
+    if line.startswith("PLAN "):
+        print("PLANOK 4 2 22 40 55 25.000000 2.000000 0.18,0.9", flush=True)
+"""
+
+
+class TheReaderPlanLine(unittest.TestCase):
+    """plan_video takes the reader's numbers.  It must not recompute frame_seqlen from the grid: that expression is
+    (grid_h * grid_w) / merge^2 with merge assumed to be 2, and merge is the tower's, not this file's to guess."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        script = self.dir / "plan_reader.py"
+        script.write_text(PLAN_READER, encoding="utf-8")
+
+        def plain(what, args, **kw):                 # the real process, without the lifeline's anchor and watcher
+            kw.pop("role", None)
+            return subprocess.Popen(args, **kw)
+
+        v = Vision.__new__(Vision)
+        v.spawn = ([sys.executable, "-u", str(script)], None, None)
+        v.dir, v.cache, v.lock = self.dir, {}, threading.Lock()
+        v.stopped, v.proc = True, None
+        with mock.patch("serve.server.popen", plain):
+            v._start_reader()
+        self.addCleanup(self.stop_reader, v)
+        self.vision = v
+
+    @staticmethod
+    def stop_reader(v):
+        if v.proc is not None:
+            if v.proc.poll() is None:
+                v.proc.kill()
+            v.proc.wait(timeout=10)
+
+    def test_every_field_is_the_readers_own(self):
+        plan = self.vision.plan_video(b"a video")
+        self.assertEqual(plan["nf_padded"], 4)
+        self.assertEqual(plan["grid_t"], 2)
+        self.assertEqual(plan["grid_h"], 22)
+        self.assertEqual(plan["grid_w"], 40)
+        self.assertEqual(plan["frame_seqlen"], 55, "the reader's frame_seqlen, not grid_h * grid_w // 4 (220)")
+        self.assertEqual(plan["src_fps"], 25.0)
+        self.assertEqual(plan["sample_fps"], 2.0)
+        self.assertEqual(plan["n_groups"], 2)
+        self.assertEqual(plan["timestamps"], [0.18, 0.9])
 
 
 if __name__ == "__main__":
