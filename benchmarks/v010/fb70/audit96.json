@@ -1,0 +1,84 @@
+{
+  "runner": "engine",
+  "metadata": {
+    "name": "audit96"
+  },
+  "spec": {
+    "candidate": "sha256-18bd90a03ba0b47410808052c28bac746a09342b78896c7b7bf0a11b93040399",
+    "cycles": 1,
+    "variants": [
+      {
+        "name": "arm0",
+        "parameters": {
+          "STRATA_ADAPT_FETCH": "0",
+          "STRATA_QSA_KEYI8": "2",
+          "STRATA_EXP_MODE": "8",
+          "STRATA_SM86_Q6K_DOWN_CLEAN": "1",
+          "STRATA_HC_DOWN_Q4": "1",
+          "STRATA_GDN_FIXED_K": "1",
+          "STRATA_SH_FORK_LATE": "0",
+          "STRATA_ADAPT_PERSIST": "1",
+          "STRATA_DENSE_I8_TC": "1",
+          "STRATA_DENSE_I8_TC_MIN_T": "3",
+          "STRATA_DENSE_I8_TC_MIN_OUT": "1024",
+          "STRATA_HC_Q8_Q4": "1",
+          "STRATA_HC_Q8_FAST": "2",
+          "STRATA_LATE_ALLOC_MIB": "64",
+          "STRATA_DMA_BATCH": "1",
+          "STRATA_FETCH_BLOCKS": "70",
+          "STRATA_SELECT_LONG_AT": "0",
+          "STRATA_SELECT_LONG": "0",
+          "STRATA_DECODE_AUDIT": "1"
+        }
+      },
+      {
+        "name": "arm1",
+        "parameters": {
+          "STRATA_ADAPT_FETCH": "0",
+          "STRATA_QSA_KEYI8": "2",
+          "STRATA_EXP_MODE": "8",
+          "STRATA_SM86_Q6K_DOWN_CLEAN": "1",
+          "STRATA_HC_DOWN_Q4": "1",
+          "STRATA_GDN_FIXED_K": "1",
+          "STRATA_SH_FORK_LATE": "0",
+          "STRATA_ADAPT_PERSIST": "1",
+          "STRATA_DENSE_I8_TC": "1",
+          "STRATA_DENSE_I8_TC_MIN_T": "3",
+          "STRATA_DENSE_I8_TC_MIN_OUT": "1024",
+          "STRATA_HC_Q8_Q4": "1",
+          "STRATA_HC_Q8_FAST": "2",
+          "STRATA_LATE_ALLOC_MIB": "64",
+          "STRATA_DMA_BATCH": "1",
+          "STRATA_FETCH_BLOCKS": "70",
+          "STRATA_SELECT_LONG_AT": "0",
+          "STRATA_SELECT_LONG": "1",
+          "STRATA_DECODE_AUDIT": "1"
+        }
+      }
+    ],
+    "workload": {
+      "type": "long_decode",
+      "seed": 42,
+      "repetitions": 1,
+      "max_tokens": 512,
+      "context_lengths": [
+        98304
+      ]
+    },
+    "cache": {
+      "mode": "cold"
+    },
+    "evaluation": {
+      "type": "nonempty"
+    },
+    "metrics": [
+      "tokens",
+      "wall_ms",
+      "ttft_ms",
+      "prefill_tps",
+      "decode_tps",
+      "expert_cache_hit",
+      "peak_vram_mib"
+    ]
+  }
+}

@@ -1,0 +1,103 @@
+From e5adcec88487f9c0af3a0cc8cb46cef9645f221e Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 14:39:52 +0800
+Subject: [PATCH] fix(verify): reclaim idle QSA graphs before evicting active
+ widths
+
+On single-stage long-select OOM, search the other context bank first. Keep the current AR mode, preserve prelaunched widths and reset launch state in the bank that owned the victim.
+---
+ .../include/strata/core/window_evict.hpp      | 13 ++++++++++++
+ .../strata-v0.2.29/engine/src/core/verify.cpp | 20 ++++++++++++-------
+ .../engine/src/core/window_evict_test.cpp     | 11 ++++++++++
+ 3 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/core/window_evict.hpp b/upstream/strata-v0.2.29/engine/include/strata/core/window_evict.hpp
+index 1296477..5f56f76 100644
+--- a/upstream/strata-v0.2.29/engine/include/strata/core/window_evict.hpp
++++ b/upstream/strata-v0.2.29/engine/include/strata/core/window_evict.hpp
+@@ -16,4 +16,17 @@ inline int pick_window_victim(const bool* have, int max_t, int keep, int pinned)
+     return 0;
+ }
+
++struct WindowVictim { int bank, width; };
++
++// A graph in the other context bank cannot serve the current window, even
++// at the same width. Protect prelaunch conservatively in both banks.
++inline WindowVictim pick_context_victim(const bool* active, const bool* idle, int bank,
++                                        int max_t, int keep, int pinned) {
++    if (idle) {
++        const int t = pick_window_victim(idle, max_t, 0, pinned);
++        if (t) return {1 - bank, t};
++    }
++    return {bank, pick_window_victim(active, max_t, keep, pinned)};
++}
++
+ }  // namespace strata::core
+diff --git a/upstream/strata-v0.2.29/engine/src/core/verify.cpp b/upstream/strata-v0.2.29/engine/src/core/verify.cpp
+index 6cbc98d..bf4735c 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/verify.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/verify.cpp
+@@ -6808,19 +6808,25 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
+ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
+     evicted = false;
+     if (no_window_eviction_ || keep_t < 1) return true;
+-    bool have[strata::kernels::kWindowMaxT + 1] = {};
++    bool have[strata::kernels::kWindowMaxT + 1] = {}, idle[strata::kernels::kWindowMaxT + 1] = {};
+     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+-    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
+-    const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
++    auto& graphs = ar_off_ ? exec_nr_ : exec_;
++    const bool two_banks = next_ == nullptr && lb_ == 0 && select_long_on();
++    for (int t = 1; t <= top; ++t) {
++        have[t] = graphs[sel_long_][t] != nullptr;
++        if (two_banks) idle[t] = graphs[1 - sel_long_][t] != nullptr;
++    }
++    const auto [bank, victim] = pick_context_victim(have, two_banks ? idle : nullptr, sel_long_,
++                                                     top, keep_t, prelaunched_);
+     if (victim == 0) return true;
+     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+         err = "verify: synchronizing before window graph eviction failed";
+         return false;
+     }
+-    cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
++    cudaGraphExec_t& e = graphs[bank][victim];
+     cudaGraphExecDestroy(e);
+     e = nullptr;
+-    (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
++    (ar_off_ ? launched_nr_ : launched_)[bank][victim] = false;   // the next graph of that size is a cold first launch again
+     evicted = true;
+     return true;
+ }
+@@ -6955,8 +6961,8 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
+         }
+     }
+     if (freed_sizes > 0)
+-        std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed the graphs of %d other window "
+-                             "sizes (they are captured again when used; a larger --vram-reserve-mib or "
++        std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed %d cached window "
++                             "graphs (they are captured again when used; a larger --vram-reserve-mib or "
+                              "--vram-reserve-later-mib keeps them)\n", keep_t, freed_sizes);
+     if (ie != cudaSuccess) {
+         capture_oom_ = ie == cudaErrorMemoryAllocation;
+diff --git a/upstream/strata-v0.2.29/engine/src/core/window_evict_test.cpp b/upstream/strata-v0.2.29/engine/src/core/window_evict_test.cpp
+index 05e1b8b..6a53e78 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/window_evict_test.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/window_evict_test.cpp
+@@ -28,6 +28,17 @@ int main() {
+     have[1] = true;
+     check(pick_window_victim(have, 8, 7, 0) == 1, "size 1 can be freed");
+     check(pick_window_victim(have, 8, 1, 0) == 0, "size 1 kept");
++    bool idle[9] = {};
++    idle[3] = idle[7] = true;
++    using strata::core::pick_context_victim;
++    auto v = pick_context_victim(have, idle, 1, 8, 7, 0);
++    check(v.bank == 0 && v.width == 7, "same width in the short bank is expendable");
++    v = pick_context_victim(have, idle, 0, 8, 4, 7);
++    check(v.bank == 1 && v.width == 3, "reverse transition protects prelaunch");
++    idle[3] = false;
++    v = pick_context_victim(have, idle, 0, 8, 4, 7);
++    check(v.bank == 0 && v.width == 1, "fallback to active bank");
++    check(!pick_context_victim(have, nullptr, 1, 8, 1, 0).width, "single bank protects keep");
+     std::printf("window_evict_test: %d checks passed\n", checks);
+     return 0;
+ }

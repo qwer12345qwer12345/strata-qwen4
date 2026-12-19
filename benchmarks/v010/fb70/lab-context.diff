@@ -1,0 +1,17 @@
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -4094,7 +4094,13 @@
+             have_tokens = true;
+         }
+         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
+-        else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
++        else if (a == "--max-context") {
++            o.max_context = std::atoll(next("--max-context"));
++            // Lab only: contrast 400 Ki vs the configured ceiling, never raise it.
++            const char* v = std::getenv("STRATA_LAB_CONTEXT_400K");
++            if (v && v[0] == '1' && !v[1] && o.max_context > 409600) o.max_context = 409600;
++            if (v) std::fprintf(stderr, "strata lab: context ceiling %lld\n", (long long) o.max_context);
++        }
+         else if (a == "--rope-scaling") o.rope_scaling = next("--rope-scaling");
+         else if (a == "--rope-scale") o.rope_scale = std::atof(next("--rope-scale"));
+         else if (a == "--rope-freq-base") o.rope_freq_base = std::atof(next("--rope-freq-base"));

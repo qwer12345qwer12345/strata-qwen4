@@ -1,0 +1,175 @@
+From a71c2e20798820a559daca475260c7781efb55ef Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 14:40:25 +0800
+Subject: [PATCH] perf(spec): opt in to expected tokens per millisecond for
+ linear DFlash2
+
+Use bounded request-local timing estimates and optional per-depth calibration. Keep rejection, target sampling and commit rules intact. Cover caps, invalid inputs, censored prefixes and cost outliers.
+---
+ .../engine/include/strata/spec/df2_yield.hpp  | 55 +++++++++++++++++++
+ .../engine/src/program/generate.cpp           | 21 +++++++
+ .../engine/src/spec/window_rule_test.cpp      | 22 ++++++++
+ 3 files changed, 98 insertions(+)
+ create mode 100644 upstream/strata-v0.2.29/engine/include/strata/spec/df2_yield.hpp
+
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/spec/df2_yield.hpp b/upstream/strata-v0.2.29/engine/include/strata/spec/df2_yield.hpp
+new file mode 100644
+index 0000000..92c2635
+--- /dev/null
++++ b/upstream/strata-v0.2.29/engine/include/strata/spec/df2_yield.hpp
+@@ -0,0 +1,55 @@
++// Request-local prediction of useful tokens per millisecond, for linear DFlash2 verification.
++#pragma once
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++
++namespace strata::spec {
++class Df2Yield {
++    struct Cell { std::uint32_t tested = 0, matched = 0; };
++    Cell prefix_[7][8]{};
++    double total_[8]{};
++    std::uint32_t count_[8]{};
++
++    // Approximate SM86 14/14 warm costs. Shrink sparse observations to this prior.
++    static double prior(int t) { return 9.1 + 1.59 * t; }
++    static int bin(float p) { return std::min(7, int(p * 8)); }
++    static bool valid(float p) { return p >= 0 && p <= 1; }
++public:
++    double cost(int t) const {
++        return (total_[t - 1] + 12 * prior(t)) / (12.0 + count_[t - 1]);
++    }
++
++    // p[j] is the drafter confidence at depth j+1. Only prefixes count:
++    // E[outputs] = 1 + sum_j Pr(all guesses through j match).
++    int choose(const float* p, int cap, int original, bool calibrate) const {
++        if (!p || cap < 1 || cap > 8) return original;
++        double reach = 1, reward = 1, best = 1 / cost(1);
++        int width = 1;
++        for (int j = 0; j < cap - 1; ++j) {
++            if (!valid(p[j])) return original;
++            const Cell& c = prefix_[j][bin(p[j])];
++            reach *= calibrate ? (8.0 * p[j] + c.matched) / (8.0 + c.tested) : p[j];
++            reward += reach;
++            const double rate = reward / cost(j + 2);
++            if (rate > best) { best = rate; width = j + 2; }
++        }
++        return width;
++    }
++
++    void observe(const float* p, int t, int accepted, double ms) {
++        if (!p || t < 1 || t > 8 || accepted < 0 || accepted >= t || !std::isfinite(ms) || ms <= 0) return;
++        for (int j = 0; j < t - 1 && j <= accepted; ++j)
++            if (!valid(p[j])) return;
++        // The first rejected guess was tested. Later guesses are censored.
++        for (int j = 0; j < t - 1 && j <= accepted; ++j) {
++            Cell& c = prefix_[j][bin(p[j])];
++            ++c.tested;
++            c.matched += j < accepted;
++        }
++        // Bound the learning update only. Benchmarks keep all slow samples.
++        total_[t - 1] += std::clamp(ms, prior(t) * 0.5, prior(t) * 1.5);
++        ++count_[t - 1];
++    }
++};
++}  // namespace strata::spec
+diff --git a/upstream/strata-v0.2.29/engine/src/program/generate.cpp b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+index 4952064..880ecdf 100644
+--- a/upstream/strata-v0.2.29/engine/src/program/generate.cpp
++++ b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+@@ -156,6 +156,7 @@
+ #include "strata/spec/draft_policy.hpp"
+ #include "strata/spec/draft_vocab.hpp"
+ #include "strata/spec/window_rule.hpp"
++#include "strata/spec/df2_yield.hpp"
+ #include "strata/spec/ubtree.hpp"
+ #include "strata/spec/draft_source.hpp"
+ #include "strata/spec/suffix_drafter.hpp"
+@@ -23422,6 +23423,15 @@ int main(int argc, char** argv) {
+             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
+             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
+             int64_t dec_windows = 0, dec_T = 0;
++            // Only change candidate count, never verification, sampling or commit.
++            strata::spec::Df2Yield df2_yield;
++            static const int yield_mode = [] {
++                const char* v = std::getenv("STRATA_DF2_YIELD");
++                return v && v[0] >= '1' && v[0] <= '2' && !v[1] ? v[0] - '0' : 0;
++            }();
++            const bool yield_on = yield_mode && req_df2 && !gated_proposal && !dc_learning &&
++                                  o.draft_conf > 0 && S_mtp <= 8 && n_stages == 1;
++            int yield_changes = 0;
+             const int64_t decode_hits0 = drive.d.cache_hits;
+             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
+             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
+@@ -24379,6 +24389,12 @@ int main(int argc, char** argv) {
+                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
+                         T = strata::spec::choose_window(wr);
++                        if (yield_on && !first_window && !dfr_lookup && p < o.max_context) {
++                            const int limit = (int) std::min<int64_t>(S_mtp, o.max_context - p);
++                            const int next_t = df2_yield.choose(wr.dprob, limit, T, yield_mode == 2);
++                            yield_changes += next_t != T;
++                            T = next_t;
++                        }
+                     }
+                     if (first_window) T = merge_T > 0 ? merge_T : 1;
+                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
+@@ -24901,6 +24917,9 @@ int main(int argc, char** argv) {
+                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
+                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
+                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
++                if (yield_on && timed_round && !from_sfx && !eos && !win_forced && !chain_n && !cancelled)
++                    df2_yield.observe(dwin_s.data(), T, a,
++                        std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                 if (df2_trace != nullptr && timed_round) {
+                     std::fprintf(df2_trace, "R %lld %d %d %d %.3f %d %d |", (long long) p, T, a, from_sfx ? 1 : 0,
+                                  std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), tr_k, tr_match);
+@@ -25070,6 +25089,8 @@ int main(int argc, char** argv) {
+                 return 1;
+             }
+             if (dec_timing && dec_windows > 0) {
++                if (yield_on) std::fprintf(stderr, "strata df2-yield: mode=%d changed=%d before lookup\n",
++                                           yield_mode, yield_changes);
+ #ifdef STRATA_V009_SM86
+                 std::fprintf(stderr, "strata v009: completed %lld windows with QSA=%s\n",
+                              (long long) dec_windows, singleq::enabled() ? "Single MMA" : "explicit override");
+diff --git a/upstream/strata-v0.2.29/engine/src/spec/window_rule_test.cpp b/upstream/strata-v0.2.29/engine/src/spec/window_rule_test.cpp
+index 39608b5..2a91cae 100644
+--- a/upstream/strata-v0.2.29/engine/src/spec/window_rule_test.cpp
++++ b/upstream/strata-v0.2.29/engine/src/spec/window_rule_test.cpp
+@@ -8,6 +8,7 @@
+ //      DFlash2 with --draft-conf > 0 or with the cost rule off) a copy of the old code returns the same window;
+ //   3. the q rule.
+ #include "strata/spec/window_rule.hpp"
++#include "strata/spec/df2_yield.hpp"
+
+ #include <algorithm>
+ #include <cstdio>
+@@ -42,6 +43,27 @@ int old_rule(const WindowRuleIn& in) {
+ }  // namespace
+
+ int main() {
++    {
++        Df2Yield rule;
++        float p[7] = {1,1,1,1,1,1,1};
++        for (int cap = 1; cap <= 8; ++cap)
++            check(rule.choose(p, cap, 1, true) == cap, "certain guesses use all available rows");
++        p[0] = NAN;
++        check(rule.choose(p, 8, 3, false) == 3, "invalid confidence preserves baseline");
++        p[0] = 0;
++        check(rule.choose(p, 8, 3, true) == 1, "unreachable suffix adds no reward");
++        p[0] = 0.2f;
++        for (int i = 0; i < 64; ++i) rule.observe(p, 8, 0, rule.cost(8));
++        check(rule.choose(p, 2, 1, false) == 2 && rule.choose(p, 2, 1, true) == 1,
++              "calibration counts first rejection");
++        p[0] = 1;
++        check(rule.choose(p, 8, 1, true) == 8, "unverified suffix is censored");
++        const double before = rule.cost(2);
++        rule.observe(p, 2, 2, 1000);
++        check(rule.cost(2) == before, "impossible acceptance count ignored");
++        rule.observe(p, 2, 1, 1000);
++        check(rule.cost(2) > before && rule.cost(2) < before * 1.04, "bounded cost update");
++    }
+     std::printf("window_rule_test\n");
+     const float p[8] = {0.9f, 0.8f, 0.3f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+     {   // 1. the table
