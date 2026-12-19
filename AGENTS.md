@@ -45,5 +45,6 @@
 
 ## 已知缺口
 
-- `terminal/tools/vision/own/image_resize_vectors_test.cpp` 缺 `#include <filesystem>`，在较新的工具链上 `cmake-cpu` 会编译失败。既有问题，不是任何单个 PR 引入的。
+- `tools/check` 的 `cmake-cpu` 只构建 engine（`engine/CMakePresets.json` 的 `sourceDir` 是 `engine/`），不碰 `terminal/tools/vision/`；仓库里也没有构建视觉塔的 CI 工作流。视觉塔只能按上面的出树命令单独构建和跑，`cmake-cpu` 绿不代表它绿。
+- `strata-vision-own-resize-vectors` 曾经编译失败，原因不是缺 `#include <filesystem>`（它一直在第 8 行）：这个目标不链接库，继承不到 `strata_vit_own` 的 `cxx_std_17`，在默认 C++14 的工具链上 `std::filesystem` 未声明。已补 `target_compile_features(... cxx_std_17)`。该测试还要 `tests/data/clean_p2/image-vectors`（`$STRATA_CLEAN_P2_DATA`），仓库里没有这份数据，缺它时测试会明确报出来而不是静默通过。
 - `golden.json` 每条的 `file` / `sha256` 是生成机器的绝对路径，只作溯源；C++ 测试不读这两个字段。
