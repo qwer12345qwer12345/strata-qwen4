@@ -6808,19 +6808,25 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
 bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
     evicted = false;
     if (no_window_eviction_ || keep_t < 1) return true;
-    bool have[strata::kernels::kWindowMaxT + 1] = {};
+    bool have[strata::kernels::kWindowMaxT + 1] = {}, idle[strata::kernels::kWindowMaxT + 1] = {};
     const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
-    for (int t = 1; t <= top; ++t) have[t] = (ar_off_ ? exec_nr_[sel_long_][t] : exec_[sel_long_][t]) != nullptr;
-    const int victim = strata::core::pick_window_victim(have, top, keep_t, prelaunched_);
+    auto& graphs = ar_off_ ? exec_nr_ : exec_;
+    const bool two_banks = next_ == nullptr && lb_ == 0 && select_long_on();
+    for (int t = 1; t <= top; ++t) {
+        have[t] = graphs[sel_long_][t] != nullptr;
+        if (two_banks) idle[t] = graphs[1 - sel_long_][t] != nullptr;
+    }
+    const auto [bank, victim] = pick_context_victim(have, two_banks ? idle : nullptr, sel_long_,
+                                                     top, keep_t, prelaunched_);
     if (victim == 0) return true;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before window graph eviction failed";
         return false;
     }
-    cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
+    cudaGraphExec_t& e = graphs[bank][victim];
     cudaGraphExecDestroy(e);
     e = nullptr;
-    (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
+    (ar_off_ ? launched_nr_ : launched_)[bank][victim] = false;   // the next graph of that size is a cold first launch again
     evicted = true;
     return true;
 }
@@ -6955,8 +6961,8 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         }
     }
     if (freed_sizes > 0)
-        std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed the graphs of %d other window "
-                             "sizes (they are captured again when used; a larger --vram-reserve-mib or "
+        std::fprintf(stderr, "strata verify: no VRAM for the %d-token window graph: freed %d cached window "
+                             "graphs (they are captured again when used; a larger --vram-reserve-mib or "
                              "--vram-reserve-later-mib keeps them)\n", keep_t, freed_sizes);
     if (ie != cudaSuccess) {
         capture_oom_ = ie == cudaErrorMemoryAllocation;
