@@ -156,6 +156,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/df2_yield.hpp"
 #include "strata/spec/ubtree.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -23422,6 +23423,15 @@ int main(int argc, char** argv) {
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
+            // Only change candidate count, never verification, sampling or commit.
+            strata::spec::Df2Yield df2_yield;
+            static const int yield_mode = [] {
+                const char* v = std::getenv("STRATA_DF2_YIELD");
+                return v && v[0] >= '1' && v[0] <= '2' && !v[1] ? v[0] - '0' : 0;
+            }();
+            const bool yield_on = yield_mode && req_df2 && !gated_proposal && !dc_learning &&
+                                  o.draft_conf > 0 && S_mtp <= 8 && n_stages == 1;
+            int yield_changes = 0;
             const int64_t decode_hits0 = drive.d.cache_hits;
             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
@@ -24379,6 +24389,12 @@ int main(int argc, char** argv) {
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
+                        if (yield_on && !first_window && !dfr_lookup && p < o.max_context) {
+                            const int limit = (int) std::min<int64_t>(S_mtp, o.max_context - p);
+                            const int next_t = df2_yield.choose(wr.dprob, limit, T, yield_mode == 2);
+                            yield_changes += next_t != T;
+                            T = next_t;
+                        }
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -24901,6 +24917,9 @@ int main(int argc, char** argv) {
                 if (gated_proposal && !eos && !initial_round && timed_round)   // after the next draft: its counters too
                     source_policy.defer_cost(std::max<int64_t>(p + T - 1, p + a + 1 + S_mtp), T,
                                              std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (yield_on && timed_round && !from_sfx && !eos && !win_forced && !chain_n && !cancelled)
+                    df2_yield.observe(dwin_s.data(), T, a,
+                        std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (df2_trace != nullptr && timed_round) {
                     std::fprintf(df2_trace, "R %lld %d %d %d %.3f %d %d |", (long long) p, T, a, from_sfx ? 1 : 0,
                                  std::chrono::duration<double, std::milli>(Clock::now() - round0).count(), tr_k, tr_match);
@@ -25070,6 +25089,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (dec_timing && dec_windows > 0) {
+                if (yield_on) std::fprintf(stderr, "strata df2-yield: mode=%d changed=%d before lookup\n",
+                                           yield_mode, yield_changes);
 #ifdef STRATA_V009_SM86
                 std::fprintf(stderr, "strata v009: completed %lld windows with QSA=%s\n",
                              (long long) dec_windows, singleq::enabled() ? "Single MMA" : "explicit override");
