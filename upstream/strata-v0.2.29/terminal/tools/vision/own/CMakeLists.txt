@@ -194,6 +194,8 @@ target_link_libraries(strata-vision-own-video-test PRIVATE strata_vit_own)
 # the native temporal patch against the folded still weights, on a synthetic tower (VitRef oracle)
 add_executable(strata-vision-own-video-pair-test test_video_pair.cpp)
 target_link_libraries(strata-vision-own-video-pair-test PRIVATE strata_vit_own)
+# the pinned buffer's growth invariant on a counting host allocator: header-only, so no GPU and no library
+add_executable(strata-vision-own-pin-buf-test test_pin_buf.cpp)
 add_executable(strata-vision-own-compare compare_sve.cpp)
 # the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
 add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)

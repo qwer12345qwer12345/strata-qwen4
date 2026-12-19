@@ -1,6 +1,7 @@
 // tools/vision/own/vit_gpu.cu - see vit_gpu.h.  One source for CUDA and HIP (STRATA_VIT_HIP maps the few runtime / BLAS names).
 #include "vit_gpu.h"
 #include "vit_f16.h"
+#include "pin_buf.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -724,16 +725,18 @@ struct VitGpuImpl {
         return true;
     }
     // A host-pinned float buffer of at least n floats, grown on demand and kept for the next encode (pinned memory
-    // lets cudaMemcpyAsync use the DMA engine; the destructor frees it).
+    // lets cudaMemcpyAsync use the DMA engine; the destructor frees it).  p must be the member cap belongs to - a caller's
+    // temporary would let the fast path report success while handing back a buffer nobody holds.
     bool pin_alloc(void*& p, size_t& cap, size_t n, std::string& err) {
-        if (cap >= n) return true;
-        if (p) (void) cudaFreeHost(p);
-        void* q = nullptr;
-        const cudaError_t e = cudaHostAlloc(&q, n * sizeof(float), cudaHostAllocDefault);
-        if (e != cudaSuccess) { err = std::string("pinned memory: ") + cudaGetErrorString(e); (void) cudaGetLastError(); return false; }
-        p = q;
-        cap = n;
-        return true;
+        return pin_grow(p, cap, n, sizeof(float),
+                        [&](void*& q, size_t bytes, std::string& e) {
+                            const cudaError_t s = cudaHostAlloc(&q, bytes, cudaHostAllocDefault);
+                            if (s == cudaSuccess) return true;
+                            e = std::string("pinned memory: ") + cudaGetErrorString(s);
+                            (void) cudaGetLastError();
+                            return false;
+                        },
+                        [](void* q) { (void) cudaFreeHost(q); }, err);
     }
     bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
         const GgufTensorInfo* t = gg.tensor(name);
@@ -1134,9 +1137,8 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
     const int K = img2 ? 2 * K0 : K0;   // the pair GEMM's column count: the two temporal taps side by side
     {   // the patch matrix [N][K], channel-major per patch (a frame group's features are [c][tap][ky][kx]), tokens in 2x2-merge order, built on the host; it lives in the context buffer (free until the first attention)
         const size_t pm_need = (size_t) N * K;
-        void* pmv = nullptr;
-        if (!m.pin_alloc(pmv, m.h_pin_pm_bytes, pm_need, err)) return false;
-        float* pm = (float*) pmv;
+        if (!m.pin_alloc(m.h_pin_pm, m.h_pin_pm_bytes, pm_need, err)) return false;
+        float* pm = (float*) m.h_pin_pm;
         const size_t plane = (size_t) img.w * img.h;
         const size_t K1 = (size_t) P * P;
         for (int t = 0; t < N; ++t) {
@@ -1266,9 +1268,8 @@ bool VitGpuImpl::encode_run(const PreparedImage& img, const PreparedImage* img2,
     rows.resize((size_t) M * g.out_dim);
     // The rows land in pinned memory and move back on the pinned stream; the sync before the assign keeps the result
     // ordered, and the pinned buffer is reused by the next group.
-    void* rowsv = nullptr;
-    if (!m.pin_alloc(rowsv, m.h_pin_rows_bytes, rows.size(), err)) return false;
-    float* rows_p = (float*) rowsv;
+    if (!m.pin_alloc(m.h_pin_rows, m.h_pin_rows_bytes, rows.size(), err)) return false;
+    float* rows_p = (float*) m.h_pin_rows;
     if (m.pin_stream) {
         if (cudaMemcpyAsync(rows_p, m.d_out, rows.size() * 4, cudaMemcpyDeviceToHost, m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
         if (cudaStreamSynchronize(m.pin_stream) != cudaSuccess) { err = std::string("GPU copy failed: ") + cudaGetErrorString(cudaGetLastError()); return false; }
