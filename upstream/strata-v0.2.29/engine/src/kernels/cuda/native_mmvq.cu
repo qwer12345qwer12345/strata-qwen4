@@ -1731,10 +1731,137 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     }
 }
 #endif
+#if !defined(__HIPCC__)
+// ---- v010 STRATA_Q8_WARP_T=1|2 (SM80+): branchless 1-warp/row coalesced Q8_0 x Q8_1 GEMV ----
+// Replaces the 4-warp + __syncthreads() + partial-SMEM layout (which hits 75 regs/thread at T=3 and drops
+// lm_head T=3..6 to 495-625 GB/s on SM86) with 4 independent warps/CTA, zero barriers, zero shared memory,
+// and aligned uint32_t __ldg + __funnelshift_r loads (8 contiguous Q8_0 blocks = 272 B per warp step).
+// Exact same per-block dp4a and (dw * dx * sumi) arithmetic as SmallTraits<Q80Block, 8>.
+static int q8_warp_t_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_Q8_WARP_T");
+        return (e != nullptr && e[0] != '\0') ? std::atoi(e) : 0;
+    }();
+    return v;
+}
+
+template<int NCOLS, int ROWS_PER_WARP, int UNROLL_K = 1>
+__launch_bounds__(128, 8)
+__global__ void q8_0_warp_gemv_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+                                      float* __restrict__ y, int n_in, int n_out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int row0 = (int(blockIdx.x) * 4 + int(threadIdx.y)) * ROWS_PER_WARP;
+    if (row0 >= n_out) return;
+    const int lane = int(threadIdx.x);
+    const int sub = lane & 3;
+    const int bo = lane >> 2;
+    const bool is_odd = (bo & 1) != 0;
+    const int n_blocks = n_in >> 5;
+    const std::size_t row_bytes = std::size_t(n_blocks) * 34u;
+    const std::size_t x_stride = std::size_t(n_blocks);
+
+    float acc[ROWS_PER_WARP][NCOLS] = {};
+    const uint8_t* w_base[ROWS_PER_WARP];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int rr = (row0 + r < n_out) ? (row0 + r) : (n_out - 1);
+        w_base[r] = w + std::size_t(rr) * row_bytes - (is_odd ? 2u : 0u);
+    }
+
+#pragma unroll UNROLL_K
+    for (int b0 = 0; b0 < n_blocks; b0 += 8) {
+        const int b = b0 + bo;
+        const std::size_t w_off = std::size_t(b) * 34u;
+        int xq0[NCOLS], xq1[NCOLS];
+        float dx[NCOLS];
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            const Q81Block* xb = x + std::size_t(t) * x_stride + b;
+            dx[t] = __low2float(__ldg(&xb->ds));
+            const int* xp = reinterpret_cast<const int*>(xb->qs);
+            xq0[t] = __ldg(xp + sub);
+            xq1[t] = __ldg(xp + 4 + sub);
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS_PER_WARP; ++r) {
+            const uint32_t* p = reinterpret_cast<const uint32_t*>(w_base[r] + w_off);
+            const uint32_t d_word = __ldg(p);
+            const uint32_t a0 = (sub == 0) ? d_word : __ldg(p + sub);
+            const uint32_t a1 = __ldg(p + sub + 1);
+            const uint32_t a2 = __ldg(p + 4 + sub);
+            const uint32_t a3 = __ldg(p + 5 + sub);
+            const uint32_t dw_bits = is_odd ? (d_word >> 16) : (d_word & 0xffffu);
+            const float dw = __half2float(__ushort_as_half(static_cast<uint16_t>(dw_bits)));
+            const uint32_t w0 = is_odd ? a1 : __funnelshift_r(a0, a1, 16);
+            const uint32_t w1 = is_odd ? a3 : __funnelshift_r(a2, a3, 16);
+#pragma unroll
+            for (int t = 0; t < NCOLS; ++t) {
+                int sumi = STRATA_DP4A(int(w0), xq0[t], 0);
+                sumi = STRATA_DP4A(int(w1), xq1[t], sumi);
+                acc[r][t] = fmaf(dw * dx[t], float(sumi), acc[r][t]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        if (row0 + r >= n_out) break;
+#pragma unroll
+        for (int t = 0; t < NCOLS; ++t) {
+            float v = acc[r][t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) y[std::size_t(t) * std::size_t(n_out) + row0 + r] = v;
+        }
+    }
+#else
+    (void) w; (void) x; (void) y; (void) n_in; (void) n_out;
+#endif
+}
+
+template<typename F, int NCOLS>
+bool q8_warp_t_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    if constexpr (!std::is_same_v<F, SmallTraits<Q80Block, 8>> || NCOLS < 1 || NCOLS > 8) {
+        (void) w; (void) x; (void) y; (void) n_in; (void) n_out; (void) s;
+        return false;
+    } else {
+        const int mode = q8_warp_t_mode();
+        if (mode <= 0) return false;
+        if (n_in <= 0 || (n_in & 255) != 0 || n_out < 1024) return false;
+        if ((reinterpret_cast<uintptr_t>(w) & 3u) != 0 || (reinterpret_cast<uintptr_t>(x) & 3u) != 0) return false;
+        static int cc_ok[16] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void) cudaGetLastError(); return false; }
+        if (cc_ok[dev] == 0) {
+            int maj = 0;
+            const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess;
+            if (!ok) (void) cudaGetLastError();
+            cc_ok[dev] = (ok && strata::cc_major_of(maj) >= 8) ? 1 : -1;
+        }
+        if (cc_ok[dev] < 0) return false;
+        const dim3 threads(WARP, 4);
+        const auto* wb = reinterpret_cast<const uint8_t*>(w);
+        if (mode == 2 && n_out >= 2048) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);
+            q8_0_warp_gemv_kernel<NCOLS, 2, 1><<<blocks, threads, 0, s>>>(wb, x, y, n_in, n_out);
+        } else if (mode == 3) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 3) / 4);
+            q8_0_warp_gemv_kernel<NCOLS, 1, 2><<<blocks, threads, 0, s>>>(wb, x, y, n_in, n_out);
+        } else {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 3) / 4);
+            q8_0_warp_gemv_kernel<NCOLS, 1, 1><<<blocks, threads, 0, s>>>(wb, x, y, n_in, n_out);
+        }
+        return true;
+    }
+}
+#endif
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
+#if !defined(__HIPCC__)
+    if (q8_warp_t_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // v010 STRATA_Q8_WARP_T
+#endif
     if (b6_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_B6_MMVQ_ROWS
 #if !defined(__HIPCC__)
     if (q8_v70_launch<F, NCOLS>(w, x, y, n_in, n_out, s)) return;   // STRATA_Q8_V70 (Volta)
@@ -2658,6 +2785,16 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+#if !defined(__HIPCC__)
+    static const bool q8_warp_t1 = [] {
+        const char* e = std::getenv("STRATA_Q8_WARP_T1");
+        return e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    if (q8_warp_t1 && q8_warp_t_launch<SmallTraits<Weight, Qi>, 1>(w, x, y, n_in, n_out, s)) {
+        launch_check();
+        return;
+    }
+#endif
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
@@ -3857,12 +3994,20 @@ static int dense_i8_tc_min_t() {
     return v;
 }
 
+static int dense_i8_tc_min_out() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_OUT");
+        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 256;
+    }();
+    return v;
+}
+
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream) {
     // Clean-room MIT coalesced INT8 Tensor Core path (sm_80+: RTX 3090 & RTX 5090):
     // Evaluates T >= min_t (default 3; STRATA_DENSE_I8_TC=0 disables; STRATA_DENSE_I8_TC_MIN_T overrides)
     // up to T=16 in a single coalesced smem-staged weight pass using mma.m16n8k32/k16.
-    if (n_out >= 256 && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
+    if (n_out >= dense_i8_tc_min_out() && ncols >= dense_i8_tc_min_t() && ncols <= 64 &&
         dense_i8_tc_type_ok(ggml_type) && dense_i8_tc_decode_enabled()) {
         if (dense_i8_tc_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream)) {
             strata::dispatch::kernel(strata::dispatch::kDense, 30, ggml_type, n_in, n_out, ncols);

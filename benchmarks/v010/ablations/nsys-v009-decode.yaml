@@ -1,0 +1,21 @@
+runner: engine
+metadata:
+  name: nsys-v009-decode
+spec:
+  candidate: sakura
+  variants:
+    - name: baseline
+      parameters: {}
+  workload:
+    type: long_decode
+    seed: 42
+    repetitions: 1
+    max_tokens: 1024
+    context_lengths: [4096]
+  cache:
+    mode: cold
+  evaluation:
+    type: nonempty
+  metrics: [tokens, completion_tokens, actual_prompt_tokens, wall_ms, ttft_ms, prefill_tps, decode_tps, vram_mib, peak_vram_mib, expert_cache_hit]
+  ncu: true
+  instrument: nsys

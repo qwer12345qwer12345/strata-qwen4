@@ -8,6 +8,8 @@
 //      DFlash2 with --draft-conf > 0 or with the cost rule off) a copy of the old code returns the same window;
 //   3. the q rule.
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/df2_yield.hpp"
+#include "strata/spec/decode_audit.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -42,6 +44,37 @@ int old_rule(const WindowRuleIn& in) {
 }  // namespace
 
 int main() {
+    {
+        DecodeAudit audit;
+        check(audit.duplicates() == 0, "no grams before first 16 outputs");
+        for (int i = 0; i < 32; ++i) audit.append(i % 16);
+        check(audit.duplicates() == 1, "exact repeated span counted once");
+        for (int i = 0; i < 16; ++i) audit.append(i);
+        check(audit.duplicates() == 17, "overlapping repeats counted after first occurrence");
+        for (int i = 0; i < 9000; ++i) audit.append(i);
+        check(audit.ids.size() == DecodeAudit::limit, "audit storage bounded");
+    }
+    {
+        Df2Yield rule;
+        float p[7] = {1,1,1,1,1,1,1};
+        for (int cap = 1; cap <= 8; ++cap)
+            check(rule.choose(p, cap, 1, true) == cap, "certain guesses use all available rows");
+        p[0] = NAN;
+        check(rule.choose(p, 8, 3, false) == 3, "invalid confidence preserves baseline");
+        p[0] = 0;
+        check(rule.choose(p, 8, 3, true) == 1, "unreachable suffix adds no reward");
+        p[0] = 0.2f;
+        for (int i = 0; i < 64; ++i) rule.observe(p, 8, 0, rule.cost(8));
+        check(rule.choose(p, 2, 1, false) == 2 && rule.choose(p, 2, 1, true) == 1,
+              "calibration counts first rejection");
+        p[0] = 1;
+        check(rule.choose(p, 8, 1, true) == 8, "unverified suffix is censored");
+        const double before = rule.cost(2);
+        rule.observe(p, 2, 2, 1000);
+        check(rule.cost(2) == before, "impossible acceptance count ignored");
+        rule.observe(p, 2, 1, 1000);
+        check(rule.cost(2) > before && rule.cost(2) < before * 1.04, "bounded cost update");
+    }
     std::printf("window_rule_test\n");
     const float p[8] = {0.9f, 0.8f, 0.3f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
     {   // 1. the table

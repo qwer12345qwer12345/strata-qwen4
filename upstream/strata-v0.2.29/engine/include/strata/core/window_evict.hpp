@@ -16,4 +16,17 @@ inline int pick_window_victim(const bool* have, int max_t, int keep, int pinned)
     return 0;
 }
 
+struct WindowVictim { int bank, width; };
+
+// A graph in the other context bank cannot serve the current window, even
+// at the same width. Protect prelaunch conservatively in both banks.
+inline WindowVictim pick_context_victim(const bool* active, const bool* idle, int bank,
+                                        int max_t, int keep, int pinned) {
+    if (idle) {
+        const int t = pick_window_victim(idle, max_t, 0, pinned);
+        if (t) return {1 - bank, t};
+    }
+    return {bank, pick_window_victim(active, max_t, keep, pinned)};
+}
+
 }  // namespace strata::core
