@@ -157,6 +157,7 @@
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/df2_yield.hpp"
+#include "strata/spec/decode_audit.hpp"
 #include "strata/spec/ubtree.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -23432,6 +23433,12 @@ int main(int argc, char** argv) {
             const bool yield_on = yield_mode && req_df2 && !gated_proposal && !dc_learning &&
                                   o.draft_conf > 0 && S_mtp <= 8 && n_stages == 1;
             int yield_changes = 0;
+            static const bool audit_on = [] {
+                const char* v = std::getenv("STRATA_DECODE_AUDIT");
+                return v && v[0] == '1' && !v[1];
+            }();
+            strata::spec::DecodeAudit audit;
+            if (audit_on) audit.ids.reserve(strata::spec::DecodeAudit::limit);
             const int64_t decode_hits0 = drive.d.cache_hits;
             // CS-T: the RAM and file tiers of this request (the mmap source; 0 with the arena)
             const int64_t ram0 = src.ram_reads(), files0 = src.file_reads();
@@ -24840,6 +24847,7 @@ int main(int argc, char** argv) {
                     if (req_logprobs >= 0) emit_lp_line(ver, i, outv[(size_t) i], req_logprobs, req_allowed);
                     strata::core::progress_beat();
                     ++produced_n;
+                    if (audit_on) audit.append(outv[(size_t) i]);
                     if (sfx_on) sfx.append(outv[(size_t) i]);
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
                     eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end();
@@ -24871,6 +24879,13 @@ int main(int argc, char** argv) {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
+                    if (audit_on && !merged && T >= 1 && T <= 8) {
+                        auto& w = audit.widths[T - 1];
+                        ++w.windows;
+                        w.suffix += from_sfx;
+                        w.run_ms += msd(tw0, tw1);
+                        audit.bypass += dfr_lookup;
+                    }
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
@@ -25087,6 +25102,16 @@ int main(int argc, char** argv) {
                 exit_if_gpu_fatal(err);
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
+            }
+            if (audit_on && dec_windows > 0) {
+                std::fprintf(stderr, "strata decode audit: tokens=%zu repeated16=%zu bypass=%lld",
+                             audit.ids.size(), audit.duplicates(), (long long) audit.bypass);
+                for (int i = 0; i < 8; ++i) {
+                    const auto& w = audit.widths[i];
+                    if (w.windows) std::fprintf(stderr, " %d:%lld/%lld/%.4f", i + 1, (long long) w.windows,
+                                                (long long) w.suffix, w.run_ms / w.windows);
+                }
+                std::fprintf(stderr, "\n");
             }
             if (dec_timing && dec_windows > 0) {
                 if (yield_on) std::fprintf(stderr, "strata df2-yield: mode=%d changed=%d before lookup\n",

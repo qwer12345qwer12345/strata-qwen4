@@ -9,6 +9,7 @@
 //   3. the q rule.
 #include "strata/spec/window_rule.hpp"
 #include "strata/spec/df2_yield.hpp"
+#include "strata/spec/decode_audit.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -43,6 +44,16 @@ int old_rule(const WindowRuleIn& in) {
 }  // namespace
 
 int main() {
+    {
+        DecodeAudit audit;
+        check(audit.duplicates() == 0, "no grams before first 16 outputs");
+        for (int i = 0; i < 32; ++i) audit.append(i % 16);
+        check(audit.duplicates() == 1, "exact repeated span counted once");
+        for (int i = 0; i < 16; ++i) audit.append(i);
+        check(audit.duplicates() == 17, "overlapping repeats counted after first occurrence");
+        for (int i = 0; i < 9000; ++i) audit.append(i);
+        check(audit.ids.size() == DecodeAudit::limit, "audit storage bounded");
+    }
     {
         Df2Yield rule;
         float p[7] = {1,1,1,1,1,1,1};
