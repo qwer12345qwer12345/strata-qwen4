@@ -202,6 +202,8 @@ target_link_libraries(strata-vision-own-video-plan-test PRIVATE strata_vit_own)
 add_executable(strata-vision-own-compare compare_sve.cpp)
 # the clean resize (smart_resize, Pillow-exact bicubic, padded resize) against the frozen vectors (tests/data/clean_p2/image-vectors); no library needed
 add_executable(strata-vision-own-resize-vectors image_resize_vectors_test.cpp image_resize.cpp)
+# it links no library, so it does not inherit strata_vit_own's cxx_std_17, and the test walks a directory with std::filesystem
+target_compile_features(strata-vision-own-resize-vectors PRIVATE cxx_std_17)
 if(NOT MSVC)
   target_compile_options(strata-vision-own-resize-vectors PRIVATE -ffp-contract=off)
 else()
