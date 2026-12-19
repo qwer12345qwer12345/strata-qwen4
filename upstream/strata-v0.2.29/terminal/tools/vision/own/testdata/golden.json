@@ -3784,5 +3784,182 @@
    0,
    0
   ]
+ },
+ "vid_big": {
+  "file": "/Users/a1111/Documents/deepseek-harness/default-workspace/refs/qwen4-official/videos/vid_big.mp4",
+  "sha256": "7e64f1d7131409c0fa5563e71a7ae611c9853d0859fdf5452b9f06c9769f9d09",
+  "probe": {
+   "duration": 1.0,
+   "w": 2560,
+   "h": 2560,
+   "fps": 8.0,
+   "n": 8
+  },
+  "sampled_indices": [
+   0,
+   2,
+   5,
+   7
+  ],
+  "video_grid_thw": [
+   2,
+   156,
+   156
+  ],
+  "num_frames_sampled": 4,
+  "frame_seqlen": 6084,
+  "video_tokens_total": 12168,
+  "timestamps": [
+   0.125,
+   0.75
+  ],
+  "pixel_values_shape": [
+   48672,
+   1536
+  ],
+  "pixel_values_sum": -282028.75,
+  "input_ids": null,
+  "mm_token_type_ids": null,
+  "input_ids_length": 12211,
+  "marker_counts": {
+   "vision_start": 3,
+   "vision_end": 3,
+   "video_pad": 12168
+  },
+  "input_ids_note": "the official token sequence is 12211 tokens (frame_seqlen 6084 x 2 frame groups plus the prompt); omitted for size, its marker_counts and input_ids_length carry what the structure test needs.  Regenerate with refs/qwen4-official/gen_golden.py."
+ },
+ "vid_tiny": {
+  "file": "/Users/a1111/Documents/deepseek-harness/default-workspace/refs/qwen4-official/videos/vid_tiny.mp4",
+  "sha256": "67eed3a720b9288706bcf3ce32ca0b0de3ad7b1ed40ba0073136292feeb002e8",
+  "probe": {
+   "duration": 1.0,
+   "w": 16,
+   "h": 16,
+   "fps": 8.0,
+   "n": 8
+  },
+  "sampled_indices": [
+   0,
+   2,
+   5,
+   7
+  ],
+  "video_grid_thw": [
+   2,
+   2,
+   2
+  ],
+  "num_frames_sampled": 4,
+  "frame_seqlen": 1,
+  "video_tokens_total": 2,
+  "timestamps": [
+   0.125,
+   0.75
+  ],
+  "pixel_values_shape": [
+   8,
+   1536
+  ],
+  "pixel_values_sum": -36.988037109375,
+  "input_ids": [
+   248045,
+   8678,
+   198,
+   24342,
+   286,
+   4879,
+   369,
+   716,
+   310,
+   1496,
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   248053,
+   27,
+   15,
+   13,
+   16,
+   6283,
+   29,
+   248053,
+   248057,
+   248054,
+   27,
+   15,
+   13,
+   23,
+   6283,
+   29,
+   248053,
+   248057,
+   248054,
+   248054,
+   3710,
+   8311,
+   30,
+   248046,
+   198,
+   248045,
+   74455,
+   198,
+   248068
+  ],
+  "mm_token_type_ids": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   2,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   2,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ],
+  "input_ids_length": 45,
+  "marker_counts": {
+   "vision_start": 3,
+   "vision_end": 3,
+   "video_pad": 2
+  }
  }
 }
