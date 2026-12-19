@@ -27,16 +27,21 @@
 基线 = `v0.2.29` tag 树（上游布局，`engine/` 在根）。补丁用仓库根相对路径（`upstream/strata-v0.2.29/...`），重放时剥离前缀（`-p3`），从干净基线开始按全局编号顺序应用；已在源码上应用过的补丁不得重复应用。
 
     git clone --depth 1 --branch v0.2.29 https://github.com/Niko1221/Strata.git /tmp/strata-base
-    cd /tmp/strata-base && git am -p3 <repo>/patches/bugfix/*.patch
+    cd /tmp/strata-base && ls <repo>/patches/*/*.patch | sort | grep -v '/0006-' | xargs git am -p3
+
+`0006` 被排除在外，理由见下；其余按编号顺序全部应用。
 
 重放后校验源码树与本仓库 `upstream/strata-v0.2.29/` 一致（输出应为空）：
 
-    diff -r /tmp/strata-base/engine <repo>/upstream/strata-v0.2.29/engine
+    diff -r -x .git /tmp/strata-base <repo>/upstream/strata-v0.2.29
 
 ## 重放的已知例外
 
-以下两处是记录本身的既有状态，不是重放失败；在 `main` 上按全局编号重放也会遇到。
-
 - **`0006` 不参与上游树的重放。** 它改的是本仓库的 `patches/README.md`，路径不在 `upstream/strata-v0.2.29/` 下，`-p3` 剥不动（`git am` 报 `git diff header lacks filename information`）。仓库元数据补丁按 `-p1` 单独应用在仓库根；上面的示例命令只 glob `bugfix/`，恰好绕开了它，按编号重放全部目录则不会。
-- **`0001` 的改动不在本仓库的源码树里。** 它把 `engine/src/kernels/qsa_rows_bench.cpp` 的几何取自编译期常量，来自 `perf/*` 分支的血统（同题提交 `0e36b3b` 在 `perf/v009` 等分支上）；`main` 与本分支的源码树都还是硬编码的 `constexpr int NH = 24, HD = 256, ...`。因此重放后 `diff -r` 会只剩这一个文件的差异。要消除它，要么把该改动落到源码树（会给无关的引擎基准带来一次提交），要么把它移出本分支的记录——两者都跨分支，需先决定。
 - **源码树里的 `__pycache__` / `.pytest_cache` 会让 `diff -r` 多出 "Only in" 行。** 它们被 `upstream/strata-v0.2.29/.gitignore` 忽略，不会进提交，但在源码树内跑过 Python 测试就会出现；校验前清掉。
+
+除这两条外，按编号重放全部补丁后 `diff -r` 应为空。
+
+## 已废弃的编号
+
+- **`0001`（`bugfix/`，qsa_rows_bench 取自编译几何）已移出本记录，编号 0001 废弃、不复用。** 它来自 `perf/*` 分支的血统：同题提交 `0e36b3b`（blob `234f32d..77a5454`，与补丁体逐字相同）在 `perf/fb70-opt`、`perf/v009`、`perf/v012`、`origin/perf/v009`、`origin/perf/v010`、`origin/perf/v011` 上，改动没有丢。`main` 与本分支的源码树都还是硬编码的 `constexpr int NH = 24, HD = 256, ...`，所以这个补丁重放出来会与源码树差一个文件，上面写的 `diff -r` 校验永远过不了。要在某条分支上恢复它，从那些分支取 `0e36b3b` 的内容，按编号规范重新入册。
