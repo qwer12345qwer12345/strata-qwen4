@@ -1,0 +1,222 @@
+[
+  {
+    "id": "04ee5e104afa4a75acb317c6e62bc94f",
+    "model": "sakura-qwen4-35b-a3b-abliterated-ud-q6_k_xl",
+    "release": "v008",
+    "sha256": "dd9659a550358202347ad0c935e170df45ca9d6ce5aa4c039d0d16fc464f42e5",
+    "parameter_contract": "unregistered",
+    "declaration": {
+      "name": "v009-needle",
+      "ask": "Does the v009 SM86 Single MMA build recover the archive code at three depths under the inherited clean override?",
+      "overrides": {
+        "candidate": "sha256-dd9659a550358202347ad0c935e170df45ca9d6ce5aa4c039d0d16fc464f42e5"
+      },
+      "change": {
+        "STRATA_SM86_Q6K_DOWN_CLEAN": 1
+      },
+      "measure": {
+        "type": "needle_retrieval",
+        "lengths": [
+          32768
+        ],
+        "depths": [
+          0.1,
+          0.5,
+          0.9
+        ],
+        "seed": 42,
+        "max_tokens": 64
+      }
+    },
+    "outcome": "success",
+    "last_event": "PRODUCTION_READY",
+    "samples": [
+      {
+        "repeat": 0,
+        "record": null,
+        "label": "needle_retrieval",
+        "budget": 32768,
+        "depths": [
+          0.1
+        ],
+        "cycle": 0,
+        "position": 0,
+        "run": 0,
+        "key": "sm86_q6k_down_clean-1/r0/0",
+        "case": 0,
+        "variant": "sm86_q6k_down_clean-1",
+        "actual_prompt_tokens": 32696,
+        "cached_tokens": 0,
+        "tokens": 7,
+        "finish": "stop",
+        "ttft_ms": 10681.232,
+        "wall_ms": 10764.671,
+        "prefill_tps": 3075.3,
+        "decode_tps": 67.8,
+        "fresh_tokens": 32696,
+        "cache_mode": "cold",
+        "cache_valid": true,
+        "peak_vram_mib": 11713,
+        "vram_mib": 11713,
+        "expert_cache_hit": 57.5,
+        "prompt_sha256": "55fba315969379a1c144c1b0d4715db6291ae5803e62a570c1bafd0c51ac1b1d",
+        "output_sha256": "dfcec56a2ac951cc08a21477e0420b6d9539195e5c9c639182637a4233fed54d",
+        "passed": true,
+        "accuracy": 1,
+        "completion_tokens": 7,
+        "truncated": false,
+        "needle_hits": 1,
+        "needle_count": 1,
+        "needle_present": true,
+        "retrieval_accuracy": 1,
+        "exact_answer": true,
+        "status": "ok"
+      },
+      {
+        "repeat": 0,
+        "record": null,
+        "label": "needle_retrieval",
+        "budget": 32768,
+        "depths": [
+          0.5
+        ],
+        "cycle": 0,
+        "position": 0,
+        "run": 0,
+        "key": "sm86_q6k_down_clean-1/r0/1",
+        "case": 1,
+        "variant": "sm86_q6k_down_clean-1",
+        "actual_prompt_tokens": 32696,
+        "cached_tokens": 0,
+        "tokens": 7,
+        "finish": "stop",
+        "ttft_ms": 9967.352,
+        "wall_ms": 10011.124,
+        "prefill_tps": 3292.3,
+        "decode_tps": 126.6,
+        "fresh_tokens": 32696,
+        "cache_mode": "cold",
+        "cache_valid": true,
+        "peak_vram_mib": 11713,
+        "vram_mib": 11713,
+        "expert_cache_hit": 71.2,
+        "prompt_sha256": "3006579a2e2c586b4c35e0a9b7c5e68bf08897905dbd71ec653fb3e44b16e5f7",
+        "output_sha256": "a272f74dec7cb181738c2540405ab752e12b84272139fe4aceaa352d9d7e9252",
+        "passed": true,
+        "accuracy": 1,
+        "completion_tokens": 7,
+        "truncated": false,
+        "needle_hits": 1,
+        "needle_count": 1,
+        "needle_present": true,
+        "retrieval_accuracy": 1,
+        "exact_answer": true,
+        "status": "ok"
+      },
+      {
+        "repeat": 0,
+        "record": null,
+        "label": "needle_retrieval",
+        "budget": 32768,
+        "depths": [
+          0.9
+        ],
+        "cycle": 0,
+        "position": 0,
+        "run": 0,
+        "key": "sm86_q6k_down_clean-1/r0/2",
+        "case": 2,
+        "variant": "sm86_q6k_down_clean-1",
+        "actual_prompt_tokens": 32696,
+        "cached_tokens": 0,
+        "tokens": 7,
+        "finish": "stop",
+        "ttft_ms": 9368.02,
+        "wall_ms": 9432.242,
+        "prefill_tps": 3503.0,
+        "decode_tps": 94.0,
+        "fresh_tokens": 32696,
+        "cache_mode": "cold",
+        "cache_valid": true,
+        "peak_vram_mib": 11713,
+        "vram_mib": 11713,
+        "expert_cache_hit": 85.3,
+        "prompt_sha256": "805fe876984ec7d715a8f5f4454dcd09d464ada3178ecb95f2ae59e133b4067f",
+        "output_sha256": "d6bed97e08ec32996ec2b459a3754da1038b4692fabb4de8625c2036f917a7a8",
+        "passed": true,
+        "accuracy": 1,
+        "completion_tokens": 7,
+        "truncated": false,
+        "needle_hits": 1,
+        "needle_count": 1,
+        "needle_present": true,
+        "retrieval_accuracy": 1,
+        "exact_answer": true,
+        "status": "ok"
+      }
+    ]
+  },
+  {
+    "id": "6c6f10aba470462295b95a127ff6b9b4",
+    "model": "sakura-qwen4-35b-a3b-abliterated-ud-q6_k_xl",
+    "release": "v008",
+    "sha256": "dd9659a550358202347ad0c935e170df45ca9d6ce5aa4c039d0d16fc464f42e5",
+    "parameter_contract": "unregistered",
+    "declaration": {
+      "name": "v009-decode",
+      "ask": "Does the v009 SM86 Single MMA build sustain a 512-token decode with mode 8 on the live Q6_K pair?",
+      "overrides": {
+        "candidate": "sha256-dd9659a550358202347ad0c935e170df45ca9d6ce5aa4c039d0d16fc464f42e5"
+      },
+      "change": {
+        "STRATA_SM86_Q6K_DOWN_CLEAN": 1
+      },
+      "measure": {
+        "type": "long_decode",
+        "lengths": [
+          32768
+        ],
+        "seed": 42,
+        "max_tokens": 512
+      }
+    },
+    "outcome": "success",
+    "last_event": "PRODUCTION_READY",
+    "samples": [
+      {
+        "repeat": 0,
+        "record": null,
+        "label": "long_decode",
+        "budget": 32768,
+        "depths": [],
+        "cycle": 0,
+        "position": 0,
+        "run": 0,
+        "key": "sm86_q6k_down_clean-1/r0/0",
+        "case": 0,
+        "variant": "sm86_q6k_down_clean-1",
+        "actual_prompt_tokens": 32248,
+        "cached_tokens": 0,
+        "tokens": 512,
+        "finish": "length",
+        "ttft_ms": 9374.028,
+        "wall_ms": 12538.073,
+        "prefill_tps": 3455.6,
+        "decode_tps": 161.1,
+        "fresh_tokens": 32248,
+        "cache_mode": "cold",
+        "cache_valid": true,
+        "peak_vram_mib": 11713,
+        "vram_mib": 11713,
+        "expert_cache_hit": 83.0,
+        "prompt_sha256": "6488674a3af5367eff09581f491f771820522c14fcd2722dc9d2588d2c23319a",
+        "output_sha256": "7ad0bf59fdbba6e70f75594822f7c6c3ec4cb94065c72932f7d59ca381208f64",
+        "passed": true,
+        "accuracy": 1,
+        "completion_tokens": 512,
+        "truncated": true,
+        "status": "ok"
+      }
+    ]
+  }
+]

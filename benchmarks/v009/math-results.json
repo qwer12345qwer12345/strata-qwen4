@@ -1,0 +1,16 @@
+{
+  "dot_sse": {
+    "full": 1.3356008509,
+    "no_rotation": 1.7756980273,
+    "no_ls": 1.3519466647,
+    "no_low_byte": 3.2998984605
+  },
+  "split_values": 65279,
+  "rotated_pairs": 256,
+  "key_sse_absmax": 1.3843875361,
+  "key_sse_ls": 1.3748196437,
+  "grids": 8256,
+  "one_pass_incomplete": 6112,
+  "fixed_k_indices": 2048,
+  "budget_slots": 8
+}

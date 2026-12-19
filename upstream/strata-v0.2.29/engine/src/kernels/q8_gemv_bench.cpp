@@ -4,6 +4,7 @@
 // cycled to miss the GPU's last-level cache, as a layer's call does.
 //
 //     build/q8_gemv_bench [--cols 1,2,3,4,6] [--iters 50] [--bw GB/s]
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -20,12 +21,21 @@
 namespace K = strata::kernels;
 
 namespace {
+// dims from the compiled geometry (q4_lite); was Flash-Next's 2560/10240/6144/12288/320/640
+constexpr int64_t G_E = strata::core::kCompiledGeometry.n_embd;              // hidden
+constexpr int64_t G_C = strata::core::kCompiledGeometry.ssm_conv_channels;   // GDN qkv out
+constexpr int64_t G_V = strata::core::kCompiledGeometry.ssm_value_dim;       // GDN gate out / out-proj in
+constexpr int64_t G_Q = strata::core::kCompiledGeometry.n_head * strata::core::kCompiledGeometry.head_dim;
+constexpr int64_t G_KV = strata::core::kCompiledGeometry.n_head_kv * strata::core::kCompiledGeometry.head_dim;
+constexpr int64_t G_LR = strata::core::kCompiledGeometry.hc_lr;
+constexpr int64_t G_FF = strata::core::kCompiledGeometry.n_ff;
+constexpr int64_t G_VOC = strata::core::kCompiledGeometry.n_vocab;
 struct Shape { const char* what; int n_in, n_out; };
 const Shape SHAPES[] = {
-    {"GDN qkv 2560->10240", 2560, 10240},  {"GDN gate 2560->6144", 2560, 6144}, {"GDN/QSA out 6144->2560", 6144, 2560},
-    {"QSA q 2560->12288", 2560, 12288},    {"QSA k/v 2560->512", 2560, 512},    {"HC down 10240->320", 10240, 320},
-    {"HC up 320->10240", 320, 10240},      {"shared gate/up 2560->640", 2560, 640}, {"shared down 640->2560", 640, 2560},
-    {"head 2560->248320", 2560, 248320},
+    {"GDN qkv", (int)G_E, (int)G_C},       {"GDN gate", (int)G_E, (int)G_V},     {"GDN/QSA out", (int)G_V, (int)G_E},
+    {"QSA q", (int)G_E, (int)G_Q},         {"QSA k/v", (int)G_E, (int)G_KV},     {"HC down", (int)G_C, (int)G_LR},
+    {"HC up", (int)G_LR, (int)G_C},        {"shared gate/up", (int)G_E, (int)G_FF}, {"shared down", (int)G_FF, (int)G_E},
+    {"head", (int)G_E, (int)G_VOC},
 };
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(1); }
@@ -85,7 +95,7 @@ int main(int argc, char** argv) {
         cudaEvent_t e0, e1;
         cudaEventCreate(&e0);
         cudaEventCreate(&e1);
-        std::printf("\n%s: %.2f MB, %d copies\n", s.what, bytes / 1e6, copies);
+        std::printf("\n%s %d->%d: %.2f MB, %d copies\n", s.what, s.n_in, s.n_out, bytes / 1e6, copies);
         for (int c : cols) {
             K::native_quantize_q8_1(x, xq, s.n_in, c, st);
             for (int i = 0; i < 3; ++i) K::native_mmvq(8, w[i % copies], xq, y, s.n_in, s.n_out, c, st);

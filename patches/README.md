@@ -25,8 +25,19 @@
 
 基线 = `v0.2.29` tag 树（上游布局，`engine/` 在根）。补丁用仓库根相对路径（`upstream/strata-v0.2.29/...`），重放时剥离前缀（`-p3`），从干净基线开始按全局编号顺序应用；已在源码上应用过的补丁不得重复应用。
 
-    git clone --depth 1 --branch v0.2.29 https://github.com/Niko1221/Strata.git /tmp/strata-base
-    cd /tmp/strata-base && git am -p3 <repo>/patches/bugfix/*.patch
+```bash
+git clone --depth 1 --branch v0.2.29 https://github.com/Niko1221/Strata.git /tmp/strata-base
+# 在本仓库根目录，按文件名中的全局编号排序
+python3 - <<'PYTHON'
+from pathlib import Path
+import subprocess
+series = sorted(Path("patches").glob("*/*.patch"), key=lambda p: p.name)
+subprocess.run(["git", "-C", "/tmp/strata-base", "am", "-p3",
+                *(str(p.resolve()) for p in series)], check=True)
+PYTHON
+```
+
+v009 使用 0001 和 0015 起的连续增量。0002–0014 属于早先各研究分支，部分互相覆盖。0015 直接从 0001 之后导入 8b1137a 的源码差异，0029 再按适用条件加入单查询注意力。只应用本分支内的补丁。
 
 重放后校验源码树与本仓库 `upstream/strata-v0.2.29/` 一致（输出应为空）：
 

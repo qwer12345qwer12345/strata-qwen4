@@ -31,6 +31,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/qsa_capture.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -44,6 +45,7 @@
 #include <map>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::core {
@@ -527,6 +529,20 @@ public:
     bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
+    // STRATA_HOST_SUBDIAG=1 (a measuring build only): ms_host split into the window-entry block's wall and
+    // the host thread's CPU time inside it (wall >> cpu = scheduling preemption; cpu ~ wall = hidden work)
+    // and the k==0 PLE gather's wall.  Zero cost while unset.
+    double ms_entry_wall = 0, ms_entry_cpu = 0, ms_gather_wall = 0;
+    // STRATA_PLE_EG=2: the draft-time PLE gather.  generate.cpp's draft_next starts a gather of the PREDICTED
+    // window rows (the draft's tokens are known then); run() joins it at ple_rows-known time when this window's
+    // rows are a prefix (h_ple_ already holds them), else falls back to EG=1's helper-thread gather.  Bit-exact
+    // by construction: same rows, same order, same dst; the GPU reads h_ple_ only after a window flag, and the
+    // flag rises after the join.
+    std::thread ple_early_th;
+    bool ple_early_ok = true;
+    std::string ple_early_err;
+    std::vector<uint32_t> ple_early_rows;
+    void ple_begin_early(const uint32_t* rows, size_t nt);
     int64_t windows = 0;
     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
@@ -849,6 +865,24 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+    // STRATA_QSA_CAPTURE (research; off by default - nothing is allocated or captured without it): the indexer's
+    // real-tensor capture (kernels/qsa_capture.hpp's record format).  One pinned staging buffer per QSA layer;
+    // the window graph dumps into it (a gated kernel after the decode select's scores+topk - both select
+    // variants, no-op off-gate); run() appends the records once the window is synchronised - the STRATA_TAP_FILE
+    // pattern, decode being graphs.
+    bool cap_on_ = false;
+    strata::kernels::qsa_capture::Config cap_cfg_;
+    std::vector<float*> h_cap_;              ///< [n_qsa_layers] pinned staging buffers (qsa_capture::layout)
+    std::vector<void*> m_cap_dev_;           ///< their device aliases (the dump kernel's destination)
+    std::vector<std::FILE*> cap_files_;      ///< <dir>/cap-l<layer>.rec, one per QSA layer
+    int32_t* h_cap_gate_ = nullptr;          ///< mapped: stage_inputs sets it per window (the EVERY filter)
+    int32_t* d_cap_gate_ = nullptr;          ///< its device copy (a captured H2D node re-reads the mapped word)
+    uint64_t cap_seq_ = 0;                   ///< qualifying decode windows seen (the EVERY filter counts these)
+    uint64_t cap_bytes_ = 0;                 ///< bytes written so far (the MAX_MB cap)
+    bool cap_full_ = false;                  ///< MAX_MB reached: writing stops
+    void cap_write(int T, int64_t pos0);
+    void qsa_cap_hook(int64_t qi, int64_t nq, const float* pooled, const float* dead, const float* q_idx,
+                      const int32_t* steps, const float* scores, const int32_t* sel, cudaStream_t ns);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()

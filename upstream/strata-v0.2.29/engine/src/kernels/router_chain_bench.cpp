@@ -1,8 +1,9 @@
 // src/kernels/router_chain_bench.cpp - what the FFN-side router chain of one layer costs in a captured graph:
-// the router GEMV (bf16 [512][2560], T rows), the top-10, the doorbell publish; 48 layers' worth with distinct
-// weights (cold), as one graph, per-layer microseconds.  Bench only (no parity: the kernels are the engine's own).
+// the router GEMV (bf16 [n_expert][n_embd], T rows), the top-n_expert_used, the doorbell publish; n_layers' worth with
+// distinct weights (cold), as one graph, per-layer microseconds.  Bench only (no parity: the kernels are the engine's own).
 //
 //     build/router_chain_bench [T=2] [reps=20]
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -27,7 +28,9 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const int T = argc > 1 ? std::atoi(argv[1]) : 2;
     const int reps = argc > 2 ? std::atoi(argv[2]) : 20;
-    const int L = 48, N = 2560, NE = 512, KK = 10;
+    // the compiled geometry (q4_lite: 40 layers, 2048 in, 256 experts, top-8); was Flash-Next's 48/2560/512/10
+    const int L = (int) strata::core::kCompiledGeometry.n_layers, N = (int) strata::core::kCompiledGeometry.n_embd,
+              NE = (int) strata::core::kCompiledGeometry.n_expert, KK = (int) strata::core::kCompiledGeometry.n_expert_used;
     std::mt19937 rng(3);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<uint16_t> w((size_t) NE * N);

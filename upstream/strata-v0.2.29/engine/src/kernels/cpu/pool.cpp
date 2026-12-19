@@ -787,6 +787,11 @@ bool diag_pool_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_DIAG_POOL"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// STRATA_POOL_TICK_DIAG=1: per-ticket wake/gap/qspin/span timestamps (measuring build only; see TickW in pool.hpp).
+bool tick_diag_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_POOL_TICK_DIAG"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 // CBA: one plain global, written by the constructor and destructor of the pool that owns it; fine while pools are
 // built and destroyed on one thread (generate's measure pools, then the main one), an atomic owner if that changes.
 NumaSplitPlan g_numa_plan;
@@ -973,6 +978,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (n_ < 1) n_ = 1;
     scratch_.resize((size_t) n_);
     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
+    if (tick_diag_on()) tick_.reset(new TickW[(size_t) n_ + 1]);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
     wack_.reset(new std::atomic<uint32_t>[(size_t) n_]);
@@ -983,6 +989,14 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
     dep_.reset(new DepExpert[(size_t) kMaxSplitMulti]);
+    const auto env_one = [](const char* name) {
+        const char* v = std::getenv(name);
+        return v && std::strcmp(v, "1") == 0;
+    };
+    static_assert(ReadyExpertDag::max_experts >= kMaxSplitMulti &&
+                  ReadyExpertDag::capacity >= 2*kMaxTasks + 3*kMaxSplitMulti);
+    if (env_one("STRATA_POOL_READY")) ready_ = std::make_unique<ReadyExpertDag>();
+    ready_host_ = env_one("STRATA_POOL_READY_HOST");
     // STRATA_POOL_DEP: ON unless "0" (0.1.63: bit-exact, window -2.9%; =0 is the way back to the two-phase batch)
     dep_on_ = [] { const char* v = std::getenv("STRATA_POOL_DEP"); return v == nullptr || v[0] != '0'; }();
     // STRATA_NUMA_SPLIT: decided here, before any worker starts (a worker counts into its slice's `parked` from its
@@ -1096,8 +1110,50 @@ void ExpertPool::diag_pool_print(const char* why) {
                  hbusy / 1e6, (long long) htasks);
 }
 
+// STRATA_POOL_TICK_DIAG=1: the per-ticket decomposition (measuring build only).  wake = publish→first claim;
+// gap = previous ticket's end→claim (head_ CAS contention); qspin/qwork = dep_task's down-path wait / the
+// piggybacked quantization; busy = per-ticket compute; span = per-batch drain wall.  Per-worker sums are not
+// wall (workers run in parallel): busy/span is the utilization, and phase_ms − the worker-side shares leaves
+// the tail + re-park + dispatch residual.
+void ExpertPool::tick_print(const char* why) {
+    int64_t wake = 0, gap = 0, qspin = 0, qwork = 0, span = 0, busy = 0, tasks = 0, pfspan = 0;
+    int64_t hist[24] = {0};
+    for (int i = 0; i <= n_; ++i) {
+        wake += tick_[(size_t) i].wake.load(std::memory_order_relaxed);
+        gap += tick_[(size_t) i].gap.load(std::memory_order_relaxed);
+        qspin += tick_[(size_t) i].qspin.load(std::memory_order_relaxed);
+        qwork += tick_[(size_t) i].qwork.load(std::memory_order_relaxed);
+        span += tick_[(size_t) i].span.load(std::memory_order_relaxed);
+        pfspan += tick_[(size_t) i].pfspan.load(std::memory_order_relaxed);
+        for (int b = 0; b < 24; ++b) hist[b] += tick_[(size_t) i].hist[b].load(std::memory_order_relaxed);
+        busy += dg_w_[(size_t) i].busy.load(std::memory_order_relaxed);
+        tasks += dg_w_[(size_t) i].tasks.load(std::memory_order_relaxed);
+    }
+    std::fprintf(stderr,
+                 "strata tick-pool (%s): calls %lld phases %lld workers %d host_works %d | "
+                 "run_ms %.3f wp_before_ms %.3f phase_ms %.3f wp_after_ms %.3f quant_ms %.3f | "
+                 "wake_ms %.3f gap_ms %.3f qspin_ms %.3f qwork_ms %.3f busy_ms %.3f span_ms %.3f "
+                 "pfspan_ms %.3f tasks %lld\n",
+                 why, (long long) dg_calls_, (long long) dg_phases_, n_, host_works_ ? 1 : 0,
+                 dg_run_ns_ / 1e6, dg_wp_before_ns_ / 1e6, dg_phase_ns_ / 1e6, dg_wp_after_ns_ / 1e6,
+                 dg_quant_ns_ / 1e6,
+                 wake / 1e6, gap / 1e6, qspin / 1e6, qwork / 1e6, busy / 1e6, span / 1e6,
+                 pfspan / 1e6, (long long) tasks);
+    // the wake histogram, only the buckets that fired: b = log2 ns, so b<=11 is a spin-detect wake,
+    // b 12..18 a sleep/cv wake, b>18 a deschedule or an oversubscribed core.  Empty buckets are skipped,
+    // not a stop condition (the low buckets are always empty: no wake is under 2 ns).
+    char hb[512];
+    hb[0] = '\0';
+    int hn = 0;
+    for (int b = 0; b < 24 && hn < 440; ++b)
+        if (hist[b] != 0)
+            hn += std::snprintf(hb + hn, sizeof hb - (size_t) hn, " %d:%lld", b, (long long) hist[b]);
+    std::fprintf(stderr, "strata tick-pool (%s): wake_hist%s\n", why, hb);
+}
+
 ExpertPool::~ExpertPool() {
     if (diag_pool_on() && dg_calls_ > 0) diag_pool_print("end");
+    if (tick_diag_on() && dg_calls_ > 0) tick_print("end");
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
     if (g_numa_owner == this) {
@@ -1178,8 +1234,18 @@ void ExpertPool::worker(int id) {
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        if (diag_pool_on() && mode_ >= 5)
-            dg_w_[(size_t) id].wake.fetch_add(now_ns() - dg_pub_ns_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        if ((diag_pool_on() || tick_diag_on()) && mode_ >= 5) {
+            const int64_t wk = now_ns() - dg_pub_ns_.load(std::memory_order_relaxed);
+            dg_w_[(size_t) id].wake.fetch_add(wk, std::memory_order_relaxed);
+            if (tick_diag_on()) {
+                tick_[(size_t) id].wake.fetch_add(wk, std::memory_order_relaxed);
+                if (mode_ != 9) {   // a mode-9 batch has no publish stamp of its own: its "wake" would be stale
+                    int b = 0;
+                    while (b < 23 && (int64_t(1) << b) <= wk) ++b;
+                    tick_[(size_t) id].hist[b].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         parked_of(id).fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
 
         // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
@@ -1391,6 +1457,10 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
         if (id < 0 || id >= n_) return;
+        // STRATA_POOL_TICK_DIAG: this is the production batch shape (static slices), so the slice's wall goes to
+        // span/busy here, and mode 9's to pfspan.  The claim path below never runs for these batches.
+        const bool tkp = tick_diag_on() && (mode_ == 5 || mode_ == 6 || mode_ == 9);
+        const int64_t tp0 = tkp ? now_ns() : 0;
         wstate_[(size_t) id].store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
         else {
@@ -1400,23 +1470,48 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             if (r1 > r0)
                 for (int e = 0; e < nb; ++e) native_rows(e, r0, r1);
         }
+        if (tkp) {
+            const int64_t tp1 = now_ns();
+            if (mode_ == 9) tick_[(size_t) id].pfspan.fetch_add(tp1 - tp0, std::memory_order_relaxed);
+            else {
+                dg_w_[(size_t) id].busy.fetch_add(tp1 - tp0, std::memory_order_relaxed);
+                dg_w_[(size_t) id].tasks.fetch_add(1, std::memory_order_relaxed);
+                tick_[(size_t) id].span.fetch_add(tp1 - tp0, std::memory_order_relaxed);
+            }
+        }
         done_.fetch_add(1, std::memory_order_release);
         return;
     }
     const int s = numa_n_ == 0 ? 0 : id >= 0 ? wslice_[(size_t) id] : hslice_;
+    // STRATA_POOL_TICK_DIAG: span/gap per ticket (host = n_); the compute counter is DiagW::busy, which the tick
+    // gate also enables.  Both locals die with this drain call, i.e. per batch: the gap never spans the park.
+    const bool tk_on = tick_diag_on() && mode_ >= 5;
+    TickW* const tk = tk_on ? &tick_[(size_t) (id >= 0 ? id : n_)] : nullptr;
+    int64_t tk_first = 0, tk_prev = 0;
     for (;;) {
         // STRATA_NUMA_SPLIT: a mode-5/6 batch lives on the slice heads, any other on `head_`; the epoch tag makes the
         // other family's claim fail, so `mode_` is never read before a claim has succeeded (pool.hpp)
         int ci = numa_n_ > 0 ? claim_slice(epoch, s) : -1;
         const bool sliced = ci >= 0;
         if (!sliced) ci = claim(epoch);
-        if (ci < 0) break;
+        if (ci < 0) {
+            if (tk != nullptr && tk_first != 0) tk->span.fetch_add(now_ns() - tk_first, std::memory_order_relaxed);
+            break;
+        }
         const uint32_t i = (uint32_t) ci;
-        const bool dg_task = diag_pool_on() && mode_ >= 5;
-        const int64_t dg_t0 = dg_task ? now_ns() : 0;
+        const bool dg_task = (diag_pool_on() || tick_diag_on()) && mode_ >= 5;
+        const int64_t dg_t0 = (dg_task || tk != nullptr) ? now_ns() : 0;
+        if (tk != nullptr) {
+            if (tk_first == 0) tk_first = dg_t0;
+            else if (tk_prev != 0) tk->gap.fetch_add(dg_t0 - tk_prev, std::memory_order_relaxed);
+        }
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 0) {
+        if (mode_ == 10) {
+            // The epoch-tagged claim is a drain ticket, not a tile. It protects
+            // DAG storage from stale workers; all tickets finish before reset.
+            ready_drain(dg_task ? (id >= 0 ? id : n_) : -1);
+        } else if (mode_ == 0) {
             const ExpertJob& j = jobs_[i];
             s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
         } else if (mode_ == 1) {
@@ -1430,7 +1525,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
         } else if (mode_ == 8) {
             range_fn_(range_ctx_, (int) i);
         } else if (mode_ == 7) {
-            dep_task((int) i);   // BW-G: the one-batch layer call (STRATA_POOL_DEP)
+            dep_task((int) i, false, tk);   // BW-G: the one-batch layer call (STRATA_POOL_DEP)
         } else if (mode_ >= 5) {
             // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or another family's smaller expert)
@@ -1472,11 +1567,13 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 r += r1 - r0;
             }
         }
-        if (dg_task) {
+        if (dg_task && mode_ != 10) {   // mode 10 accounts per DAG task inside ready_drain, not per ticket
             DiagW& w = dg_w_[(size_t) (id >= 0 ? id : n_)];
-            w.busy.fetch_add(now_ns() - dg_t0, std::memory_order_relaxed);
+            const int64_t te = now_ns();
+            w.busy.fetch_add(te - dg_t0, std::memory_order_relaxed);
             w.tasks.fetch_add(1, std::memory_order_relaxed);
-        }
+            if (tk != nullptr) tk_prev = te;
+        } else if (tk != nullptr) tk_prev = now_ns();
         if (sliced) {
             NodeSync& ns = nsync_[(size_t) s];
             const uint32_t t = (uint32_t) ns.tasks;
@@ -1490,7 +1587,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
 }
 
 // BW-G: task i of a mode-7 batch (see DepExpert in pool.hpp): i < nb * k_gu = gate/up rows, then down rows.
-void ExpertPool::dep_task(int i) {
+// ready=true (mode 10, ReadyExpertDag): the DAG already ordered the dependencies — no gu_left spin, no quant piggyback.
+void ExpertPool::dep_task(int i, bool ready, TickW* tk) {
     const NativeFmt& f = *nfmt_;
     const int ngu = dep_nb_ * dep_k_gu_;
     if (i < ngu) {
@@ -1505,20 +1603,31 @@ void ExpertPool::dep_task(int i) {
             native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
         else
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
-        dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
+        if (!ready) dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_release);   // the rows above are visible to whoever sees the count reach 0
         return;
     }
     const int j = i - ngu;
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
-    while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
-    int expect = 0;
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
-        for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
-        d.quant.store(2, std::memory_order_release);
-    } else {
-        while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+    if (!ready) {
+        // STRATA_POOL_TICK_DIAG: the down path's wait (gu_left spin, then the quant flag) apart from the
+        // piggybacked quantization work of the CAS winner.
+        const int64_t w0 = tk != nullptr ? now_ns() : 0;
+        while (d.gu_left.load(std::memory_order_acquire) > 0) strata_cpu_pause();   // this expert's gate/up tasks all claimed earlier: one of them is running
+        const int64_t w1 = tk != nullptr ? now_ns() : 0;
+        int expect = 0;
+        if (d.quant.compare_exchange_strong(expect, 1, std::memory_order_acquire)) {
+            for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+            d.quant.store(2, std::memory_order_release);
+            if (tk != nullptr) {
+                tk->qspin.fetch_add(w1 - w0, std::memory_order_relaxed);
+                tk->qwork.fetch_add(now_ns() - w1, std::memory_order_relaxed);
+            }
+        } else {
+            while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
+            if (tk != nullptr) tk->qspin.fetch_add(now_ns() - w0, std::memory_order_relaxed);
+        }
     }
     const int h = (int) f.n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
@@ -1529,6 +1638,30 @@ void ExpertPool::dep_task(int i) {
         native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
     else
         native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+}
+
+// Mode 10 (STRATA_POOL_READY=1): a worker drains ready tasks until the DAG is empty. take() only ever hands out a
+// task whose dependencies are finished, so no worker spins on gu_left or the quant flag; finish() publishes the next
+// link (Quant after the last GU, the whole Down chain after Quant) with one CAS.
+void ExpertPool::ready_drain(int diagnostic_worker) {
+    ReadyExpertDag::Task task;
+    while (ready_->take(0, task)) {
+        const int64_t started = diagnostic_worker >= 0 ? now_ns() : 0;
+        if (task.kind == ReadyExpertDag::Kind::Gu)
+            dep_task(task.expert * dep_k_gu_ + task.part, true);
+        else if (task.kind == ReadyExpertDag::Kind::Quant) {
+            SplitBufMulti& sb = split_multi_[(size_t)task.expert];
+            for (int t = 0; t < mjobs_[task.expert].nt; ++t)
+                native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
+        } else
+            dep_task(dep_nb_ * dep_k_gu_ + task.expert * dep_k_dn_ + task.part, true);
+        if (diagnostic_worker >= 0) {
+            auto& w = dg_w_[(size_t)diagnostic_worker];
+            w.busy.fetch_add(now_ns() - started, std::memory_order_relaxed);
+            w.tasks.fetch_add(1, std::memory_order_relaxed);
+        }
+        ready_->finish(task);
+    }
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -1543,7 +1676,7 @@ void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
 }
 
 void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
-    const bool dg = diag_pool_on() && (mode == 5 || mode == 6 || mode == 7);
+    const bool dg = (diag_pool_on() || tick_diag_on()) && (mode == 5 || mode == 6 || mode == 7 || mode == 10);
     const int64_t dg_a = dg ? now_ns() : 0;
     wait_parked("before a phase");
     const int64_t dg_b = dg ? now_ns() : 0;
@@ -1552,7 +1685,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     per_worker_ = per_worker;
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
     const uint32_t e = begin_batch(n_tasks);
-    if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
+    if ((mode == 10 ? ready_host_ : host_works_) && !per_worker) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     const int64_t dg_c = dg ? now_ns() : 0;
     wait_parked("after a phase");
@@ -1636,6 +1769,11 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
+    thread_local bool doorbell_named = false;
+    if (!doorbell_named) {
+        strata::platform::name_this_thread("strata-doorbell");
+        doorbell_named = true;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
@@ -1649,6 +1787,18 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
             dep_nb_ = nb;
             dep_k_gu_ = (std::max)(1, (std::min)((int) f.n_ff, (per_phase + nb - 1) / nb));
             dep_k_dn_ = (std::max)(1, (std::min)((int) f.n_embd, (phase_tasks((int64_t) nb * f.n_embd) + nb - 1) / nb));
+            if (ready_) {
+                // Previous ready drains own tickets until they return. Never
+                // reset slots while any participant can still access this DAG.
+                wait_parked("before a ready DAG reset");
+                ready_->reset(nb, dep_k_gu_, dep_k_dn_, 1, spin_before_sleep_);
+                const auto a = std::chrono::steady_clock::now();
+                run_phase(10, n_ + (ready_host_ ? 1 : 0));
+                const auto b = std::chrono::steady_clock::now();
+                ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
+                if (diag_pool_on()) ++dg_batches_;
+                continue;
+            }
             for (int e = 0; e < nb; ++e) {
                 dep_[(size_t) e].gu_left.store(dep_k_gu_, std::memory_order_relaxed);
                 dep_[(size_t) e].quant.store(0, std::memory_order_relaxed);
@@ -1677,7 +1827,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         ms_multi_gu += std::chrono::duration<double, std::milli>(b - a).count();
         ms_multi_q += std::chrono::duration<double, std::milli>(c - b).count();
         ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
-        if (diag_pool_on()) {
+        if (diag_pool_on() || tick_diag_on()) {
             ++dg_batches_;
             dg_quant_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(c - b).count();
         }
@@ -1686,12 +1836,15 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
     mode_ = 0;
     const auto t_end = std::chrono::steady_clock::now();
     ms_drain_ += std::chrono::duration<double, std::milli>(t_end - t0).count();
-    if (diag_pool_on()) {
+    if (diag_pool_on() || tick_diag_on()) {
         ++dg_calls_;
         dg_experts_ += n;
         for (int e = 0; e < n; ++e) dg_entries_ += jobs[e].nt;
         dg_run_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t0).count();
-        if (dg_calls_ % 2000 == 0) diag_pool_print("running");
+        if (dg_calls_ % 2000 == 0) {
+            if (diag_pool_on()) diag_pool_print("running");
+            if (tick_diag_on()) tick_print("running");
+        }
     }
 }
 

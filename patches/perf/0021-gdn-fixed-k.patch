@@ -1,0 +1,162 @@
+From bdb6d3306d5268035bf96a5efca1b2124e69d4c5 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:24:11 +0800
+Subject: [PATCH] perf(gdn): restore fixed-K side projections for eligible SM86
+ Q8 windows
+
+---
+ .../engine/cmake/strata_gpu_engine.cmake      |  3 +
+ .../strata-v0.2.29/engine/src/core/verify.cpp | 38 ++++++++++-
+ .../engine/src/kernels/cuda/fixed_k.cu        | 64 +++++++++++++++++++
+ 3 files changed, 104 insertions(+), 1 deletion(-)
+ create mode 100644 upstream/strata-v0.2.29/engine/src/kernels/cuda/fixed_k.cu
+
+diff --git a/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake b/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
+index be6200a..638825d 100644
+--- a/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
++++ b/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
+@@ -109,6 +109,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+                           src/kernels/ngram.cpp
+                           src/ngram/ple_reader.cpp
+                           src/platform/direct_file.cpp)
++  if(STRATA_ENABLE_CUDA)
++    target_sources(strata_kernels PRIVATE src/kernels/cuda/fixed_k.cu)
++  endif()
+   if(STRATA_ENABLE_HIP)
+     target_sources(strata_kernels PRIVATE
+       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
+diff --git a/upstream/strata-v0.2.29/engine/src/core/verify.cpp b/upstream/strata-v0.2.29/engine/src/core/verify.cpp
+index 5104f17..84aaacf 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/verify.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/verify.cpp
+@@ -159,6 +159,12 @@ bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev,
+ }  // namespace strata::metal_engine
+ #endif
+ 
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
++#define STRATA_FIXED_K_CUDA 1
++// R3 fixed-K: sm_86 Q8_0 x Q8_1 K=2048 GDN projection kernel (src/kernels/cuda/fixed_k.cu); gated by gdn_fixed_k_on().
++extern "C" void fixed_run(const void* w, const void* x, float* y, int n, int t, cudaStream_t st);
++#endif
++
+ namespace strata::core {
+ namespace {
+ 
+@@ -456,6 +462,24 @@ bool batch_gdn_groups_on() { static const bool v = env_nonzero("STRATA_BATCH_GDN
+ #define g_batch_attn_rows (batch_attn_rows_on())
+ #define g_batch_gdn_groups (batch_gdn_groups_on())
+ bool batch_gdn_deferred_on() { static const bool v = env_on("STRATA_GDN_DEFERRED"); return v; }
++// STRATA_GDN_FIXED_K=1 (opt-in, default OFF): route the GDN side-proj QKV/Z projections through the fixed-K kernel
++// (fixed_k.cu) instead of mm()/native_mmvq() when the window is n==3 tokens and both weights are Q8 (native_type 8).
++#ifdef STRATA_FIXED_K_CUDA
++bool gdn_fixed_k_on() {
++    static const bool enabled = env_nonzero("STRATA_GDN_FIXED_K");
++    if (!enabled) return false;
++    int dev = -1;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
++    static thread_local int supported[64] = {};
++    if (!supported[dev]) {
++        int major = 0, minor = 0;
++        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
++            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return false;
++        supported[dev] = major == 8 && minor == 6 ? 1 : -1;
++    }
++    return supported[dev] == 1;
++}
++#endif
+ 
+ // every row of a batch window is another slot's (no slot has proposal rows)
+ bool one_row_per_slot(const int* rows, int S) {
+@@ -2436,9 +2460,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                         il_ready = true;
+                     }
+                     if (!branch(pfork_, cs, side2_, "fork")) return false;
+-                    mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
++#ifdef STRATA_FIXED_K_CUDA
++                    // STRATA_GDN_FIXED_K=1: the fixed-K kernel replaces both projections for n==3 windows; byte-exact
++                    // with mm()/native_mmvq() (engine-r2 W0/W3). Mirrors the R3 kit's r2go gate, narrowed to T3.
++                    const bool gdn_fk = n == 3 && gdn_fixed_k_on() && !batch_rec_ && !prof_on_ && !g_il && N == 2048 && C == 8192 &&
++                                        ZV == 4096 && wqkv->native_type == 8 && wg->native_type == 8 &&
++                                        !(g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C));
++                    if (gdn_fk) fixed_run(wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) C, n, (cudaStream_t) cs);
++                    else
++#endif
++                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                     if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
+                                                               (int) N, (int) ZV, n, side2_);
++#ifdef STRATA_FIXED_K_CUDA
++                    else if (gdn_fk) fixed_run(wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) ZV, n, (cudaStream_t) side2_);
++#endif
+                     else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
+                     if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
+                 }
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/fixed_k.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/fixed_k.cu
+new file mode 100644
+index 0000000..41d5856
+--- /dev/null
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/fixed_k.cu
+@@ -0,0 +1,64 @@
++// sm_86, direct Q8_0 x Q8_1. Use a single output row per CTA.
++// Each thread holds the two K positions it owns and keeps the original sum order.
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cstdint>
++namespace {
++struct W34 {half d; uint16_t q[16];};
++struct X36 {half2 ds; int q[8];};
++static_assert(sizeof(W34)==34 && sizeof(X36)==36);
++template<int T>
++__global__ void __launch_bounds__(128,4) k2048(const W34* __restrict__ w,const X36* x,float* y,int n) {
++    const int lane=threadIdx.x,warp=threadIdx.y,tid=32*warp+lane;
++    const int start=tid>>2, u=(tid&3)*2;
++    const int row=blockIdx.x;
++    int packed[2][2];
++    float weight[2];
++#pragma unroll
++    for(int it=0;it<2;it++){
++        auto& b=w[row*64+start+it*32];
++        weight[it]=__half2float(b.d);
++#pragma unroll
++        for(int h=0;h<2;h++){
++            int off=(u+h)*2;
++            packed[it][h]=int(uint32_t(b.q[off])|(uint32_t(b.q[off+1])<<16));
++        }
++    }
++    float sum[T]={};
++#pragma unroll
++    for(int it=0;it<2;it++){
++#pragma unroll
++        for(int t=0;t<T;t++){
++            auto &a=x[64*t+start+32*it];
++            int s=__dp4a(packed[it][0],a.q[u],0);
++            s=__dp4a(packed[it][1],a.q[u+1],s);
++            sum[t]+=weight[it]*__low2float(a.ds)*float(s);
++        }
++    }
++    __shared__ float others[3][T][32];
++    if(warp){
++#pragma unroll
++        for(int t=0;t<T;t++)others[warp-1][t][lane]=sum[t];
++    }
++    __syncthreads();
++    if(!warp){
++#pragma unroll
++        for(int t=0;t<T;t++){
++#pragma unroll
++            for(int j=0;j<3;j++)sum[t]+=others[j][t][lane];
++#pragma unroll
++            for(int width=16;width;width>>=1)sum[t]+=__shfl_xor_sync(0xffffffffu,sum[t],width,32);
++            if(!lane)y[t*n+row]=sum[t];
++        }
++    }
++}
++}
++extern "C" void fixed_run(const void* w,const void* x,float* y,int n,int t,cudaStream_t st){
++    if(t==2)k2048<2><<<n,dim3(32,4),0,st>>>((const W34*)w,(const X36*)x,y,n);
++    if(t==3)k2048<3><<<n,dim3(32,4),0,st>>>((const W34*)w,(const X36*)x,y,n);
++    if(t==4)k2048<4><<<n,dim3(32,4),0,st>>>((const W34*)w,(const X36*)x,y,n);
++    if(t==5)k2048<5><<<n,dim3(32,4),0,st>>>((const W34*)w,(const X36*)x,y,n);
++    if(t==6)k2048<6><<<n,dim3(32,4),0,st>>>((const W34*)w,(const X36*)x,y,n);
++    if(t==7)k2048<7><<<n,dim3(32,4),0,st>>>((const W34*)w,(const X36*)x,y,n);
++    if(t==8)k2048<8><<<n,dim3(32,4),0,st>>>((const W34*)w,(const X36*)x,y,n);
++}

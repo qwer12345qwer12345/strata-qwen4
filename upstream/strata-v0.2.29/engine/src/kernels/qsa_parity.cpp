@@ -37,7 +37,9 @@
 //     plus all 65,536 fp16 patterns in the reverse direction.
 //   * the pooled block keys: 1e-6.  The pooling and the norm are double on both sides and are bit-exact
 //     BEFORE the rotation; the residual is `rope_neox_apply` (f32, reused rather than re-implemented) against
-//     the reference's float64 rotation, the class round 189 measured at ~1e-7.
+//     the reference's float64 rotation, the class round 189 measured at ~1e-7.  Under STRATA_QSA_KEYF16 the
+//     pooled rows are stored fp16 and the bar moves to 1e-3 - the storage's own 2^-11 rounding - with every
+//     pooled read-back going through pooled_get.
 //   * the indexer scores: 1e-6 against Sum|dot_h| + |bias|, set by the fp32 storage of the pooled keys -
 //     2^-24 per element over a 128-term dot.
 //   * the selected ids: EXACT.  `docs/capture-format.md` L127 gives `indexer_ids` no tolerance.
@@ -105,6 +107,17 @@ std::vector<double> as_d(const std::vector<float>& v) { return std::vector<doubl
 std::vector<float> as_f(const std::vector<double>& v) {
     std::vector<float> o(v.size());
     for (size_t i = 0; i < v.size(); ++i) o[i] = (float) v[i];
+    return o;
+}
+
+// STRATA_QSA_KEYF16: the pooled rows are __half (2 B/elem); read `n` elements back as fp32.  The Dev<float>
+// allocation is 4 B/elem, so it holds the fp16 rows with room to spare.
+std::vector<float> pooled_get(const Dev<float>& d, size_t n) {
+    if (!strata::kernels::qsa_key_f16()) return d.get(n);
+    std::vector<uint16_t> h(n);
+    check(cudaMemcpy(h.data(), d.p, n * 2, cudaMemcpyDeviceToHost), "pooled fp16 read");
+    std::vector<float> o(n);
+    for (size_t i = 0; i < n; ++i) o[i] = f32_from_f16(h[i]);
     return o;
 }
 
@@ -581,7 +594,7 @@ int main(int argc, char** argv) {
             strata::kernels::indexer_key_append(draw.p, dpos.p, POS_BASE, dw_kn.p, EPS, bufs, S, dcos.p, dsin.p,
                                                 nullptr);
         }
-        const std::vector<float> got = dpooled.get(pooled_n), got_dead = ddead.get((size_t) IDXD);
+        const std::vector<float> got = pooled_get(dpooled, pooled_n), got_dead = ddead.get((size_t) IDXD);
         std::vector<double> terms;
         const std::vector<double> want = ref_pooled(rc, w_kn, EPS, (int) S.n_rot, THETA, Alt{}, &terms);
         const std::vector<double> want_raw = ref_pooled_raw(rc);
@@ -608,7 +621,10 @@ int main(int argc, char** argv) {
                 worst = std::max(worst, rel_terms(wv, (double) got[(size_t) b * IDXD + d], tm));
             }
         report("pooled block keys vs the reference", worst, "rel/|rope terms|");
-        if (!(worst <= 1e-6)) { std::printf("    *** over 1e-6 ***\n"); ++g_bad; }
+        // STRATA_QSA_KEYF16: the stored value is the fp32 one rounded to fp16 (2^-11 relative), so the bar
+        // moves from the rope residual to the storage's own rounding
+        const double pooled_bar = strata::kernels::qsa_key_f16() ? 1e-3 : 1e-6;
+        if (!(worst <= pooled_bar)) { std::printf("    *** over %g ***\n", pooled_bar); ++g_bad; }
 
         // (c) THE INCOMPLETE TAIL IS NOT POOLED: the two tail cells take the SPARE slot's score, which is cell
         //     0's key - not their own mean.  A rival reading that pools them would still fill every row.
@@ -701,16 +717,24 @@ int main(int argc, char** argv) {
     std::vector<float> bias((size_t) (n_bid + 1));
     for (auto& x : bias) x = rnd(8.0f);
     {
-        const std::vector<float> got_pooled = dpooled.get(pooled_n);
+        const std::vector<float> got_pooled = pooled_get(dpooled, pooled_n);
         const std::vector<double> p64 = as_d(got_pooled);
         const std::vector<double> q_idx64 = as_d(q_idx);
         const int64_t n_kv = NT;
         Dev<float> dp, dqi, dbias, dsc;
-        dp.put(got_pooled);
+        Dev<uint16_t> dph((size_t) got_pooled.size());
+        const bool kf3 = strata::kernels::qsa_key_f16();
+        if (kf3) {   // qsa_index reads the pooled rows as fp16 under the gate: upload them as fp16
+            std::vector<uint16_t> h(got_pooled.size());
+            for (size_t i = 0; i < got_pooled.size(); ++i) h[i] = f16_from_f32(got_pooled[i]);
+            dph.put(h);
+        } else {
+            dp.put(got_pooled);
+        }
         dqi.put(q_idx);
         dbias.put(bias);
         dsc.alloc((size_t) n_kv);
-        strata::kernels::qsa_index(dp.p, n_bid, dqi.p, dbias.p, S, n_kv, dsc.p, nullptr);
+        strata::kernels::qsa_index(kf3 ? (float*) dph.p : dp.p, n_bid, dqi.p, dbias.p, S, n_kv, dsc.p, nullptr);
         const std::vector<float> got = dsc.get((size_t) n_kv);
         const std::vector<double> want =
             ref_indexer_scores(p64, n_bid, q_idx64, IDXN, IDXD, bias, n_kv, Alt{});
@@ -1043,7 +1067,7 @@ int main(int argc, char** argv) {
         Dev<int32_t> dsel((size_t) T);
         strata::kernels::topk_512(dsc.p, T, S, T, dsel.p, nullptr);
         const std::vector<int32_t> sel_sparse = dsel.get((size_t) width);
-        const std::vector<float> pool32 = dpp.get(ppooled_n);
+        const std::vector<float> pool32 = pooled_get(dpp, ppooled_n);
         const std::vector<double> pool64 = as_d(pool32);
         const std::vector<double> q_idx64 = as_d(q_idx);
         const std::vector<double> sc_want =
@@ -1333,7 +1357,7 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(pos2.p, &tp, 4, cudaMemcpyHostToDevice), "p2");
             check(cudaGraphLaunch(ex2, nullptr), "launchA");
         }
-        const std::vector<float> afterA = pooled2.get((size_t) (nb2 + 2) * IDXD2);
+        const std::vector<float> afterA = pooled_get(pooled2, (size_t) (nb2 + 2) * IDXD2);
 
         // replay B: cells 4..7 through the SAME graph, which completes block 1
         for (int t = 4; t < 8; ++t) {
@@ -1343,7 +1367,7 @@ int main(int argc, char** argv) {
             check(cudaGraphLaunch(ex2, nullptr), "launchB");
         }
         check(cudaDeviceSynchronize(), "sync2");
-        const std::vector<float> afterB = pooled2.get((size_t) (nb2 + 2) * IDXD2);
+        const std::vector<float> afterB = pooled_get(pooled2, (size_t) (nb2 + 2) * IDXD2);
 
         std::printf("  %-44s %zu nodes for one call\n", "the pooled kernel is capturable", nodes2);
 
@@ -1370,8 +1394,11 @@ int main(int argc, char** argv) {
         std::printf("  %-44s %d of %zu differ\n", "the two pooled rows are different keys", rows_differ,
                     IDXD2);
         // A baked-in position would have written row 0 a second time and left row 1 at zero, so these two
-        // assertions together are the negative control for the refactor.
-        if (rows_differ != (int) IDXD2) ++g_bad;
+        // assertions together are the negative control for the refactor.  STRATA_QSA_KEYF16: fp16 storage can
+        // round two dims of distinct keys onto the same half, so the control only requires the rows to be
+        // DISTINCT (a baked-in position gives 0 of IDXD2), not every dim to differ.
+        const int rows_need = strata::kernels::qsa_key_f16() ? (int) (IDXD2 / 2) + 1 : (int) IDXD2;
+        if (rows_differ < rows_need) ++g_bad;
 
         check(cudaGraphExecDestroy(ex2), "exd");
         check(cudaGraphDestroy(g2), "gd");
@@ -1444,9 +1471,9 @@ int main(int argc, char** argv) {
                 strata::kernels::native_qsa_indexer_append_steps(drawAll.p, dposC.p, stride, (int) NB, BASE, dw_kn.p, EPS,
                                                                  bufsC, S, MC, sc, cs);
                 check(cudaStreamSynchronize(cs), "sync");
-                const std::vector<float> pc = pooledC.get(prows), dc = deadC.get((size_t) IDXD), tc = tailC.get(trows);
+                const std::vector<float> pc = pooled_get(pooledC, prows), dc = deadC.get((size_t) IDXD), tc = tailC.get(trows);
                 const std::vector<int32_t> bc = bposC.get(1);
-                const std::vector<float> pa2 = pooledA.get(prows), da2 = deadA.get((size_t) IDXD), ta2 = tailA.get(trows);
+                const std::vector<float> pa2 = pooled_get(pooledA, prows), da2 = deadA.get((size_t) IDXD), ta2 = tailA.get(trows);
                 const std::vector<int32_t> ba2 = bposA.get(1);
                 const bool same = std::memcmp(pc.data(), pa2.data(), pc.size() * 4) == 0 &&
                                   std::memcmp(dc.data(), da2.data(), dc.size() * 4) == 0 &&
@@ -1498,7 +1525,8 @@ int main(int argc, char** argv) {
                 check(cudaStreamSynchronize(cs), "sync");
                 bool same = true;
                 for (int i = 0; i < NL; ++i) {
-                    const std::vector<float> a1 = pr[i].get(prows), b1 = pl[i].get(prows), a2 = dr[i].get((size_t) IDXD),
+                    const std::vector<float> a1 = pooled_get(pr[i], prows), b1 = pooled_get(pl[i], prows),
+                                             a2 = dr[i].get((size_t) IDXD),
                                              b2 = dl[i].get((size_t) IDXD), a3 = tr[i].get(trows), b3 = tl[i].get(trows);
                     const std::vector<int32_t> a4 = br[i].get(1), b4 = bl[i].get(1);
                     same = same && std::memcmp(a1.data(), b1.data(), a1.size() * 4) == 0 &&
@@ -1510,7 +1538,7 @@ int main(int argc, char** argv) {
                 if (!same) ++g_bad;
             }
             check(cudaStreamSynchronize(cs), "sync");
-            const std::vector<float> pa = pooledA.get(prows), pb = pooledB.get(prows);
+            const std::vector<float> pa = pooled_get(pooledA, prows), pb = pooled_get(pooledB, prows);
             const std::vector<float> da = deadA.get((size_t) IDXD), db = deadB.get((size_t) IDXD);
             const std::vector<float> ta = tailA.get(trows), tbb = tailB.get(trows);
             const std::vector<int32_t> ba = bposA.get(1), bb = bposB.get(1);
@@ -1584,7 +1612,7 @@ int main(int argc, char** argv) {
             }
             check(cudaStreamSynchronize(cs), "sync");
             dead = dd.get((size_t) IDXD);
-            pooled0 = pooled.get((size_t) IDXD);
+            pooled0 = pooled_get(pooled, (size_t) IDXD);
         };
         std::vector<float> t_none, t_none_p, n_none, n_none_p;
         for (const Variant& var : variants) {
@@ -1605,7 +1633,10 @@ int main(int argc, char** argv) {
                 const float c0 = d < NROT ? row0c[(size_t) (d % HALF)] : 1.0f;
                 const float want = d < NROT ? t_none[(size_t) d] * c0 : t_none[(size_t) d];
                 tbad += std::memcmp(&td[(size_t) d], &want, 4) != 0;
-                pbad += std::memcmp(&tp[(size_t) d], &td[(size_t) d], 4) != 0;
+                // STRATA_QSA_KEYF16: pooled[0] is the dead value rounded to fp16 - compare the rounded one
+                const float tp_want = strata::kernels::qsa_key_f16() ? f32_from_f16(f16_from_f32(td[(size_t) d]))
+                                                                      : td[(size_t) d];
+                pbad += std::memcmp(&tp[(size_t) d], &tp_want, 4) != 0;
                 const double nwant = (double) n_none[(size_t) d] * (double) c0;
                 const double den = std::max(std::fabs(nwant), 1e-6);
                 nworst = std::max(nworst, std::fabs((double) nd[(size_t) d] - nwant) / den);

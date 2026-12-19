@@ -1,0 +1,449 @@
+From da60f7b74a70c9cdd22f9d061e83d3aa041d2f2a Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:24:11 +0800
+Subject: [PATCH] perf(verify): overlap PLE reads and reserve post-cache
+ allocations on explicit sizing
+
+Only reuse complete predictions. Fall back to actual rows on a failed read or thread creation failure. Skip speculative row allocations in the default helper path.
+---
+ .../engine/include/strata/core/verify.hpp     |  15 +++
+ .../engine/include/strata/kernels/ngram.hpp   |   4 +
+ .../include/strata/kernels/ple_prefix.hpp     |  12 ++
+ .../strata-v0.2.29/engine/src/core/verify.cpp | 111 +++++++++++++++++-
+ .../engine/src/kernels/ngram.cpp              |  27 +++++
+ .../engine/src/program/generate.cpp           |  62 +++++++---
+ 6 files changed, 210 insertions(+), 21 deletions(-)
+ create mode 100644 upstream/strata-v0.2.29/engine/include/strata/kernels/ple_prefix.hpp
+
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/core/verify.hpp b/upstream/strata-v0.2.29/engine/include/strata/core/verify.hpp
+index 6cdad20..4581764 100644
+--- a/upstream/strata-v0.2.29/engine/include/strata/core/verify.hpp
++++ b/upstream/strata-v0.2.29/engine/include/strata/core/verify.hpp
+@@ -45,6 +45,7 @@
+ #include <map>
+ #include <cstdint>
+ #include <string>
++#include <thread>
+ #include <vector>
+ 
+ namespace strata::core {
+@@ -528,6 +529,20 @@ public:
+     bool pcie_balance_on() const { return bal_ != nullptr && m_bal_ != nullptr; }
+ 
+     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
++    // STRATA_HOST_SUBDIAG=1 (a measuring build only): ms_host split into the window-entry block's wall and
++    // the host thread's CPU time inside it (wall >> cpu = scheduling preemption; cpu ~ wall = hidden work)
++    // and the k==0 PLE gather's wall.  Zero cost while unset.
++    double ms_entry_wall = 0, ms_entry_cpu = 0, ms_gather_wall = 0;
++    // STRATA_PLE_EG=2: the draft-time PLE gather.  generate.cpp's draft_next starts a gather of the PREDICTED
++    // window rows (the draft's tokens are known then); run() joins it at ple_rows-known time when this window's
++    // rows are a prefix (h_ple_ already holds them), else falls back to EG=1's helper-thread gather.  Bit-exact
++    // by construction: same rows, same order, same dst; the GPU reads h_ple_ only after a window flag, and the
++    // flag rises after the join.
++    std::thread ple_early_th;
++    bool ple_early_ok = true;
++    std::string ple_early_err;
++    std::vector<uint32_t> ple_early_rows;
++    void ple_begin_early(const uint32_t* rows, size_t nt);
+     int64_t windows = 0;
+     /// STRATA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
+     /// window), as one line; empty when off.
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/kernels/ngram.hpp b/upstream/strata-v0.2.29/engine/include/strata/kernels/ngram.hpp
+index c72a2c5..a5380f5 100644
+--- a/upstream/strata-v0.2.29/engine/include/strata/kernels/ngram.hpp
++++ b/upstream/strata-v0.2.29/engine/include/strata/kernels/ngram.hpp
+@@ -199,6 +199,10 @@ public:
+     bool collect(float* out2560, std::string& err);
+     /// Non-blocking prefetch of 16 rows for one token into the reader's row cache while the GPU is busy.
+     void prefetch_rows(const uint32_t* rows16);
++    /// STRATA_PLE_EG=3: queue kernel readahead (MADV_WILLNEED) for the pages of `nr` scattered rows, so a
++    /// gather that follows finds them warm instead of taking serial NVMe demand faults.  Mmap mode only;
++    /// a hint cannot change a value.  No-op when the table is locked or fully faulted.
++    void hint_rows(const uint32_t* rows, size_t nr);
+     void wait_prefetches();
+     /// Plan v0.3 P5: the rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
+     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/kernels/ple_prefix.hpp b/upstream/strata-v0.2.29/engine/include/strata/kernels/ple_prefix.hpp
+new file mode 100644
+index 0000000..1c5eb95
+--- /dev/null
++++ b/upstream/strata-v0.2.29/engine/include/strata/kernels/ple_prefix.hpp
+@@ -0,0 +1,12 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace strata::kernels {
++// Both lengths count row indices (all heads), not tokens.
++inline bool ple_covers(const uint32_t* prediction, size_t available, const uint32_t* window, size_t required) {
++    return required != 0 && required <= available &&
++           std::memcmp(prediction, window, required * sizeof(uint32_t)) == 0;
++}
++}  // namespace strata::kernels
+diff --git a/upstream/strata-v0.2.29/engine/src/core/verify.cpp b/upstream/strata-v0.2.29/engine/src/core/verify.cpp
+index 47e891e..5104f17 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/verify.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/verify.cpp
+@@ -52,6 +52,7 @@
+ #include "strata/core/nv8211.hpp"
+ #endif
+ #include <filesystem>
++#include "strata/kernels/ple_prefix.hpp"
+ 
+ // STRATA_QSA_CAPTURE (research; off by default): the indexer's real-tensor capture config, read once (the
+ // STRATA_QSA_ROWS pattern); an unusable value disables the facility with a warning - the engine keeps running.
+@@ -131,6 +132,7 @@ bool nv8211_batch_wide() {
+ #include <thread>
+ #include <vector>
+ #include <chrono>
++#include <ctime>
+ #include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -163,6 +165,19 @@ namespace {
+ constexpr float EPS = 1e-6f;
+ using Clock = std::chrono::steady_clock;
+ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
++// STRATA_HOST_SUBDIAG=1: the calling (host) thread's CPU time in ms — the entry block's wall vs its CPU
++// separates hidden work from a scheduling preemption.  Never called while unset.
++bool host_subdiag_on() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_HOST_SUBDIAG"); return v != nullptr && v[0] == '1'; }();
++    return on;
++}
++double thread_cpu_ms() {
++#if defined(CLOCK_THREAD_CPUTIME_ID)
++    timespec ts {};
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0) return ts.tv_sec * 1e3 + ts.tv_nsec * 1e-6;
++#endif
++    return 0;
++}
+ const bool g_dbg = std::getenv("STRATA_VERIFY_DEBUG") != nullptr;
+ inline bool g_lfuse() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE"); return v != nullptr && v[0] == '1'; }(); return on; }
+ // STRATA_ROUTE_RESIDENT=<margin logits> (+ STRATA_ROUTE_RESIDENT_RANKS=lo-hi, default 6-9): residency-biased routing.
+@@ -822,6 +837,7 @@ void Verifier::diag(std::FILE* f) const {
+ 
+ 
+ Verifier::~Verifier() {
++    if (ple_early_th.joinable()) ple_early_th.join();   // STRATA_PLE_EG=2: no draft-time gather may outlive the table
+ #if defined(STRATA_GPU_METAL)
+     strata::metal_engine::window_destroy(metal_);
+     metal_ = nullptr;
+@@ -4493,6 +4509,21 @@ bool Verifier::capture(int T, std::string& err) {
+         }
+         std::fprintf(stderr, "strata tdr-probe: the %d-token window graph has %zu nodes, %zu of them kernels\n", T, nn, nk);
+     }
++#endif
++    // Diagnostic (STRATA_GRAPH_DOT_DIR, a measuring build only): this window's graph topology, after the last
++    // graph edit (node priorities) and before instantiate destroys the graph object.  flags=0, no export in a
++    // replay, no forced sync.  capture() is cached per (T, tree, sel_long, ar) key, so each dump is the first
++    // capture of that shape; gen counts an eviction's re-capture.
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
++    if (const char* dot_dir = std::getenv("STRATA_GRAPH_DOT_DIR"); dot_dir != nullptr && dot_dir[0] != '\0') {
++        static std::atomic<int> dot_gen{0};
++        char dot_path[640];
++        std::snprintf(dot_path, sizeof dot_path, "%s/win_T%d_%s_sl%d_%s_g%d.dot", dot_dir, T,
++                      is_tree ? "tree" : "flat", sel_long_, ar_off_ ? "nr" : "ar", dot_gen.fetch_add(1));
++        const cudaError_t de = cudaGraphDebugDotPrint(graph, dot_path, 0);
++        std::fprintf(stderr, "strata verify: DOT %s: %s\n", dot_path,
++                     de == cudaSuccess ? "exported" : cudaGetErrorString(de));
++    }
+ #endif
+     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
+     cudaGraphDestroy(graph);
+@@ -4704,6 +4735,25 @@ bool Verifier::capture_commit(std::string& err) {
+     return made;
+ }
+ 
++// STRATA_PLE_EG=2: start the PLE gather for the rows the next window is predicted to hold, during the draft
++// (the host is between rounds; the GPU is done with the draft graph).  run() re-checks the prefix when the
++// real ple_rows are known and falls back when the window rule changed the tokens.
++void Verifier::ple_begin_early(const uint32_t* rows, size_t nt) {
++    if (!rows || !nt || !ss_ || !ss_->ple.ready() || !ple_stage() || !h_ple_ || max_t_ <= 0) return;
++    nt = std::min(nt, (size_t) max_t_);   // h_ple_ holds max_t_ rows; a window can never use more
++    if (ple_early_th.joinable()) ple_early_th.join();   // a stale round's gather (an error path left it)
++    ple_early_rows.assign(rows, rows + nt * (size_t) strata::kernels::PLE_N_HEADS);
++    ple_early_ok = true;
++    ple_early_err.clear();
++    try {
++        ple_early_th = std::thread([this, nt] {
++            if (!ss_->ple.table->gather_batch(ple_early_rows.data(), nt, h_ple_, ple_early_err)) ple_early_ok = false;
++        });
++    } catch (const std::system_error&) {
++        // run() gathers the actual window if there is no speculative worker.
++    }
++}
++
+ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+     using namespace strata::kernels;
+     const ModelGeometry& g = *g_;
+@@ -5047,6 +5097,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     }
+     VDBG("captured; staging\n");
+     const Clock::time_point t0 = Clock::now();
++    const double entry_cpu0 = host_subdiag_on() ? thread_cpu_ms() : 0;
+     if (!pre && !staged_) stage_inputs(T, tokens, pos0);
+     staged_ = false;
+ #ifdef STRATA_WITH_LOOP
+@@ -5081,6 +5132,49 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+             }
+         }
+     }
++    // STRATA_PLE_EG (bit-exact): get this window's PLE rows off the k == 0 flag chain.
++    //   =1 (default): a helper thread gathers from here (ple_rows are known), overlapping the launch and Layer 0's
++    //       doorbell/plan/pool; k == 0 only joins.  Measured (W23/W25, production fingerprint): gather 0.714 ->
++    //       0.481 ms/window, ms/win -2.9%.  A spawn failure leaves ple_th unjoinable and the k == 0 site gathers
++    //       synchronously (the pre-EG path).
++    //   =0: the pre-EG behaviour -- gather at k == 0 on this thread (escape hatch).
++    //   =2: draft-time gather of the predicted rows + prefix-match join.  REJECTED (W24 + W24-replication):
++    //       ms/win 13.85/13.86 vs =1's 13.63 -- the prefix match rarely hits (suffix/deferred drafts return
++    //       before the row collection), so a mismatching window pays =1's cost plus a wasted draft-phase gather.
++    //   =3: =1 plus a MADV_WILLNEED hint before the gather.  REJECTED (W25): gather 0.429 vs 0.481 -- inside
++    //       the per-window noise, 2/10 requests worse; readahead is an async hint and does not land in time.
++    // The GPU reads h_ple_ only after a flag of this window, and every such flag rises after the join, so the
++    // order is unchanged: same rows, same order, same bits.  The guard joins on every return path.
++    static const int ple_eg = [] { const char* v = std::getenv("STRATA_PLE_EG"); return v != nullptr ? std::atoi(v) : 1; }();
++    bool ple_entry_done = false;   // h_ple_ already holds this window's rows (EG=2's draft-time gather)
++    if (ple_eg >= 2 && do_ple && ple_early_th.joinable()) {
++        ple_early_th.join();
++        // A shorter prediction leaves stale rows in h_ple_. Retry the entire
++        // actual window on any miss, including failed speculative reads.
++        ple_entry_done = ple_early_ok && ple_covers(ple_early_rows.data(), ple_early_rows.size(),
++                                                   ple_rows, (size_t) T * PLE_N_HEADS);
++    }
++    std::thread ple_th;
++    bool ple_ok = true;
++    std::string ple_err;
++    struct PleJoin {
++        std::thread* th;
++        ~PleJoin() { if (th->joinable()) th->join(); }
++    } ple_join{&ple_th};
++    if (ple_eg >= 1 && !ple_entry_done && do_ple && !pre && !ar_on() && !peer_autonomous_) {
++        try {
++            ple_th = std::thread([&, this] {
++                // STRATA_PLE_EG=3: queue readahead for these rows first.  The gather is dominated by NVMe demand
++                // faults on pages evicted from the 20 GiB mmap (90-byte rows scattered over pages); readahead
++                // reads them in parallel, so the gather's faults land on warm pages.  A hint changes no value.
++                if (ple_eg >= 3)
++                    ss.ple.table->hint_rows(ple_rows, (size_t) T * PLE_N_HEADS);
++                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, ple_err)) ple_ok = false;
++            });
++        } catch (const std::system_error&) {
++            // Out of threads: ple_th stays unjoinable, so the k == 0 site gathers synchronously (the pre-EG path).
++        }
++    }
+ #if defined(STRATA_VERIFY_HGL)
+     std::optional<HostGraphLaunch> launch_o;   // (not set when the previous stage launched this window already)
+ #endif
+@@ -5115,7 +5209,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         if (trace_h_ != nullptr) std::memset(trace_h_, 0, trace_n_ * 8);   // #649: this window's breadcrumbs only
+         std::atomic_thread_fence(std::memory_order_seq_cst);
+         trace_ev("WINDOW", -1, -1, pos0 * 16 + T);
+-        ms_host += ms_since(t0);
++        const double w_entry = ms_since(t0);
++        ms_host += w_entry;
++        if (host_subdiag_on()) { ms_entry_wall += w_entry; ms_entry_cpu += thread_cpu_ms() - entry_cpu0; }
+         VDBG("staged; launching\n");
+         if (h_bal_ != nullptr) std::memset(h_bal_, 0, (size_t) bal_p_.size() * 4 * 8);   // this window's stamps only
+         if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+@@ -5374,11 +5470,18 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         // Layer 0's VRAM experts, and before raising *flag = 1), the NVMe PLE reads overlap with both
+         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
+         if (k == 0 && do_ple) {
+-            const Clock::time_point tp = Clock::now();
+-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
++            if (!ple_entry_done) {
++                const Clock::time_point tp = Clock::now();
++                if (ple_th.joinable()) {   // STRATA_PLE_EG: the helper gathered while this thread served Layer 0
++                    ple_th.join();
++                    if (!ple_ok) { err = ple_err.empty() ? "verify: the early PLE gather failed" : ple_err; return false; }
++                } else if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
++                const double w_gather = ms_since(tp);
++                ms_host += w_gather;
++                if (host_subdiag_on()) ms_gather_wall += w_gather;
++            }
+             std::atomic_thread_fence(std::memory_order_seq_cst);
+             strata_store_fence();
+-            ms_host += ms_since(tp);
+         }
+         if (!(test_stall && k + 1 == steps)) {
+             if (!sink_.peer_signals_flag) *flag = want;
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/ngram.cpp b/upstream/strata-v0.2.29/engine/src/kernels/ngram.cpp
+index 7e62cf0..e7afef2 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/ngram.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/ngram.cpp
+@@ -582,6 +582,33 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
+ #endif
+ }
+ 
++// STRATA_PLE_EG=3: queue kernel readahead for the pages of scattered rows (the same hint gather_batch's large
++// batches use, exposed for a caller that knows the rows before it gathers).  A hint cannot change a value.
++void PleTable::hint_rows(const uint32_t* rows, size_t nr) {
++    if (rows == nullptr || nr == 0) return;
++    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
++    if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
++#if defined(_WIN32)
++    constexpr size_t kWinHint = 4096;
++    WIN32_MEMORY_RANGE_ENTRY ranges[kWinHint];
++    ULONG_PTR n = 0;
++    for (size_t i = 0; i < nr && n < kWinHint; ++i) {
++        if (rows[i] >= impl_->n_rows) continue;
++        ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
++        ranges[n].NumberOfBytes = impl_->rb;
++        ++n;
++    }
++    if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
++#else
++    for (size_t i = 0; i < nr; ++i) {
++        if (rows[i] >= impl_->n_rows) continue;
++        const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
++        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
++        (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
++    }
++#endif
++}
++
+ void PleTable::close() {
+     wait_prefetches();
+     impl_->reader.close();
+diff --git a/upstream/strata-v0.2.29/engine/src/program/generate.cpp b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+index b047530..b36bf3b 100644
+--- a/upstream/strata-v0.2.29/engine/src/program/generate.cpp
++++ b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+@@ -9840,6 +9840,21 @@ int main(int argc, char** argv) {
+     bool wddm_discrete = false;
+     int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
+     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
++    // What the load allocates AFTER the cache, on every sizing path: the prompt path's own buffers when it does not
++    // borrow, and the draft head that binds after the cache (0.1.27's CJK subset made the head and logits ~110-180
++    // MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)).  The auto branch prices
++    // the late allocation on top (#4474 / #6128); the explicit path prices these two below, at the sizing.  (With a
++    // layer split the slot drafters bind on the last stage, whose cache is sized from what is free there.)
++    const int64_t prefill_mib = owned_prefill_mib();
++    int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
++                           ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
++                           : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
++    if (stages.empty())
++        for (const auto& d : slot_mtp)
++            mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
++#if defined(STRATA_HAVE_DFLASH2)
++    if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
++#endif
+     if (o.expert_cache < 0) {
+         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
+         if (g_warm_thr.joinable()) g_warm_thr.join();
+@@ -9952,19 +9967,6 @@ int main(int argc, char** argv) {
+                 (void) cudaGetLastError();
+             }
+         }
+-        const int64_t prefill_mib = owned_prefill_mib();
+-        // the draft layer's head and logits are allocated when it binds, after this: 0.1.27's CJK subset made them
+-        // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
+-        int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
+-                               ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab)
+-                               : (mtp_first && last_st->head.loaded()) ? (int64_t) mtp.bind_bytes(last_st->head.row_bytes(), n_vocab) : 0;
+-        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+-        if (stages.empty())
+-            for (const auto& d : slot_mtp)
+-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+-#if defined(STRATA_HAVE_DFLASH2)
+-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+-#endif
+         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
+         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
+         // Heterogeneous packs (GSQ-RCO, UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix larger outlier layers with
+@@ -10212,7 +10214,6 @@ int main(int argc, char** argv) {
+         // slots instead and `prefill_mib` is 0, so only the reserve is checked)
+         size_t free_b = 0, total_b = 0;
+         free_b = strata::core::device_free_bytes(); (void) total_b;
+-        const int64_t prefill_mib = owned_prefill_mib();
+         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + pipe_first;
+         const int64_t fit = std::max<int64_t>(((int64_t) free_b - reserve) / (int64_t) nibble_max_slot_bytes(), 0);
+         if (o.expert_cache > fit) {
+@@ -10224,6 +10225,13 @@ int main(int argc, char** argv) {
+             o.expert_cache = (int) fit;
+         }
+     }
++    // The invariant of the sizing above: post-cache allocations are budgeted on EVERY path, auto and explicit alike.
++    // The explicit path had none: --expert-cache N sized against raw free VRAM, and the draft head that binds after
++    // the cache ("the draft vocabulary's head rows do not fit") came out of whatever the cache left.  The late
++    // allocation is priced as the auto path prices it (the explicit path does not probe WDDM: wddm_discrete stays
++    // false here, so this is kLateAllocMib, 0 under STRATA_DEFAULTS=026).
++    if (!auto_cache)
++        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + (strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib) << 20);
+     // plan v0.3 P6: a native pack's blobs differ per layer, so the same VRAM holds more experts than slots of
+     // the largest blob would. The shared cache below sizes slots in profile order.
+     // #369: that list does not match --expert-cache-per-layer. A range is layer * quota + n, so a size cut for
+@@ -10285,11 +10293,16 @@ int main(int argc, char** argv) {
+         // held one slot fewer than asked (--expert-cache 1: none)
+         const uint64_t budget = (uint64_t) o.expert_cache * ((nibble_max_slot_bytes() + 255) / 256 * 256);
+         uint64_t used = 0;
+-        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first +
+-                                 (auto_cache && post_cache_extra_b > 0 ? (size_t) post_cache_extra_b : 0);
++        // keep_free: the reserve, the pipeline windows and the post-cache allocations on EVERY path (the invariant
++        // above): the draft head binds after the cache and must not come out of what the cache leaves.
++        const size_t keep_free = ((size_t) o.vram_reserve_mib << 20) + (size_t) pipe_first + (size_t) post_cache_extra_b;
+         size_t free_room = free_b > keep_free ? free_b - keep_free : 0;
+         const uint64_t cap = auto_cache ? (uint64_t) free_room : std::min<uint64_t>(budget, (uint64_t) free_room);
+         for (const auto& pr : profile) {
++            // --expert-cache N is N slots on the explicit path: a same-shape profile that ranks more pairs (the
++            // learned one, #477) must not pack more slots into the same byte budget - the cache the user configured
++            // stays the cache the user configured, whichever profile of this model loads.
++            if (!auto_cache && (int64_t) sized_slots.size() >= o.expert_cache) break;
+             const uint64_t b = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(pr.first), slot_guard);
+             if (used + b > cap) break;
+             used += b;
+@@ -23323,14 +23336,16 @@ int main(int argc, char** argv) {
+             const Clock::time_point d0 = Clock::now();
+             // STRATA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
+             static const bool dec_timing = std::getenv("STRATA_DECODE_TIMING") != nullptr;
++            static const bool dec_subdiag = std::getenv("STRATA_HOST_SUBDIAG") != nullptr;
+             struct DecSnap {
+                 double wait, pool, host, plan, actq, jobs, run;
+                 int64_t misses, entries, hits, pcie;
++                double entry_wall, entry_cpu, gather_wall;   // STRATA_HOST_SUBDIAG=1
+             };
+             auto dec_snap = [&]() {
+                 return DecSnap{ver.ms_wait, ver.ms_pool, ver.ms_host, drive.d.ms_plan, drive.d.ms_actq, drive.d.ms_jobs,
+                                drive.d.ms_run, drive.d.multi_misses, drive.d.multi_entries, drive.d.cache_hits,
+-                               drive.d.pcie_experts};
++                               drive.d.pcie_experts, ver.ms_entry_wall, ver.ms_entry_cpu, ver.ms_gather_wall};
+             };
+             const DecSnap ds0 = dec_snap();
+             double dt_run = 0, dt_commit = 0, dt_draft = 0;
+@@ -25003,6 +25018,10 @@ int main(int argc, char** argv) {
+                                  (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L),
+                                  dt_adapt_wait / w, dt_adapt_join / w, (double) ((ajob ? a_swapped : adapt_nswaps) - dt_sw0) / w);
+                 }
++                if (dec_subdiag)
++                    std::fprintf(stderr, "strata host subdiag: entry_wall %.3f entry_cpu %.3f gather_wall %.3f ms/window\n",
++                                 (d1.entry_wall - ds0.entry_wall) / w, (d1.entry_cpu - ds0.entry_cpu) / w,
++                                 (d1.gather_wall - ds0.gather_wall) / w);
+                 if (aov)
+                     std::fprintf(stderr, "strata decode adapt overlap: %lld windows took swaps still landing, a layer waited %.2f ms in all so far\n",
+                                  (long long) aov_flips, ver.ms_gate);
+@@ -26735,15 +26754,24 @@ int main(int argc, char** argv) {
+                             ++n_pf;
+                         }
+                         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
++                        // STRATA_PLE_EG=2: collect the predicted window's rows and hand them to the Verifier's
++                        // draft-time gather.  The window rule may still change the tokens (a suffix match, a
++                        // narrower T), so run() re-checks the prefix at ple_rows-known time and falls back.
++                        static const int ple_eg_gen = [] { const char* v = std::getenv("STRATA_PLE_EG"); return v != nullptr ? std::atoi(v) : 0; }();
++                        std::vector<uint32_t> early_rows;
++                        if (ple_eg_gen == 2) early_rows.reserve(((size_t) 1 + (size_t) n_pf) * strata::kernels::PLE_N_HEADS);
+                         auto pf = [&](int32_t tok) {
+                             uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                             strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                             prev[0] = prev[1];
+                             prev[1] = tok;
+                             ss.ple.table->prefetch_rows(rows16);
++                            if (ple_eg_gen == 2) early_rows.insert(early_rows.end(), rows16, rows16 + strata::kernels::PLE_N_HEADS);
+                         };
+                         pf(outv[(size_t) a_]);
+                         for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
++                        if (ple_eg_gen == 2 && !early_rows.empty())
++                            ver.ple_begin_early(early_rows.data(), early_rows.size() / strata::kernels::PLE_N_HEADS);
+                     }
+                 }
+                 return true;

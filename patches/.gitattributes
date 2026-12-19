@@ -1,0 +1,2 @@
+# format-patch context has a required leading space, even on blank lines.
+*.patch -whitespace
