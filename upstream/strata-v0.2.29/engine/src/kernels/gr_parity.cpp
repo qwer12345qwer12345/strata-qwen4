@@ -552,7 +552,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
         std::printf("  fused GR Q8_0 multi (STRATA_HC_Q8 + q8_inject + STRATA_TSUM), T 1..8: %s\n", q8_bad ? "FAIL" : "pass");
         bad += q8_bad;
 
-        // PDL + CUDA Graph replay + DSM cluster Q8_1 + 0-ULP bitwise parity vs STRATA_HC_Q8_FAST=0 (T=1..8) + --bench
+        // PDL + CUDA Graph replay + DSM cluster Q8_1 + parity vs STRATA_HC_Q8_FAST=0 (T=1..8) + --bench
         {
             int q8g_bad = 0;
             const char* prev_fast = std::getenv("STRATA_HC_Q8_FAST");
@@ -565,7 +565,19 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 else unsetenv("STRATA_HC_Q8_FAST");
 #endif
             };
-            // Verify STRATA_HC_Q8_FAST=1 and =2 match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
+            // Only the alternate SM86 reduction may round mixed differently.
+            const char* opt = std::getenv("STRATA_HC_SM86_OPT");
+            const bool alternate = opt && std::atoi(opt) == 1;
+            float peak_mix_error = 0;
+            auto same_mix = [&](const float* a, const float* b, size_t n, bool tiled) {
+                if (!alternate || !tiled) return std::memcmp(a, b, n * sizeof(float)) == 0;
+                for (size_t i = 0; i < n; ++i) {
+                    const float delta = std::fabs(a[i] - b[i]);
+                    if (!(delta <= 1e-6f)) return false;  // also rejects NaN
+                    peak_mix_error = std::max(peak_mix_error, delta);
+                }
+                return true;
+            };
             for (int tt = 1; tt <= T; ++tt) {
                 for (int qinj = 0; qinj < 2; ++qinj) {
                     Snapshot s_ref;
@@ -604,7 +616,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                                 std::memcmp(sc.r_out.data(), s_ref.r_out.data(), (size_t) tt * D * 4) == 0 &&
                                 std::memcmp(sc.rs.data(), s_ref.rs.data(), (size_t) tt * HC * 4) == 0 &&
                                 std::memcmp(sc.inject.data(), s_ref.inject.data(), (size_t) tt * HC * 4) == 0 &&
-                                std::memcmp(sc.mixed.data(), s_ref.mixed.data(), (size_t) tt * N * 4) == 0 &&
+                                same_mix(sc.mixed.data(), s_ref.mixed.data(), (size_t) tt * N, fm == 2 && tt <= 4) &&
                                 std::memcmp(qc.data(), q_ref.data(), qc.size()) == 0;
                             if (!bit_ok) {
                                 std::printf("    *** FAST=%d vs FAST=0 T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
@@ -625,7 +637,10 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             const bool prev_pdl = strata::kernels::pdl_scope();
             strata::kernels::pdl_scope() = true;
 #endif
-            for (int tt = 1; tt <= T && !q8g_bad; ++tt) {
+            std::printf("  FAST cross-check failures=%d max mixed abs=%.9g\n", q8g_bad, peak_mix_error);
+            bad += q8g_bad;
+            q8g_bad = 0;
+            for (int tt = 1; tt <= T; ++tt) {
                 std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
                 for (int t = 0; t < tt; ++t) {
                     qa[t].q8_down = d_qd;
@@ -642,10 +657,13 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 check(cudaStreamEndCapture(stream, &qg), "q8g end");
                 check(cudaGraphInstantiate(&qx, qg, nullptr, nullptr, 0), "q8g inst");
 
-                Snapshot srep[2];
-                std::vector<uint8_t> qrep[2];
-                for (int rep = 0; rep < 2; ++rep) {
-                    check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "q8g R");
+                // Change the input between identical replays so stale graph state is observable.
+                auto changed = r;
+                for (float& x : changed) x = -x;
+                Snapshot srep[3];
+                std::vector<uint8_t> qrep[3];
+                for (int rep = 0; rep < 3; ++rep) {
+                    check(cudaMemcpyAsync(d_r, rep == 1 ? changed.data() : r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "q8g R");
                     check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "q8g poison");
                     check(cudaGraphLaunch(qx, stream), "q8g replay");
                     strata::kernels::native_quantize_q8_1(d_mixed, d_ref, N, tt, stream);
@@ -656,11 +674,12 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     check(cudaMemcpy(hr.data(), d_ref, qrep[rep].size(), cudaMemcpyDeviceToHost), "q8g qref");
                     if (!wrote || std::memcmp(qrep[rep].data(), hr.data(), qrep[rep].size()) != 0) ++q8g_bad;
                 }
-                if (std::memcmp(srep[0].r_out.data(), srep[1].r_out.data(), (size_t) tt * D * 4) != 0 ||
-                    std::memcmp(srep[0].rs.data(), srep[1].rs.data(), (size_t) tt * HC * 4) != 0 ||
-                    std::memcmp(srep[0].inject.data(), srep[1].inject.data(), (size_t) tt * HC * 4) != 0 ||
-                    std::memcmp(srep[0].mixed.data(), srep[1].mixed.data(), (size_t) tt * N * 4) != 0 ||
-                    std::memcmp(qrep[0].data(), qrep[1].data(), qrep[0].size()) != 0) {
+                if (std::memcmp(srep[0].mixed.data(), srep[1].mixed.data(), (size_t) tt * N * 4) == 0) ++q8g_bad;
+                if (std::memcmp(srep[0].r_out.data(), srep[2].r_out.data(), (size_t) tt * D * 4) != 0 ||
+                    std::memcmp(srep[0].rs.data(), srep[2].rs.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(srep[0].inject.data(), srep[2].inject.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(srep[0].mixed.data(), srep[2].mixed.data(), (size_t) tt * N * 4) != 0 ||
+                    std::memcmp(qrep[0].data(), qrep[2].data(), qrep[0].size()) != 0) {
                     ++q8g_bad;
                 }
                 if (g_gr_bench && (tt == 1 || tt == 2 || tt == 4 || tt == 8)) {
