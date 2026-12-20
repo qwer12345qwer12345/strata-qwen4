@@ -1,0 +1,72 @@
+From d7dd458e187295c6ab4c98b5d89321b38ddcfd24 Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 14:08:35 +0800
+Subject: [PATCH] feat(profile): report actual HC and MTP kernel dispatch and
+ compare short MTP depths
+
+Respect target-only and non-MTP command lines. Limit explicit depth selection to 2 and 3 before memory planning.
+---
+ .../engine/src/kernels/cuda/fused_gr.cu              |  5 +++++
+ .../engine/src/kernels/cuda/qsa_decode_attn.cu       |  6 ++++++
+ .../strata-v0.2.29/engine/src/program/generate.cpp   | 12 ++++++++++++
+ 3 files changed, 23 insertions(+)
+
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu
+index 834ad3b..69f8b3a 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/fused_gr.cu
+@@ -4924,6 +4924,11 @@ static void launch_gr_up_sm86_32(const GrMulti& m, const float* part, const floa
+     if constexpr (T > 4) {
+         launch_gr_up_q4_fast<T, FROM_MID>(m, part, ssg, st, false);
+     } else {
++        static const bool announced = [] {
++            std::fprintf(stderr, "strata hc: STRATA_HC_SM86_OPT=1 active, T=%d mid=%d\n", T, int(FROM_MID));
++            return true;
++        }();
++        (void) announced;
+         constexpr int UP32_BLOCKS = N / 32;
+         if constexpr (FROM_MID) {
+             launch_pdl(gr_up_q8_tc_q4_sm86_32_kernel<T, FROM_MID>, dim3(UP32_BLOCKS), dim3(1024), 0, st, m, part, ssg);
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu
+index a353a96..42d271e 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -1627,6 +1627,12 @@ void mtp_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
+         !qsa_pools_fp8(pools) &&
+ #endif
+         wc_attn_on()) {
++        static const bool announced = [cap] {
++            std::fprintf(stderr, "strata mtp: STRATA_MTP_ATTN=%d active, int8 single query, first cap=%lld\n",
++                         mode, (long long) cap);
++            return true;
++        }();
++        (void) announced;
+         const int nc = int(cap / CHUNK);
+         float* pm = scratch + nc * s.n_head * HD;
+         float* pl = pm + nc * s.n_head;
+diff --git a/upstream/strata-v0.2.29/engine/src/program/generate.cpp b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+index f262a7d..d457a9d 100644
+--- a/upstream/strata-v0.2.29/engine/src/program/generate.cpp
++++ b/upstream/strata-v0.2.29/engine/src/program/generate.cpp
+@@ -4551,6 +4551,18 @@ int main(int argc, char** argv) {
+         const int x = std::atoi(v);
+         if (x >= 0) { o.vram_reserve_mib = x; o.vram_reserve_given = true; }
+     }
++    // Compare short MTP depths under a fixed service command line. Apply before
++    // memory planning and window construction, never to a target-only run.
++    if (!o.mtp.empty() && (o.spec == 2 || o.spec == 3)) {
++        if (const char* v = std::getenv("STRATA_MTP_SPEC"); v && *v) {
++            if (std::strcmp(v, "2") && std::strcmp(v, "3")) {
++                std::fprintf(stderr, "STRATA_MTP_SPEC must be 2 or 3\n");
++                return 2;
++            }
++            o.spec = v[0] - '0';
++            std::fprintf(stderr, "strata mtp: STRATA_MTP_SPEC=%d\n", o.spec);
++        }
++    }
+     struct Rdna23UserEnv {
+         bool attn_lanecell = false;
+         bool verify_device_plan = false;
+-- 
+2.54.0 (Apple Git-157)
+
