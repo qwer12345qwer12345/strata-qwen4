@@ -4551,6 +4551,18 @@ int main(int argc, char** argv) {
         const int x = std::atoi(v);
         if (x >= 0) { o.vram_reserve_mib = x; o.vram_reserve_given = true; }
     }
+    // Compare short MTP depths under a fixed service command line. Apply before
+    // memory planning and window construction, never to a target-only run.
+    if (!o.mtp.empty() && (o.spec == 2 || o.spec == 3)) {
+        if (const char* v = std::getenv("STRATA_MTP_SPEC"); v && *v) {
+            if (std::strcmp(v, "2") && std::strcmp(v, "3")) {
+                std::fprintf(stderr, "STRATA_MTP_SPEC must be 2 or 3\n");
+                return 2;
+            }
+            o.spec = v[0] - '0';
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_SPEC=%d\n", o.spec);
+        }
+    }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
         bool verify_device_plan = false;

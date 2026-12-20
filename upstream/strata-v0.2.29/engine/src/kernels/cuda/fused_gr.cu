@@ -4924,6 +4924,11 @@ static void launch_gr_up_sm86_32(const GrMulti& m, const float* part, const floa
     if constexpr (T > 4) {
         launch_gr_up_q4_fast<T, FROM_MID>(m, part, ssg, st, false);
     } else {
+        static const bool announced = [] {
+            std::fprintf(stderr, "strata hc: STRATA_HC_SM86_OPT=1 active, T=%d mid=%d\n", T, int(FROM_MID));
+            return true;
+        }();
+        (void) announced;
         constexpr int UP32_BLOCKS = N / 32;
         if constexpr (FROM_MID) {
             launch_pdl(gr_up_q8_tc_q4_sm86_32_kernel<T, FROM_MID>, dim3(UP32_BLOCKS), dim3(1024), 0, st, m, part, ssg);

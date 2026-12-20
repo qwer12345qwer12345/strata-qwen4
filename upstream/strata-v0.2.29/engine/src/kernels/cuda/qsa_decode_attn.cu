@@ -1627,6 +1627,12 @@ void mtp_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         !qsa_pools_fp8(pools) &&
 #endif
         wc_attn_on()) {
+        static const bool announced = [cap] {
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_ATTN=%d active, int8 single query, first cap=%lld\n",
+                         mode, (long long) cap);
+            return true;
+        }();
+        (void) announced;
         const int nc = int(cap / CHUNK);
         float* pm = scratch + nc * s.n_head * HD;
         float* pl = pm + nc * s.n_head;
