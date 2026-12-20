@@ -5541,7 +5541,15 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
-    if (!d.usage.empty())
+    // Bandwidth-bound misses read one expert blob per window, even when several
+    // speculative rows use it. Reuse the plan's first-occurrence grouping.
+    static const bool window_heat = [] {
+        const char* v = std::getenv("STRATA_ADAPT_WINDOW_HEAT");
+        return v && v[0] == '1' && !v[1];
+    }();
+    const bool grouped_heat = window_heat && !d.usage.empty() && d.plan != nullptr &&
+                              n_tok * k <= kMaxWindowEntries && n_tok * k <= d.plan->cap;
+    if (!grouped_heat && !d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
@@ -5567,6 +5575,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             if (first_of[i] == i) {
                 distinct[nd++] = i;
                 const int32_t e = ids[i];
+                if (grouped_heat && e >= 0 && e < d.n_expert)
+                    d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] += 1.0f;
                 if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
                     !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
             }
@@ -6494,6 +6504,10 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 FILE* const f = file.f;
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
+                static const bool fadv_stream = [] {
+                    const char* fe = std::getenv("STRATA_ARENA_FADV_DONTNEED");
+                    return fe != nullptr && std::atoi(fe) != 0;
+                }();
                 const uint64_t chunk = per[r] * 16;           // 16 experts per read
                 buf.resize((size_t) chunk);
                 for (uint64_t done = 0; done < total; done += chunk) {
@@ -6505,6 +6519,13 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+#if defined(__linux__)
+                    if (fadv_stream) {
+                        const uint64_t a = (src + done + 4095ull) & ~4095ull;
+                        const uint64_t b = (src + done + n) & ~4095ull;
+                        if (b > a) (void) strata::core::page_cache_drop::drop_range(::fileno(f), a, b - a);
+                    }
+#endif
                 }
             }
         }

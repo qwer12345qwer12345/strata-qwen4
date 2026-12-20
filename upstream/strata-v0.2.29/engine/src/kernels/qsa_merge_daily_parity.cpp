@@ -351,16 +351,74 @@ void bench(Harness& hx, std::mt19937& rng) {
     ck(cudaEventDestroy(e0), "destroy event");
     ck(cudaEventDestroy(e1), "destroy event");
 }
+int mtp_parity(bool do_bench) {
+    std::mt19937 rng(20261004u);
+    Harness hx;
+    hx.init(rng, 2, 32768);
+    std::vector<int32_t> resident(kCells / hx.s.page_size);
+    for (size_t i = 0; i < resident.size(); ++i) resident[i] = int32_t(i);
+    auto linear = upload(resident);
+    cudaEvent_t start, stop;
+    ck(cudaEventCreate(&start), "start");
+    ck(cudaEventCreate(&stop), "stop");
+    int failures = 0;
+    for (int cap : {4096, 8192, 32768}) {
+        for (int width : {0, 1, 63, 64, 65, cap - 1, cap}) {
+            const auto pools = hx.pools.view(kFmtInt8, width == cap ? linear : hx.table);
+            Case c{kFmtInt8, cap, 1, {width}};
+            hx.prepare(c, rng);
+            if (width == cap) {
+                std::vector<int32_t> ids(cap);
+                for (int i = 0; i < cap; ++i) ids[i] = i;
+                ck(cudaMemcpy(hx.ids, ids.data(), cap * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
+            }
+            auto launch = [&](bool opt) {
+                auto fn = opt ? k::mtp_decode_attn_batch : k::qsa_decode_attn_batch;
+                fn(hx.q, pools, hx.ids, hx.steps, cap, hx.s, hx.scratch,
+                   opt ? hx.attn_new : hx.attn_old, 1, nullptr);
+            };
+            launch(false);
+            ck(cudaMemset(hx.scratch, 0xff, k::qsa_decode_attn_scratch_floats(cap, hx.s) * 4), "poison");
+            launch(true);
+            std::vector<float> ref(hx.s.n_head * hx.s.head_dim), got(ref.size());
+            ck(cudaMemcpy(ref.data(), hx.attn_old, ref.size()*4, cudaMemcpyDeviceToHost), "ref");
+            ck(cudaMemcpy(got.data(), hx.attn_new, got.size()*4, cudaMemcpyDeviceToHost), "got");
+            float peak = 0;
+            for (size_t j = 0; j < ref.size(); ++j) {
+                const float err = std::fabs(ref[j] - got[j]);
+                if (!std::isfinite(ref[j]) || !(err <= 1e-6f * (1 + std::fabs(ref[j])))) ++failures;
+                peak = std::max(peak, err);
+            }
+            std::printf("cap=%d width=%d max=%.9g failures=%d\n",cap,width,peak,failures);
+            if (!do_bench || width != cap) continue;
+            for (bool opt : {false,true,true,false}) {
+                for (int i=0; i<50; ++i) launch(opt);
+                ck(cudaEventRecord(start), "start");
+                for (int i=0; i<300; ++i) launch(opt);
+                ck(cudaEventRecord(stop), "stop");
+                ck(cudaEventSynchronize(stop), "wait");
+                float ms;
+                ck(cudaEventElapsedTime(&ms,start,stop), "elapsed");
+                std::printf("bench cap=%d opt=%d us=%.3f\n",cap,int(opt),ms*1000/300);
+            }
+        }
+    }
+    ck(cudaFree(linear), "resident table");
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    return failures != 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
     int device = 0;
-    bool do_bench = false;
+    bool do_bench = false, mtp = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        else if (std::strcmp(argv[i], "--mtp") == 0) mtp = true;
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench]\n");
+            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench] [--mtp]\n");
             return 2;
         }
     }
@@ -374,6 +432,10 @@ int main(int argc, char** argv) {
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);
 
+    if (mtp) {
+        if (prop.major != 8 || prop.minor != 6) return 77;
+        return mtp_parity(do_bench);
+    }
     std::mt19937 rng(20261004u);
     Harness hx;
     hx.init(rng, 7, 32768);

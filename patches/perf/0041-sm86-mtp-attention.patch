@@ -1,0 +1,349 @@
+From 14b578b7ecfc940daed2b9d59689afe7a29ef74a Mon Sep 17 00:00:00 2001
+From: qwer12345qwer12345 <qwer12345qwer12345@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 14:04:16 +0800
+Subject: [PATCH] perf(mtp): cache query fragments and merge softmax over
+ parallel dimension strips
+
+Dispatch only from the drafter. Preserve masked-page semantics and test partial, empty and fully resident windows against the original path.
+---
+ .../engine/cmake/strata_gpu_engine.cmake      |  10 ++
+ .../strata/kernels/qsa_decode_attn.hpp        |   4 +
+ .../strata-v0.2.29/engine/src/core/mtp.cpp    |   2 +-
+ .../src/kernels/cuda/qsa_decode_attn.cu       | 115 ++++++++++++++++--
+ .../src/kernels/qsa_merge_daily_parity.cpp    |  66 +++++++++-
+ 5 files changed, 186 insertions(+), 11 deletions(-)
+
+diff --git a/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake b/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
+index 23713d8..1aed675 100644
+--- a/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
++++ b/upstream/strata-v0.2.29/engine/cmake/strata_gpu_engine.cmake
+@@ -1119,6 +1119,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     target_include_directories(b6_mmvq_bench PRIVATE ${_strata_gpu_include_directories})
+     target_link_libraries(b6_mmvq_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   endif()
++  if(STRATA_ENABLE_CUDA AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
++    if(NOT TARGET qsa_merge_daily_parity)
++      add_executable(qsa_merge_daily_parity EXCLUDE_FROM_ALL src/kernels/qsa_merge_daily_parity.cpp)
++      target_include_directories(qsa_merge_daily_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
++      target_link_libraries(qsa_merge_daily_parity PRIVATE strata_kernels CUDA::cudart)
++    endif()
++    add_test(NAME mtp_sm86_parity COMMAND qsa_merge_daily_parity --mtp)
++    set_tests_properties(mtp_sm86_parity PROPERTIES ENVIRONMENT "STRATA_MTP_ATTN=3;STRATA_ATTN_MERGE_V2=1"
++                           SKIP_RETURN_CODE 77)
++  endif()
+   add_executable(gr_parity src/kernels/gr_parity.cpp)
+   target_include_directories(gr_parity PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(gr_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+diff --git a/upstream/strata-v0.2.29/engine/include/strata/kernels/qsa_decode_attn.hpp b/upstream/strata-v0.2.29/engine/include/strata/kernels/qsa_decode_attn.hpp
+index d29eb9c..ef4001d 100644
+--- a/upstream/strata-v0.2.29/engine/include/strata/kernels/qsa_decode_attn.hpp
++++ b/upstream/strata-v0.2.29/engine/include/strata/kernels/qsa_decode_attn.hpp
+@@ -67,6 +67,10 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
+ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+ 
++/// MTP only. Same shape and scratch contract as qsa_decode_attn_batch.
++void mtp_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
++
+ /// Host-side descriptor capacity; individual device kernels use compact or smaller by-value descriptors.
+ constexpr int kQsaAttnMaxSlots = 64;
+ 
+diff --git a/upstream/strata-v0.2.29/engine/src/core/mtp.cpp b/upstream/strata-v0.2.29/engine/src/core/mtp.cpp
+index ecbd004..77b0093 100644
+--- a/upstream/strata-v0.2.29/engine/src/core/mtp.cpp
++++ b/upstream/strata-v0.2.29/engine/src/core/mtp.cpp
+@@ -1743,7 +1743,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
+         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
+         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
+         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
+-        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
++        mtp_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
+         g_mp.stamp(6, cs);
+         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu
+index 7865655..a353a96 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu
++++ b/upstream/strata-v0.2.29/engine/src/kernels/cuda/qsa_decode_attn.cu
+@@ -1407,6 +1407,7 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
+ // serial per-cell latency becomes one batched cp.async burst: it wins at T=1 (the latency-starved
+ // decode shape, ~1 CTA/SM) and loses at T>=2 (the shared-resident tile cuts CTA residency), so
+ // launch_chunks_batch gates it to n_q == 1.
++template <bool FAST = false>
+ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RESTRICT_SM90 q, QsaAttnPools p,
+                                                       const int32_t* STRATA_PDL_RESTRICT_SM90 ids,
+                                                       const int32_t* STRATA_PDL_RESTRICT_SM90 step, int n_kv_heads,
+@@ -1423,7 +1424,7 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
+     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
+     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
+     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
+-    __shared__ __align__(16) float sq[G][HD];     // this KV head's query heads
++    __shared__ __align__(16) float sq[FAST ? 1 : G][HD];     // this KV head's query heads
+     __shared__ float sp[G][CHUNK];                // scores, then probabilities
+     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
+     __shared__ __align__(16) int8_t sK[CHUNK][HD];
+@@ -1434,16 +1435,17 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
+     const int chunk = blockIdx.x, kvh = blockIdx.y;
+     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+     const int c0 = chunk * CHUNK;
+-    const int n_here = min(CHUNK, n_ids - c0);
++    const int n_here = n_ids > c0 ? min(CHUNK, n_ids - c0) : 0;
+     const int slot = kvh * n_chunks + chunk;
+     if (n_here <= 0) {
+         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+         return;
+     }
+-    for (int i = t; i < G * HD; i += THREADS) {
++    if constexpr (!FAST) for (int i = t; i < G * HD; i += THREADS) {
+         const int d = i % HD;
+         sq[i / HD][d] = q[(size_t) (kvh * G) * HD + i];
+     }
++    bool masked = false;
+     if (t < CHUNK) {
+         long long r = -1;
+         if (t < n_here) {
+@@ -1453,8 +1455,10 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
+             if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+         }
+         srow[t] = r;
++        if constexpr (FAST) masked = r < 0;
+     }
+-    __syncthreads();
++    if constexpr (FAST) masked = __syncthreads_or(masked);
++    else __syncthreads();
+     // whole-chunk prefetch: this CTA's n_here cells' K/V codes and scales into shared, via cp.async.
+     // HD/16 = 16 sixteen-byte chunks per cell side; each side's 4 fp16 scales go as one 8-byte copy.
+     // A non-resident cell (srow < 0) is skipped; its shared slot is never read (masked in both phases).
+@@ -1484,6 +1488,15 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
+         __pipeline_wait_prior(0);
+     }
+     __syncthreads();
++    float4 qreg[FAST ? G : 1][2];
++    if constexpr (FAST) {
++#pragma unroll
++        for (int h = 0; h < G; ++h) {
++            const auto* v = reinterpret_cast<const float4*>(q + (kvh * G + h) * HD + lane * 8);
++            qreg[h][0] = v[0];
++            qreg[h][1] = v[1];
++        }
++    }
+     // scores: warp w takes cells w, w+8, ...; each lane holds 8 of the 256 dimensions, dequantized from shared.
+     for (int c = warp; c < CHUNK; c += WARPS) {
+         if (c >= n_here || srow[c] < 0) {
+@@ -1499,8 +1512,8 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
+         }
+ #pragma unroll
+         for (int h = 0; h < G; ++h) {
+-            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+-            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
++            const float4 qa = FAST ? qreg[h][0] : *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
++            const float4 qb = FAST ? qreg[h][1] : *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+             float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
+                       k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
+             s = warp_sum(s);
+@@ -1524,7 +1537,14 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
+     float acc[G];
+ #pragma unroll
+     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+-    for (int c = 0; c < n_here; ++c) {
++    if (FAST && !masked) {
++#pragma unroll 4
++        for (int c = 0; c < CHUNK; ++c) {
++            const float v = Q8_CODE(p, sV[c][t]) * __half2float(__ushort_as_half(sVsc[c][t / KV_Q8_GROUP]));
++#pragma unroll
++            for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
++        }
++    } else for (int c = 0; c < n_here; ++c) {
+         if (srow[c] < 0) continue;   // masked above, weight 0
+         const float sc = __half2float(__ushort_as_half(sVsc[c][t / KV_Q8_GROUP]));
+         const float v = Q8_CODE(p, sV[c][t]) * sc;
+@@ -1541,13 +1561,92 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_wc_kernel(const float*
+                                                                    float* part_acc, float* part_m, float* part_l,
+                                                                    int n_chunks, int cap = 0,
+                                                                    long long scratch_stride = 0) {
+-    attn_chunk_body_q8_wc(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
++    attn_chunk_body_q8_wc<>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
++                          scratch_stride);
++}
++__global__ void __launch_bounds__(THREADS) mtp_chunk_kernel(const float* q, QsaAttnPools p,
++                                                                   const int32_t* ids, const int32_t* step,
++                                                                   int n_kv_heads, int page_size, float scale,
++                                                                   float* part_acc, float* part_m, float* part_l,
++                                                                   int n_chunks, int cap = 0,
++                                                                   long long scratch_stride = 0) {
++    attn_chunk_body_q8_wc<true>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+                           scratch_stride);
+ }
++
++// One 32-dimensional strip per block. Each warp accumulates every eighth
++// chunk in a common softmax frame; no warp reads a masked partial.
++__global__ void mtp_merge_kernel(const float* pa, const float* pm, const float* pl,
++                                 int nc, const int32_t* step, float* out) {
++    pdl_trigger();
++    pdl_wait();
++    const int h = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
++    const int d = blockIdx.x * 32 + lane, width = step[kStepWidth];
++    const int active = width > 0 ? min(nc, (width - 1) / CHUNK + 1) : 0;
++    const int base = (h / G) * nc * G + (h % G);
++    __shared__ float sums[8][32], norm[8], high[8];
++    float m = -FLT_MAX;
++    for (int c = threadIdx.x; c < active; c += 256) m = fmaxf(m, pm[base + c*G]);
++    m = warp_max(m);
++    if (lane == 0) high[w] = m;
++    __syncthreads();
++    m = warp_max(lane < 8 ? high[lane] : -FLT_MAX);
++    m = __shfl_sync(0xffffffffu, m, 0);
++    float l = 0, y = 0;
++#pragma unroll 4
++    for (int c = w; c < active; c += 8) {
++        const int i = base + c*G;
++        const float v = pm[i];
++        if (v == -FLT_MAX) continue;
++        const float a = __expf(v - m);
++        l = fmaf(a, pl[i], l);
++        y = fmaf(a, pa[(size_t)i * HD + d], y);
++    }
++    sums[w][lane] = y;
++    if (!lane) norm[w] = l;
++    __syncthreads();
++    if (!w) {
++        float den = 0, num = 0;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) { den += norm[j]; num += sums[j][lane]; }
++        out[h*HD+d] = den > 0 ? num / den : 0;
++    }
++}
+ #endif  // !__HIPCC__
+ 
+ }  // namespace
+ 
++void mtp_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
++#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
++    static const int mode = [] { const char* v = std::getenv("STRATA_MTP_ATTN"); return v ? std::atoi(v) : 0; }();
++    if (mode > 0 && mode <= 3 && n_q == 1 && cap >= 64 && cap <= 32768 && !(cap % CHUNK) &&
++        s.head_dim == HD && s.n_head == G * s.n_head_kv && (reinterpret_cast<uintptr_t>(q) & 15u) == 0 &&
++        pools.k_q && pools.v_q && !pools.k_q4 && !pools.v_q4 &&
++#if defined(STRATA_KV_FP8)
++        !qsa_pools_fp8(pools) &&
++#endif
++        wc_attn_on()) {
++        const int nc = int(cap / CHUNK);
++        float* pm = scratch + nc * s.n_head * HD;
++        float* pl = pm + nc * s.n_head;
++        auto st = (cudaStream_t) stream;
++        if (mode & 1) {
++            launch_pdl(mtp_chunk_kernel, dim3(nc, s.n_head_kv), dim3(THREADS), 0, st,
++                       q, pools, ids, steps, int(s.n_head_kv), int(s.page_size), 1.0f / sqrtf(float(HD)),
++                       scratch, pm, pl, nc, int(cap), 0LL);
++        } else launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
++        if (mode & 2)
++            launch_pdl(mtp_merge_kernel, dim3(HD/32, s.n_head), dim3(256), 0, st, scratch, pm, pl, nc, steps, attn);
++        else launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
++        const auto e = cudaGetLastError();
++        if (e != cudaSuccess) { std::fprintf(stderr, "mtp attention: %s\n", cudaGetErrorString(e)); std::exit(1); }
++        return;
++    }
++#endif
++    qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream);
++}
++
+ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+     if (n_q <= 0) return;
+diff --git a/upstream/strata-v0.2.29/engine/src/kernels/qsa_merge_daily_parity.cpp b/upstream/strata-v0.2.29/engine/src/kernels/qsa_merge_daily_parity.cpp
+index be473d5..250b45d 100644
+--- a/upstream/strata-v0.2.29/engine/src/kernels/qsa_merge_daily_parity.cpp
++++ b/upstream/strata-v0.2.29/engine/src/kernels/qsa_merge_daily_parity.cpp
+@@ -351,16 +351,74 @@ void bench(Harness& hx, std::mt19937& rng) {
+     ck(cudaEventDestroy(e0), "destroy event");
+     ck(cudaEventDestroy(e1), "destroy event");
+ }
++int mtp_parity(bool do_bench) {
++    std::mt19937 rng(20261004u);
++    Harness hx;
++    hx.init(rng, 2, 32768);
++    std::vector<int32_t> resident(kCells / hx.s.page_size);
++    for (size_t i = 0; i < resident.size(); ++i) resident[i] = int32_t(i);
++    auto linear = upload(resident);
++    cudaEvent_t start, stop;
++    ck(cudaEventCreate(&start), "start");
++    ck(cudaEventCreate(&stop), "stop");
++    int failures = 0;
++    for (int cap : {4096, 8192, 32768}) {
++        for (int width : {0, 1, 63, 64, 65, cap - 1, cap}) {
++            const auto pools = hx.pools.view(kFmtInt8, width == cap ? linear : hx.table);
++            Case c{kFmtInt8, cap, 1, {width}};
++            hx.prepare(c, rng);
++            if (width == cap) {
++                std::vector<int32_t> ids(cap);
++                for (int i = 0; i < cap; ++i) ids[i] = i;
++                ck(cudaMemcpy(hx.ids, ids.data(), cap * sizeof(int32_t), cudaMemcpyHostToDevice), "ids");
++            }
++            auto launch = [&](bool opt) {
++                auto fn = opt ? k::mtp_decode_attn_batch : k::qsa_decode_attn_batch;
++                fn(hx.q, pools, hx.ids, hx.steps, cap, hx.s, hx.scratch,
++                   opt ? hx.attn_new : hx.attn_old, 1, nullptr);
++            };
++            launch(false);
++            ck(cudaMemset(hx.scratch, 0xff, k::qsa_decode_attn_scratch_floats(cap, hx.s) * 4), "poison");
++            launch(true);
++            std::vector<float> ref(hx.s.n_head * hx.s.head_dim), got(ref.size());
++            ck(cudaMemcpy(ref.data(), hx.attn_old, ref.size()*4, cudaMemcpyDeviceToHost), "ref");
++            ck(cudaMemcpy(got.data(), hx.attn_new, got.size()*4, cudaMemcpyDeviceToHost), "got");
++            float peak = 0;
++            for (size_t j = 0; j < ref.size(); ++j) {
++                const float err = std::fabs(ref[j] - got[j]);
++                if (!std::isfinite(ref[j]) || !(err <= 1e-6f * (1 + std::fabs(ref[j])))) ++failures;
++                peak = std::max(peak, err);
++            }
++            std::printf("cap=%d width=%d max=%.9g failures=%d\n",cap,width,peak,failures);
++            if (!do_bench || width != cap) continue;
++            for (bool opt : {false,true,true,false}) {
++                for (int i=0; i<50; ++i) launch(opt);
++                ck(cudaEventRecord(start), "start");
++                for (int i=0; i<300; ++i) launch(opt);
++                ck(cudaEventRecord(stop), "stop");
++                ck(cudaEventSynchronize(stop), "wait");
++                float ms;
++                ck(cudaEventElapsedTime(&ms,start,stop), "elapsed");
++                std::printf("bench cap=%d opt=%d us=%.3f\n",cap,int(opt),ms*1000/300);
++            }
++        }
++    }
++    ck(cudaFree(linear), "resident table");
++    cudaEventDestroy(start);
++    cudaEventDestroy(stop);
++    return failures != 0;
++}
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+     int device = 0;
+-    bool do_bench = false;
++    bool do_bench = false, mtp = false;
+     for (int i = 1; i < argc; ++i) {
+         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
++        else if (std::strcmp(argv[i], "--mtp") == 0) mtp = true;
+         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
+         else {
+-            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench]\n");
++            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench] [--mtp]\n");
+             return 2;
+         }
+     }
+@@ -374,6 +432,10 @@ int main(int argc, char** argv) {
+     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
+     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);
+ 
++    if (mtp) {
++        if (prop.major != 8 || prop.minor != 6) return 77;
++        return mtp_parity(do_bench);
++    }
+     std::mt19937 rng(20261004u);
+     Harness hx;
+     hx.init(rng, 7, 32768);
+-- 
+2.54.0 (Apple Git-157)
+

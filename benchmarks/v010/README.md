@@ -3,7 +3,9 @@
 基线为 PR #11 (`perf/v009`, SHA-256 `dd9659a550358202347ad0c935e170df45ca9d6ce5aa4c039d0d16fc464f42e5`)。
 目标硬件：RTX 3080 12 GB (SM86, 70 SM, 6 MB L2, P2 ~888 GB/s) + Intel Core Ultra 7 270K (8P+16E) + DDR5-6000 (96 GB/s)，模型 `sakura-qwen4-35b-a3b-abliterated-ud-q6_k_xl`。
 
-生产 v010-fb70 已切换 409,600 上限和常驻长图，[增量实测与基线配置](fb70/README.md)单独记录。下文保留早期 v010 对 v009 的实验结果。
+[固定回放、长文草稿和中间压缩](replay/README.md)补充了 400K 的同序列验证。自由生成的每窗接受量增益未在固定文本上复现。
+
+Sakura v010-fb70 已切换 409,600 上限和常驻长图，[增量实测与基线配置](fb70/README.md)单独记录。下文保留早期 v010 对 v009 的实验结果。
 
 ## 早期 v010 服务配置（与 v009 生产差异）
 

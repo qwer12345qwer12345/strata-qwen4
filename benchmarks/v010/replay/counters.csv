@@ -1,0 +1,13 @@
+ID,Kernel Name,Block Size,Grid Size,Metric Name,Metric Unit,Metric Value
+0,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",dram__bytes_read.sum,byte,"2,236,032"
+0,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",gpu__time_duration.sum,ns,"22,688"
+0,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",launch__registers_per_thread,register/thread,126
+0,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",launch__waves_per_multiprocessor,,0.32
+1,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",dram__bytes_read.sum,byte,"2,238,720"
+1,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",gpu__time_duration.sum,ns,"21,824"
+1,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",launch__registers_per_thread,register/thread,126
+1,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",launch__waves_per_multiprocessor,,0.32
+2,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",dram__bytes_read.sum,byte,"2,239,232"
+2,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",gpu__time_duration.sum,ns,"21,888"
+2,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",launch__registers_per_thread,register/thread,126
+2,attn_part_tc_kernel,"(128, 1, 1)","(4, 17, 1)",launch__waves_per_multiprocessor,,0.32

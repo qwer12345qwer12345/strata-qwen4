@@ -1,0 +1,18 @@
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -4094,7 +4094,14 @@
+             have_tokens = true;
+         }
+         else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
+-        else if (a == "--max-context") o.max_context = std::atoll(next("--max-context"));
++        else if (a == "--max-context") {
++            o.max_context = std::atoll(next("--max-context"));
++            if (const char* v = std::getenv("STRATA_REPLAY_CAP")) {
++                if (std::strcmp(v, "1048576") && std::strcmp(v, "409600")) return 2;
++                o.max_context = std::atoll(v);
++                std::fprintf(stderr, "strata replay capacity %lld\n", (long long)o.max_context);
++            }
++        }
+         else if (a == "--rope-scaling") o.rope_scaling = next("--rope-scaling");
+         else if (a == "--rope-scale") o.rope_scale = std::atof(next("--rope-scale"));
+         else if (a == "--rope-freq-base") o.rope_freq_base = std::atof(next("--rope-freq-base"));

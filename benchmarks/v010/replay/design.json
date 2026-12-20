@@ -1,0 +1,523 @@
+{
+  "defaults": {
+    "STRATA_ADAPT_FETCH": "0",
+    "STRATA_QSA_KEYI8": "2",
+    "STRATA_EXP_MODE": "8",
+    "STRATA_SM86_Q6K_DOWN_CLEAN": "1",
+    "STRATA_HC_DOWN_Q4": "1",
+    "STRATA_GDN_FIXED_K": "1",
+    "STRATA_SH_FORK_LATE": "0",
+    "STRATA_ADAPT_PERSIST": "1",
+    "STRATA_DENSE_I8_TC": "1",
+    "STRATA_DENSE_I8_TC_MIN_T": "3",
+    "STRATA_DENSE_I8_TC_MIN_OUT": "1024",
+    "STRATA_HC_Q8_Q4": "1",
+    "STRATA_HC_Q8_FAST": "2",
+    "STRATA_LATE_ALLOC_MIB": "64",
+    "STRATA_DMA_BATCH": "1",
+    "STRATA_FETCH_BLOCKS": "70",
+    "STRATA_SELECT_LONG_AT": "0",
+    "STRATA_SELECT_LONG": "1"
+  },
+  "cases": {
+    "dump387": {
+      "candidate": "sha256-ed885cd01b6c1095593c5c5a85a9e9617b77c9787f6f87b3e0f544b0d0e83682",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "capture",
+          "parameters": {
+            "STRATA_DUMP_TOKENS_DIR": "/run/strata-lab/replay387"
+          }
+        }
+      ],
+      "workload": {
+        "type": "long_decode",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 256,
+        "context_lengths": [
+          4096,
+          98304
+        ]
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "fixedcap2": {
+      "candidate": "sha256-983963a73f455803224a52be4f902e82af2c9c98c32acf31ebc10d65f071449a",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "full",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1",
+            "STRATA_REPLAY_CAP": "1048576"
+          }
+        },
+        {
+          "name": "short",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1",
+            "STRATA_REPLAY_CAP": "409600"
+          }
+        }
+      ],
+      "workload": {
+        "type": "long_decode",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 256,
+        "context_lengths": [
+          98304
+        ]
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "hostprobe": {
+      "candidate": "sha256-a0de91b18ee5c8d751a048e16e67e01ae72c5b4349fc69144490bc137d187ef7",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "stats",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1",
+            "STRATA_SUBMIT_AUDIT": "1"
+          }
+        }
+      ],
+      "workload": {
+        "type": "long_decode",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 256,
+        "context_lengths": [
+          4096
+        ]
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "kl387b": {
+      "candidate": "sha256-ed885cd01b6c1095593c5c5a85a9e9617b77c9787f6f87b3e0f544b0d0e83682",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "ref",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DUMP_FIRST_LOGITS": "/run/strata-lab/replay387/ref.first",
+            "STRATA_FOLLOW_LOGPOS": "/run/strata-lab/replay387/ref.lp",
+            "STRATA_LOGPOS_TOPK": "32"
+          }
+        },
+        {
+          "name": "nohc",
+          "parameters": {
+            "STRATA_HC_Q8_FAST": "0",
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DUMP_FIRST_LOGITS": "/run/strata-lab/replay387/nohc.first",
+            "STRATA_FOLLOW_LOGPOS": "/run/strata-lab/replay387/nohc.lp",
+            "STRATA_LOGPOS_TOPK": "32"
+          }
+        },
+        {
+          "name": "notc",
+          "parameters": {
+            "STRATA_DENSE_I8_TC": "0",
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DUMP_FIRST_LOGITS": "/run/strata-lab/replay387/notc.first",
+            "STRATA_FOLLOW_LOGPOS": "/run/strata-lab/replay387/notc.lp",
+            "STRATA_LOGPOS_TOPK": "32"
+          }
+        },
+        {
+          "name": "both",
+          "parameters": {
+            "STRATA_DENSE_I8_TC": "0",
+            "STRATA_HC_Q8_FAST": "0",
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DUMP_FIRST_LOGITS": "/run/strata-lab/replay387/both.first",
+            "STRATA_FOLLOW_LOGPOS": "/run/strata-lab/replay387/both.lp",
+            "STRATA_LOGPOS_TOPK": "32"
+          }
+        }
+      ],
+      "workload": {
+        "type": "long_decode",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 256,
+        "context_lengths": [
+          4096
+        ]
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "ncu387a": {
+      "candidate": "sha256-983963a73f455803224a52be4f902e82af2c9c98c32acf31ebc10d65f071449a",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "replay",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1",
+            "STRATA_REPLAY_CAP": "409600",
+            "STRATA_VERIFY_ASYNC_LAUNCH": "1"
+          }
+        }
+      ],
+      "workload": {
+        "type": "long_decode",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 256,
+        "context_lengths": [
+          4096
+        ]
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ],
+      "instrument": "ncu",
+      "ncu": true,
+      "ncu_kernels": [
+        "attn_part_tc_kernel"
+      ],
+      "ncu_metrics": [
+        "gpu__time_duration.sum",
+        "dram__bytes_read.sum",
+        "launch__registers_per_thread",
+        "launch__waves_per_multiprocessor"
+      ],
+      "ncu_launch_count": 3
+    },
+    "nsys387a": {
+      "candidate": "sha256-983963a73f455803224a52be4f902e82af2c9c98c32acf31ebc10d65f071449a",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "replay",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1",
+            "STRATA_REPLAY_CAP": "409600"
+          }
+        }
+      ],
+      "workload": {
+        "type": "long_decode",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 256,
+        "context_lengths": [
+          4096
+        ]
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ],
+      "instrument": "nsys",
+      "ncu": true
+    },
+    "q4gate": {
+      "candidate": "sha256-ed885cd01b6c1095593c5c5a85a9e9617b77c9787f6f87b3e0f544b0d0e83682",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "plain",
+          "parameters": {
+            "STRATA_DENSE_I8_TC": "0",
+            "STRATA_HC_Q8_Q4": "0",
+            "STRATA_HC_Q8_FAST": "0",
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DUMP_FIRST_LOGITS": "/run/strata-lab/replay387/plain.first",
+            "STRATA_FOLLOW_LOGPOS": "/run/strata-lab/replay387/plain.lp"
+          }
+        }
+      ],
+      "workload": {
+        "type": "long_decode",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 256,
+        "context_lengths": [
+          4096
+        ]
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "freemtp2": {
+      "candidate": "sha256-ed885cd01b6c1095593c5c5a85a9e9617b77c9787f6f87b3e0f544b0d0e83682",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "prod",
+          "parameters": {
+            "STRATA_DUMP_TOKENS_DIR": "/run/strata-lab/replay387"
+          }
+        }
+      ],
+      "workload": {
+        "type": "dataset",
+        "dataset": "jsonl-dc3b0fb02353249d17ee7d5fa897fe8b051a98d7b02f63d2760682cf5db4b37f",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 2048
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "ablheat0": {
+      "candidate": "sha256-3af39b883bfc64ba9a2b798b5e33f86ad2ff673c7ba249cdb868eff10de91ffb",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "route",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1"
+          }
+        }
+      ],
+      "workload": {
+        "type": "dataset",
+        "dataset": "jsonl-dc3b0fb02353249d17ee7d5fa897fe8b051a98d7b02f63d2760682cf5db4b37f",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 2048
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "ablheat1": {
+      "candidate": "sha256-3af39b883bfc64ba9a2b798b5e33f86ad2ff673c7ba249cdb868eff10de91ffb",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "window",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1",
+            "STRATA_ADAPT_WINDOW_HEAT": "1"
+          }
+        }
+      ],
+      "workload": {
+        "type": "dataset",
+        "dataset": "jsonl-dc3b0fb02353249d17ee7d5fa897fe8b051a98d7b02f63d2760682cf5db4b37f",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 2048
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "ablheat2": {
+      "candidate": "sha256-3af39b883bfc64ba9a2b798b5e33f86ad2ff673c7ba249cdb868eff10de91ffb",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "window",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1",
+            "STRATA_ADAPT_WINDOW_HEAT": "1"
+          }
+        }
+      ],
+      "workload": {
+        "type": "dataset",
+        "dataset": "jsonl-dc3b0fb02353249d17ee7d5fa897fe8b051a98d7b02f63d2760682cf5db4b37f",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 2048
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    },
+    "ablheat3": {
+      "candidate": "sha256-3af39b883bfc64ba9a2b798b5e33f86ad2ff673c7ba249cdb868eff10de91ffb",
+      "cycles": 1,
+      "variants": [
+        {
+          "name": "route",
+          "parameters": {
+            "STRATA_FOLLOW_DIR": "/run/strata-lab/replay387",
+            "STRATA_DECODE_AUDIT": "1"
+          }
+        }
+      ],
+      "workload": {
+        "type": "dataset",
+        "dataset": "jsonl-dc3b0fb02353249d17ee7d5fa897fe8b051a98d7b02f63d2760682cf5db4b37f",
+        "seed": 42,
+        "repetitions": 1,
+        "max_tokens": 2048
+      },
+      "cache": {
+        "mode": "cold"
+      },
+      "evaluation": {
+        "type": "nonempty"
+      },
+      "metrics": [
+        "tokens",
+        "wall_ms",
+        "ttft_ms",
+        "prefill_tps",
+        "decode_tps",
+        "expert_cache_hit",
+        "peak_vram_mib"
+      ]
+    }
+  }
+}

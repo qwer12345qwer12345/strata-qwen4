@@ -4551,6 +4551,18 @@ int main(int argc, char** argv) {
         const int x = std::atoi(v);
         if (x >= 0) { o.vram_reserve_mib = x; o.vram_reserve_given = true; }
     }
+    // Compare short MTP depths under a fixed service command line. Apply before
+    // memory planning and window construction, never to a target-only run.
+    if (!o.mtp.empty() && (o.spec == 2 || o.spec == 3)) {
+        if (const char* v = std::getenv("STRATA_MTP_SPEC"); v && *v) {
+            if (std::strcmp(v, "2") && std::strcmp(v, "3")) {
+                std::fprintf(stderr, "STRATA_MTP_SPEC must be 2 or 3\n");
+                return 2;
+            }
+            o.spec = v[0] - '0';
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_SPEC=%d\n", o.spec);
+        }
+    }
     struct Rdna23UserEnv {
         bool attn_lanecell = false;
         bool verify_device_plan = false;
@@ -9737,7 +9749,75 @@ int main(int argc, char** argv) {
         // experts.bin gave theirs back as they went (drop behind); this is the call after it, for every file the start read: the arena's expert files,
         // the pack's dense.bin and embd.bin, the GGUF shards of --native (not the PLE table's: its rows are read directly).  The weights, the native
         // projections and the head were loaded before the arena (engine log order); the PLE table is read from the drive on request.  Advice only.
-        if (strata::core::page_cache_drop::enabled()) {
+        if (const char* fe = std::getenv("STRATA_ARENA_FADV_DONTNEED"); fe != nullptr && std::atoi(fe) != 0) {
+            const auto& lay_fd = strata::kernels::cpu::expert_layout();
+            const uint64_t cached_b = strata::core::page_cache_drop::meminfo_bytes("Cached");
+            const uint64_t actf_b   = strata::core::page_cache_drop::meminfo_bytes("Active(file)");
+            const uint64_t inactf_b = strata::core::page_cache_drop::meminfo_bytes("Inactive(file)");
+            const uint64_t avail_b  = strata::core::page_cache_drop::meminfo_bytes("MemAvailable");
+            const auto t0_fd = std::chrono::steady_clock::now();
+            std::map<std::string, std::vector<std::pair<uint64_t, uint64_t>>> spans;
+            const std::string primary_gguf = o.native_shards.empty() ? std::string() : o.native_shards.front();
+            const std::string primary_dir = [&]() -> std::string {
+                const size_t sl = primary_gguf.find_last_of("/\\");
+                return sl == std::string::npos ? std::string() : primary_gguf.substr(0, sl + 1);
+            }();
+            if (lay_fd.native && lay_fd.gguf_off.size() == (size_t) (3 * lay_fd.n_layers)) {
+                for (int64_t l = 0; l < lay_fd.n_layers; ++l) {
+                    const auto& fm = lay_fd.fmt[(size_t) l];
+                    const uint64_t blob = lay_fd.bytes[(size_t) l];
+                    const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
+                    for (int r = 0; r < 3; ++r) {
+                        const size_t idx = (size_t) (3 * l + r);
+                        const std::string fname = (idx < lay_fd.gguf_file.size() && !lay_fd.gguf_file[idx].empty())
+                                                      ? (primary_dir + lay_fd.gguf_file[idx])
+                                                      : primary_gguf;
+                        if (fname.empty() || fname == o.ple_gguf) continue;
+                        const uint64_t off = lay_fd.gguf_off[idx];
+                        const uint64_t len = per[r] * (uint64_t) lay_fd.n_expert;
+                        if (len > 0) spans[fname].emplace_back(off, off + len);
+                    }
+                }
+            }
+            uint64_t asked = 0;
+            size_t n_calls = 0;
+            for (auto& kv : spans) {
+                auto& v = kv.second;
+                std::sort(v.begin(), v.end());
+                std::vector<std::pair<uint64_t, uint64_t>> merged;
+                for (const auto& iv : v) {
+                    if (!merged.empty() && iv.first <= merged.back().second)
+                        merged.back().second = std::max(merged.back().second, iv.second);
+                    else
+                        merged.push_back(iv);
+                }
+                const int fd = ::open(kv.first.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) continue;
+                for (const auto& iv : merged) {
+                    const uint64_t a = (iv.first + 4095ull) & ~4095ull;
+                    const uint64_t b = iv.second & ~4095ull;
+                    if (b > a && strata::core::page_cache_drop::drop_range(fd, a, b - a)) {
+                        asked += (b - a);
+                        ++n_calls;
+                    }
+                }
+                ::close(fd);
+            }
+            const double ms_fd = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0_fd).count();
+            const uint64_t cached_a = strata::core::page_cache_drop::meminfo_bytes("Cached");
+            const uint64_t actf_a   = strata::core::page_cache_drop::meminfo_bytes("Active(file)");
+            const uint64_t inactf_a = strata::core::page_cache_drop::meminfo_bytes("Inactive(file)");
+            const uint64_t avail_a  = strata::core::page_cache_drop::meminfo_bytes("MemAvailable");
+            const double gib = 1073741824.0;
+            std::fprintf(stderr,
+                         "strata generate: STRATA_ARENA_FADV_DONTNEED=1: dropped %.2f GiB expert spans (%zu ranges, %.1f ms); "
+                         "Cached %.2f->%.2f GiB, Active(file) %.2f->%.2f GiB, Inactive(file) %.2f->%.2f GiB, MemAvailable %.2f->%.2f GiB\n",
+                         (double) asked / gib, n_calls, ms_fd,
+                         (double) cached_b / gib, (double) cached_a / gib,
+                         (double) actf_b / gib, (double) actf_a / gib,
+                         (double) inactf_b / gib, (double) inactf_a / gib,
+                         (double) avail_b / gib, (double) avail_a / gib);
+        } else if (strata::core::page_cache_drop::enabled()) {
             std::vector<std::string> cached_files;
             for (const auto& kv : arena_src.model_inputs()) cached_files.push_back(kv.second);
             if (!o.pack.empty())
@@ -16371,6 +16451,10 @@ int main(int argc, char** argv) {
         }
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
+        struct Churn {
+            int epoch = 0, unique = 0, loads = 0, reloaded = 0, quick = 0, medium = 0;
+            std::vector<int> last, seen;
+        } churn;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
@@ -16438,6 +16522,21 @@ int main(int argc, char** argv) {
                 return {&xcache, adapt_stream, -1};
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
+            if (!churn.last.empty()) {
+                ++churn.epoch;
+                for (const auto& s : swaps) {
+                    const auto base = s.layer * g.n_expert;
+                    const int last = churn.last[base + s.in];
+                    ++churn.loads;
+                    if (!churn.seen[base + s.in]++) ++churn.unique;
+                    if (last) {
+                        ++churn.reloaded;
+                        churn.quick += churn.epoch - last <= 2;
+                        churn.medium += churn.epoch - last <= 8;
+                    }
+                    churn.last[base + s.out] = churn.epoch;
+                }
+            }
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
@@ -23437,6 +23536,11 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_DECODE_AUDIT");
                 return v && v[0] == '1' && !v[1];
             }();
+            if (audit_on) {
+                churn = {};
+                churn.last.resize(g.n_layers * g.n_expert);
+                churn.seen.resize(churn.last.size());
+            }
             strata::spec::DecodeAudit audit;
             if (audit_on) audit.ids.reserve(strata::spec::DecodeAudit::limit);
             const int64_t decode_hits0 = drive.d.cache_hits;
@@ -25104,6 +25208,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             if (audit_on && dec_windows > 0) {
+                std::fprintf(stderr, "churn epoch=%d unique=%d loads=%d reloaded=%d quick=%d medium=%d\n",
+                             churn.epoch, churn.unique, churn.loads, churn.reloaded, churn.quick, churn.medium);
                 std::fprintf(stderr, "strata decode audit: tokens=%zu repeated16=%zu bypass=%lld",
                              audit.ids.size(), audit.duplicates(), (long long) audit.bypass);
                 for (int i = 0; i < 8; ++i) {

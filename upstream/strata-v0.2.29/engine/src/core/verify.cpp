@@ -5299,6 +5299,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = active_tree_ != nullptr
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        static const bool audit_submit = std::getenv("STRATA_SUBMIT_AUDIT") != nullptr;
+        const auto submit_at = audit_submit ? Clock::now() : Clock::time_point{};
         launch_o.emplace(run_exec, cs_, device_, threaded_launch,
                          [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
@@ -5321,8 +5323,11 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         cudaGraphExec_t run_exec = active_tree_ != nullptr
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
+        static const bool audit_submit = std::getenv("STRATA_SUBMIT_AUDIT") != nullptr;
+        const auto submit_at = audit_submit ? Clock::now() : Clock::time_point{};
         const cudaError_t le = cudaGraphLaunch(run_exec, cs_);
 #endif
+        if (audit_submit) std::fprintf(stderr, "submit_us %d %.2f\n", T, 1000 * ms_since(submit_at));
         trace_ev("LAUNCHED", -1, -1, (int64_t) le);
         graph_launched = true;
         if (le != cudaSuccess) { if (peer_autonomous_) (void) release_gpu_waits(1000); err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }

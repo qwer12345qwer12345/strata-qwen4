@@ -54,8 +54,11 @@
 // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load: with the Strata quant layer (STRATA_OWN_CPU_QUANT) or, as
 // before, with ggml-base
 #if defined(STRATA_OWN_CPU_QUANT)
+#include <cmath>
+#include <thread>
 #include "strata/quant/act.hpp"
 #include "strata/quant/dequant.hpp"
+#include "strata/quant/fp16.hpp"
 #define STRATA_MTP_Q4 1
 #elif defined(STRATA_NATIVE_EXPERTS)
 #include "ggml.h"
@@ -69,6 +72,128 @@ bool mtp_to_float(int type, const void* src, float* dst, int64_t n) {
     return strata::quant::dequant_row((strata::quant::Type) type, src, dst, n);
 }
 void mtp_quant_q4_0(const float* x, void* dst, int64_t n) { strata::quant::quantize_q4_0_ref(x, dst, n); }
+
+// In-memory K-quant encoder for Q8_0 MTP experts (Q4_K = 12 / 144 B, Q5_K = 13 / 176 B per 256 values).
+// Exact match to strata::quant::dequant_q4_K / dequant_q5_K and iq_kernels.cu S27<12>/S27<13>.
+void mtp_pack_scale_min_k4(const uint8_t sc[8], const uint8_t mn[8], uint8_t scales[12]) {
+    for (int j = 0; j < 4; ++j) {
+        scales[j] = (uint8_t) (sc[j] & 63);
+        scales[j + 4] = (uint8_t) (mn[j] & 63);
+    }
+    for (int j = 4; j < 8; ++j) {
+        scales[j + 4] = (uint8_t) ((sc[j] & 0xF) | ((mn[j] & 0xF) << 4));
+        scales[j - 4] |= (uint8_t) ((sc[j] >> 4) << 6);
+        scales[j]     |= (uint8_t) ((mn[j] >> 4) << 6);
+    }
+}
+
+void mtp_quant_row_qk(int dst_type, const float* x, uint8_t* dst, int64_t n) {
+    const int qmax = (dst_type == 13) ? 31 : 15;
+    const size_t blk_bytes = (dst_type == 13) ? 176 : 144;
+    const int64_t nb = n / 256;
+    for (int64_t b = 0; b < nb; ++b) {
+        const float* xb = x + b * 256;
+        float dj[8], mj[8];
+        float max_d = 0.0f, max_m = 0.0f;
+        for (int j = 0; j < 8; ++j) {
+            const float* xs = xb + j * 32;
+            float xmin = 0.0f, xmax = 0.0f;
+            for (int l = 0; l < 32; ++l) {
+                if (xs[l] < xmin) xmin = xs[l];
+                if (xs[l] > xmax) xmax = xs[l];
+            }
+            float m = -xmin;
+            float d = (xmax - xmin) / (float) qmax;
+            // 2-pass unweighted OLS refinement over (d, m) for x ~ d*q - m
+            if (d > 1e-12f) {
+                for (int it = 0; it < 2; ++it) {
+                    const float inv_d = 1.0f / d;
+                    double sq = 0.0, sq2 = 0.0, sx = 0.0, sqx = 0.0;
+                    for (int l = 0; l < 32; ++l) {
+                        int q = (int) std::lrintf((xs[l] + m) * inv_d);
+                        if (q < 0) q = 0; else if (q > qmax) q = qmax;
+                        const double dq = (double) q;
+                        sq += dq; sq2 += dq * dq; sx += xs[l]; sqx += dq * xs[l];
+                    }
+                    const double det = 32.0 * sq2 - sq * sq;
+                    if (det > 1e-12) {
+                        const double nd = (32.0 * sqx - sq * sx) / det;
+                        const double nm = -(sq2 * sx - sq * sqx) / det;
+                        if (nd > 0.0 && nm >= 0.0) { d = (float) nd; m = (float) nm; }
+                    }
+                }
+            } else {
+                d = 0.0f; m = 0.0f;
+            }
+            dj[j] = d; mj[j] = m;
+            if (d > max_d) max_d = d;
+            if (m > max_m) max_m = m;
+        }
+        const float D = max_d / 63.0f;
+        const float Dm = max_m / 63.0f;
+        const uint16_t d_h = strata::quant::fp32_to_fp16(D);
+        const uint16_t dm_h = strata::quant::fp32_to_fp16(Dm);
+        const float d_eff = strata::quant::fp16_to_fp32(d_h);
+        const float dm_eff = strata::quant::fp16_to_fp32(dm_h);
+        uint8_t sc[8], mn[8];
+        for (int j = 0; j < 8; ++j) {
+            int s = d_eff > 0.0f ? (int) std::lrintf(dj[j] / d_eff) : 0;
+            int r = dm_eff > 0.0f ? (int) std::lrintf(mj[j] / dm_eff) : 0;
+            if (s < 0) s = 0; else if (s > 63) s = 63;
+            if (r < 0) r = 0; else if (r > 63) r = 63;
+            sc[j] = (uint8_t) s;
+            mn[j] = (uint8_t) r;
+        }
+        uint8_t* out = dst + (size_t) b * blk_bytes;
+        std::memcpy(out, &d_h, 2);
+        std::memcpy(out + 2, &dm_h, 2);
+        mtp_pack_scale_min_k4(sc, mn, out + 4);
+        uint8_t* qh = (dst_type == 13) ? (out + 16) : nullptr;
+        uint8_t* qs = (dst_type == 13) ? (out + 48) : (out + 16);
+        if (qh) std::memset(qh, 0, 32);
+        uint8_t qv[8][32];
+        for (int j = 0; j < 8; ++j) {
+            const float d1 = d_eff * (float) sc[j];
+            const float m1 = dm_eff * (float) mn[j];
+            const float inv = d1 > 0.0f ? 1.0f / d1 : 0.0f;
+            const float* xs = xb + j * 32;
+            for (int l = 0; l < 32; ++l) {
+                int q = d1 > 0.0f ? (int) std::lrintf((xs[l] + m1) * inv) : 0;
+                if (q < 0) q = 0; else if (q > qmax) q = qmax;
+                qv[j][l] = (uint8_t) q;
+            }
+        }
+        for (int g = 0; g < 4; ++g) {
+            const uint8_t u1 = (uint8_t) (1u << (2 * g));
+            const uint8_t u2 = (uint8_t) (2u << (2 * g));
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t q0 = qv[2 * g][l];
+                const uint8_t q1 = qv[2 * g + 1][l];
+                qs[g * 32 + l] = (uint8_t) ((q0 & 0xF) | ((q1 & 0xF) << 4));
+                if (qh) {
+                    if (q0 & 16) qh[l] |= u1;
+                    if (q1 & 16) qh[l] |= u2;
+                }
+            }
+        }
+    }
+}
+
+bool mtp_q4_head_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MTP_Q4_HEAD");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+int parse_mtp_experts_q_env() {
+    const char* v = std::getenv("STRATA_MTP_EXPERTS_Q");
+    if (!v || !*v || std::strcmp(v, "0") == 0 || std::strcmp(v, "q8") == 0 || std::strcmp(v, "Q8_0") == 0) return 0;
+    if (std::strcmp(v, "q4k") == 0 || std::strcmp(v, "Q4_K") == 0 || std::strcmp(v, "12") == 0) return 12;
+    if (std::strcmp(v, "q5k") == 0 || std::strcmp(v, "Q5_K") == 0 || std::strcmp(v, "13") == 0) return 13;
+    return -1;
+}
 #else
 bool mtp_to_float(int type, const void* src, float* dst, int64_t n) {
     const auto* t = ggml_get_type_traits((ggml_type) type);
@@ -505,18 +630,93 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+#if defined(STRATA_OWN_CPU_QUANT)
+        const int req_q = parse_mtp_experts_q_env();
+        if (req_q < 0) { err = "mtp: unknown STRATA_MTP_EXPERTS_Q (expected q4k, q5k, q8, or 0)"; return false; }
+        const bool do_req = (req_q > 0 && native_experts_ && expert_layout_.gu_type == GGML_Q8_0 && expert_layout_.d_type == GGML_Q8_0);
+        if (do_req) {
+            if (!strata::kernels::native_expert_supported(req_q, req_q, g.n_embd, g.n_ff)) {
+                err = "mtp: STRATA_MTP_EXPERTS_Q format unsupported by native CUDA kernels";
+                return false;
+            }
+            const auto src_lay = expert_layout_;
+            const auto dst_lay = strata::kernels::native_expert_layout(req_q, req_q, g.n_embd, g.n_ff);
+            const uint64_t dst_bytes = (uint64_t) g.n_expert * dst_lay.bytes;
+            if (cudaMalloc((void**) &experts_, dst_bytes) != cudaSuccess) { err = "mtp: quantized experts do not fit in VRAM"; return false; }
 #if !defined(_WIN32)
-        strata::platform::advise_willneed(fileno(f), 0, bytes);
+            strata::platform::advise_willneed(fileno(f), 0, bytes);
 #endif
-        std::vector<uint8_t> chunk(64u << 20);
-        for (uint64_t off = 0; off < bytes;) {
-            const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
-            if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
-            cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
-            off += n;
+            const auto t_rq0 = Clock::now();
+            const int64_t chunk_exp = 16;
+            std::vector<uint8_t> src_buf((size_t) chunk_exp * src_lay.bytes);
+            std::vector<uint8_t> dst_buf((size_t) chunk_exp * dst_lay.bytes);
+            bool rmse_printed = false;
+            for (int64_t e0 = 0; e0 < g.n_expert; e0 += chunk_exp) {
+                const int64_t ne = std::min<int64_t>(chunk_exp, g.n_expert - e0);
+                const size_t sr = (size_t) ne * src_lay.bytes;
+                if (std::fread(src_buf.data(), 1, sr, f) != sr) { err = "mtp: experts.bin is truncated"; return false; }
+                const int nthr = (int) std::min<int64_t>(ne, std::max<unsigned>(1u, std::min<unsigned>(4u, std::thread::hardware_concurrency())));
+                auto work = [&](int tid) {
+                    std::vector<float> row((size_t) std::max(g.n_embd, g.n_ff));
+                    for (int64_t k = tid; k < ne; k += nthr) {
+                        const uint8_t* sb = src_buf.data() + (size_t) k * src_lay.bytes;
+                        uint8_t* db = dst_buf.data() + (size_t) k * dst_lay.bytes;
+                        for (int64_t r = 0; r < g.n_ff; ++r) {
+                            mtp_to_float(GGML_Q8_0, sb + (size_t) r * src_lay.gu_row, row.data(), g.n_embd);
+                            mtp_quant_row_qk(req_q, row.data(), db + (size_t) r * dst_lay.gu_row, g.n_embd);
+                            mtp_to_float(GGML_Q8_0, sb + src_lay.up_off + (size_t) r * src_lay.gu_row, row.data(), g.n_embd);
+                            mtp_quant_row_qk(req_q, row.data(), db + dst_lay.up_off + (size_t) r * dst_lay.gu_row, g.n_embd);
+                        }
+                        for (int64_t r = 0; r < g.n_embd; ++r) {
+                            mtp_to_float(GGML_Q8_0, sb + src_lay.down_off + (size_t) r * src_lay.d_row, row.data(), g.n_ff);
+                            mtp_quant_row_qk(req_q, row.data(), db + dst_lay.down_off + (size_t) r * dst_lay.d_row, g.n_ff);
+                        }
+                    }
+                };
+                std::vector<std::thread> ths;
+                for (int t = 1; t < nthr; ++t) ths.emplace_back(work, t);
+                work(0);
+                for (auto& th : ths) th.join();
+                if (!rmse_printed) {
+                    rmse_printed = true;
+                    std::vector<float> ref((size_t) g.n_embd), got((size_t) g.n_embd);
+                    mtp_to_float(GGML_Q8_0, src_buf.data(), ref.data(), g.n_embd);
+                    mtp_to_float(req_q, dst_buf.data(), got.data(), g.n_embd);
+                    double num = 0.0, den = 0.0;
+                    for (int64_t i = 0; i < g.n_embd; ++i) {
+                        const double d = (double) got[(size_t) i] - (double) ref[(size_t) i];
+                        num += d * d;
+                        den += (double) ref[(size_t) i] * (double) ref[(size_t) i];
+                    }
+                    std::fprintf(stderr, "strata mtp: STRATA_MTP_EXPERTS_Q=%s: requantizing %lld experts %.1f -> %.1f MiB (saves %.1f MiB), e0.g0 rel_rmse=%.5f\n",
+                                 mtp_ggml_type_name(req_q), (long long) g.n_expert,
+                                 (double) bytes / 1048576.0, (double) dst_bytes / 1048576.0,
+                                 (double) (bytes - dst_bytes) / 1048576.0,
+                                 den > 0.0 ? std::sqrt(num / den) : 0.0);
+                }
+                cudaMemcpy(experts_ + (uint64_t) e0 * dst_lay.bytes, dst_buf.data(), (size_t) ne * dst_lay.bytes, cudaMemcpyHostToDevice);
+            }
+            expert_layout_ = dst_lay;
+            expert_blob_bytes_ = dst_lay.bytes;
+            vram_ += dst_bytes;
+            std::fprintf(stderr, "strata mtp: STRATA_MTP_EXPERTS_Q=%s: done in %.2f s\n",
+                         mtp_ggml_type_name(req_q), ms_since(t_rq0) / 1000.0);
+        } else
+#endif
+        {
+            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+#if !defined(_WIN32)
+            strata::platform::advise_willneed(fileno(f), 0, bytes);
+#endif
+            std::vector<uint8_t> chunk(64u << 20);
+            for (uint64_t off = 0; off < bytes;) {
+                const uint64_t n = std::min<uint64_t>(chunk.size(), bytes - off);
+                if (std::fread(chunk.data(), 1, (size_t) n, f) != (size_t) n) { err = "mtp: experts.bin is truncated"; return false; }
+                cudaMemcpy(experts_ + off, chunk.data(), n, cudaMemcpyHostToDevice);
+                off += n;
+            }
+            vram_ += bytes;
         }
-        vram_ += bytes;
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
@@ -825,7 +1025,15 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
+            uint64_t eff_row = head_row_bytes;
+#ifdef STRATA_MTP_Q4
+            const bool want_q4h = q4_head_ || mtp_q4_head_env();
+            if (want_q4h && g_ != nullptr && g_->n_embd > 0 && g_->n_embd % 32 == 0) {
+                const uint64_t q4_row = (uint64_t) (g_->n_embd / 32) * 18ull;
+                if (q4_row < eff_row) eff_row = q4_row;
+            }
+#endif
+            if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * eff_row + (uint64_t) size;
         }
     }
     // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
@@ -1022,8 +1230,93 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
         if (have_vocab) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+            const bool eff_q4h = q4_head_ || mtp_q4_head_env();
+#ifdef STRATA_MTP_Q4
+            const int64_t q4_row = (g_->n_embd > 0 && g_->n_embd % 32 == 0) ? (int64_t) (g_->n_embd / 32) * 18 : row_bytes;
+            const bool shrink_q4h = eff_q4h && q4_row < row_bytes;
+#else
+            const int64_t q4_row = row_bytes;
+            const bool shrink_q4h = false;
+#endif
+            if (shrink_q4h) {
+#ifdef STRATA_MTP_Q4
+                // P1-4b: allocate dhead_ strictly at out_row (zero +103.8 MiB transient VRAM spike).
+                const int64_t N = g_->n_embd;
+                const int64_t kChunk = 8192;
+                const size_t dst_bytes = (size_t) (n_dvocab_ * q4_row);
+                if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
+                    cudaMalloc((void**) &dhead_, dst_bytes) != cudaSuccess) {
+                    err = "mtp: the Q4_0 draft head does not fit";
+                    draft_head_hint(n_dvocab_, q4_row);
+                    return false;
+                }
+                cudaMemcpy(dvocab_, raw.data(), raw.size(), cudaMemcpyHostToDevice);
+                dvocab_host_.resize((size_t) n_dvocab_);
+                std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
+                const int head_dev = head->device();
+                const int gather_dev = (head_dev >= 0 && head_dev != device_) ? head_dev : device_;
+                void* tmp = nullptr;
+                int32_t* dv_tmp = nullptr;
+                bool ok_x = true;
+                {
+                    const OnDevice on_g(gather_dev);
+                    const int64_t c0 = std::min<int64_t>(kChunk, n_dvocab_);
+                    ok_x = cudaMalloc((void**) &tmp, (size_t) (c0 * row_bytes)) == cudaSuccess;
+                    if (gather_dev != device_ && ok_x)
+                        ok_x = cudaMalloc((void**) &dv_tmp, (size_t) c0 * sizeof(int32_t)) == cudaSuccess;
+                }
+                std::vector<uint8_t> h_src((size_t) (std::min<int64_t>(kChunk, n_dvocab_) * row_bytes));
+                std::vector<uint8_t> h_dst(dst_bytes);
+                std::vector<float> row((size_t) N);
+                for (int64_t r0 = 0; ok_x && r0 < n_dvocab_; r0 += kChunk) {
+                    const int64_t cnt = std::min<int64_t>(kChunk, n_dvocab_ - r0);
+                    {
+                        const OnDevice on_g(gather_dev);
+                        const int32_t* dv_use = dvocab_ + r0;
+                        if (gather_dev != device_) {
+                            ok_x = cudaMemcpy(dv_tmp, dvocab_host_.data() + r0, (size_t) cnt * sizeof(int32_t), cudaMemcpyHostToDevice) == cudaSuccess;
+                            dv_use = dv_tmp;
+                        }
+                        if (ok_x) {
+                            strata::kernels::gather_rows((const uint8_t*) head->weights(), row_bytes, dv_use, cnt, (uint8_t*) tmp, nullptr);
+                            ok_x = cudaDeviceSynchronize() == cudaSuccess &&
+                                   cudaMemcpy(h_src.data(), tmp, (size_t) (cnt * row_bytes), cudaMemcpyDeviceToHost) == cudaSuccess;
+                        }
+                    }
+                    if (!ok_x) break;
+                    for (int64_t j = 0; j < cnt; ++j) {
+                        if (!mtp_to_float(head->type(), h_src.data() + (size_t) (j * row_bytes), row.data(), N)) {
+                            err = "mtp: --mtp-q4 cannot read the head's format";
+                            ok_x = false;
+                            break;
+                        }
+                        mtp_quant_q4_0(row.data(), h_dst.data() + (size_t) ((r0 + j) * q4_row), N);
+                    }
+                }
+                {
+                    const OnDevice on_g(gather_dev);
+                    if (tmp) cudaFree(tmp);
+                    if (dv_tmp) cudaFree(dv_tmp);
+                }
+                if (!ok_x) {
+                    if (err.empty()) err = "mtp: chunked Q4_0 draft head gather failed";
+                    return false;
+                }
+                if (cudaMemcpy(dhead_, h_dst.data(), dst_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "mtp: writing the Q4_0 draft head";
+                    return false;
+                }
+                vram_ += (uint64_t) dst_bytes + raw.size();
+                dhead_type_ = GGML_Q4_0;
+                dhead_plain_ = false;
+                std::fprintf(stderr, "strata mtp: STRATA_MTP_Q4_HEAD=1: draft head over %lld tokens as Q4_0 (%.1f MiB, was %.1f MiB, saved %.1f MiB, chunked)\n",
+                             (long long) n_dvocab_, (double) dst_bytes / 1048576.0,
+                             (double) (n_dvocab_ * row_bytes) / 1048576.0,
+                             (double) (n_dvocab_ * (row_bytes - q4_row)) / 1048576.0);
+#endif
+            } else {
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one
-            const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
+            const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, eff_q4h);
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||
                 cudaMalloc((void**) &dhead_, (size_t) (n_dvocab_ * head_cap)) != cudaSuccess) {
                 err = "mtp: the draft head does not fit";
@@ -1066,8 +1359,9 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             std::fprintf(stderr, "strata mtp: draft head over %lld tokens (%.1f MiB)\n", (long long) n_dvocab_,
                          (double) (n_dvocab_ * row_bytes) / 1048576.0);
             dhead_type_ = head->type();
-            dhead_plain_ = !q4_head_;
-            if (q4_head_ && !make_q4_head(err)) return false;
+            dhead_plain_ = !eff_q4h;
+            if (eff_q4h && !make_q4_head(err)) return false;
+            }
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled()) {   // STRATA_Q6_PACKED=1
                 dhead_plain_ = false;
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
@@ -1449,7 +1743,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         // STRATA_QSA_SPLIT_ATTN=1: the draft layer's attention over its window, split the same way
         static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
         if (!(split_attn && qsa_decode_attn_split(qcur_, pools, ident_, step, cap_, s, attn_scratch_, (uint64_t) attn_scratch_floats_, attn_, T, cs)))
-        qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        mtp_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
         if (st_.kv_rot) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         g_mp.stamp(6, cs);
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
