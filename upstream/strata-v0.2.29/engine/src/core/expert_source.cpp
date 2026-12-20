@@ -6504,6 +6504,10 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                 FILE* const f = file.f;
                 const uint64_t src = lay.gguf_off[(size_t) (3 * l + r)];
                 const uint64_t total = per[r] * (uint64_t) lay.n_expert;
+                static const bool fadv_stream = [] {
+                    const char* fe = std::getenv("STRATA_ARENA_FADV_DONTNEED");
+                    return fe != nullptr && std::atoi(fe) != 0;
+                }();
                 const uint64_t chunk = per[r] * 16;           // 16 experts per read
                 buf.resize((size_t) chunk);
                 for (uint64_t done = 0; done < total; done += chunk) {
@@ -6515,6 +6519,13 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
                         const uint64_t e = done / per[r] + k;
                         std::memcpy(dst + dst_blob(l, (int64_t) e) + at[r], buf.data() + k * per[r], (size_t) per[r]);
                     }
+#if defined(__linux__)
+                    if (fadv_stream) {
+                        const uint64_t a = (src + done + 4095ull) & ~4095ull;
+                        const uint64_t b = (src + done + n) & ~4095ull;
+                        if (b > a) (void) strata::core::page_cache_drop::drop_range(::fileno(f), a, b - a);
+                    }
+#endif
                 }
             }
         }
