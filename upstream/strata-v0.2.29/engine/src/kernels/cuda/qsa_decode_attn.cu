@@ -1407,6 +1407,7 @@ void launch_merge_batch(const int32_t* steps, int64_t cap, const QsaShapes& s, c
 // serial per-cell latency becomes one batched cp.async burst: it wins at T=1 (the latency-starved
 // decode shape, ~1 CTA/SM) and loses at T>=2 (the shared-resident tile cuts CTA residency), so
 // launch_chunks_batch gates it to n_q == 1.
+template <bool FAST = false>
 __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RESTRICT_SM90 q, QsaAttnPools p,
                                                       const int32_t* STRATA_PDL_RESTRICT_SM90 ids,
                                                       const int32_t* STRATA_PDL_RESTRICT_SM90 step, int n_kv_heads,
@@ -1423,7 +1424,7 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ __align__(16) float sq[G][HD];     // this KV head's query heads
+    __shared__ __align__(16) float sq[FAST ? 1 : G][HD];     // this KV head's query heads
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     __shared__ __align__(16) int8_t sK[CHUNK][HD];
@@ -1434,16 +1435,17 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
-    const int n_here = min(CHUNK, n_ids - c0);
+    const int n_here = n_ids > c0 ? min(CHUNK, n_ids - c0) : 0;
     const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
-    for (int i = t; i < G * HD; i += THREADS) {
+    if constexpr (!FAST) for (int i = t; i < G * HD; i += THREADS) {
         const int d = i % HD;
         sq[i / HD][d] = q[(size_t) (kvh * G) * HD + i];
     }
+    bool masked = false;
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -1453,8 +1455,10 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
             if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
+        if constexpr (FAST) masked = r < 0;
     }
-    __syncthreads();
+    if constexpr (FAST) masked = __syncthreads_or(masked);
+    else __syncthreads();
     // whole-chunk prefetch: this CTA's n_here cells' K/V codes and scales into shared, via cp.async.
     // HD/16 = 16 sixteen-byte chunks per cell side; each side's 4 fp16 scales go as one 8-byte copy.
     // A non-resident cell (srow < 0) is skipped; its shared slot is never read (masked in both phases).
@@ -1484,6 +1488,15 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
         __pipeline_wait_prior(0);
     }
     __syncthreads();
+    float4 qreg[FAST ? G : 1][2];
+    if constexpr (FAST) {
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            const auto* v = reinterpret_cast<const float4*>(q + (kvh * G + h) * HD + lane * 8);
+            qreg[h][0] = v[0];
+            qreg[h][1] = v[1];
+        }
+    }
     // scores: warp w takes cells w, w+8, ...; each lane holds 8 of the 256 dimensions, dequantized from shared.
     for (int c = warp; c < CHUNK; c += WARPS) {
         if (c >= n_here || srow[c] < 0) {
@@ -1499,8 +1512,8 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
         }
 #pragma unroll
         for (int h = 0; h < G; ++h) {
-            const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
-            const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+            const float4 qa = FAST ? qreg[h][0] : *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
+            const float4 qb = FAST ? qreg[h][1] : *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
             float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
                       k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
             s = warp_sum(s);
@@ -1524,7 +1537,14 @@ __device__ __forceinline__ void attn_chunk_body_q8_wc(const float* STRATA_PDL_RE
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
-    for (int c = 0; c < n_here; ++c) {
+    if (FAST && !masked) {
+#pragma unroll 4
+        for (int c = 0; c < CHUNK; ++c) {
+            const float v = Q8_CODE(p, sV[c][t]) * __half2float(__ushort_as_half(sVsc[c][t / KV_Q8_GROUP]));
+#pragma unroll
+            for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+        }
+    } else for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(sVsc[c][t / KV_Q8_GROUP]));
         const float v = Q8_CODE(p, sV[c][t]) * sc;
@@ -1541,12 +1561,91 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_wc_kernel(const float* 
                                                                    float* part_acc, float* part_m, float* part_l,
                                                                    int n_chunks, int cap = 0,
                                                                    long long scratch_stride = 0) {
-    attn_chunk_body_q8_wc(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+    attn_chunk_body_q8_wc<>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
                           scratch_stride);
+}
+__global__ void __launch_bounds__(THREADS) mtp_chunk_kernel(const float* q, QsaAttnPools p,
+                                                                   const int32_t* ids, const int32_t* step,
+                                                                   int n_kv_heads, int page_size, float scale,
+                                                                   float* part_acc, float* part_m, float* part_l,
+                                                                   int n_chunks, int cap = 0,
+                                                                   long long scratch_stride = 0) {
+    attn_chunk_body_q8_wc<true>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l, n_chunks, cap,
+                          scratch_stride);
+}
+
+// One 32-dimensional strip per block. Each warp accumulates every eighth
+// chunk in a common softmax frame; no warp reads a masked partial.
+__global__ void mtp_merge_kernel(const float* pa, const float* pm, const float* pl,
+                                 int nc, const int32_t* step, float* out) {
+    pdl_trigger();
+    pdl_wait();
+    const int h = blockIdx.y, lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int d = blockIdx.x * 32 + lane, width = step[kStepWidth];
+    const int active = width > 0 ? min(nc, (width - 1) / CHUNK + 1) : 0;
+    const int base = (h / G) * nc * G + (h % G);
+    __shared__ float sums[8][32], norm[8], high[8];
+    float m = -FLT_MAX;
+    for (int c = threadIdx.x; c < active; c += 256) m = fmaxf(m, pm[base + c*G]);
+    m = warp_max(m);
+    if (lane == 0) high[w] = m;
+    __syncthreads();
+    m = warp_max(lane < 8 ? high[lane] : -FLT_MAX);
+    m = __shfl_sync(0xffffffffu, m, 0);
+    float l = 0, y = 0;
+#pragma unroll 4
+    for (int c = w; c < active; c += 8) {
+        const int i = base + c*G;
+        const float v = pm[i];
+        if (v == -FLT_MAX) continue;
+        const float a = __expf(v - m);
+        l = fmaf(a, pl[i], l);
+        y = fmaf(a, pa[(size_t)i * HD + d], y);
+    }
+    sums[w][lane] = y;
+    if (!lane) norm[w] = l;
+    __syncthreads();
+    if (!w) {
+        float den = 0, num = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { den += norm[j]; num += sums[j][lane]; }
+        out[h*HD+d] = den > 0 ? num / den : 0;
+    }
 }
 #endif  // !__HIPCC__
 
 }  // namespace
+
+void mtp_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    static const int mode = [] { const char* v = std::getenv("STRATA_MTP_ATTN"); return v ? std::atoi(v) : 0; }();
+    if (mode > 0 && mode <= 3 && n_q == 1 && cap >= 64 && cap <= 32768 && !(cap % CHUNK) &&
+        s.head_dim == HD && s.n_head == G * s.n_head_kv && (reinterpret_cast<uintptr_t>(q) & 15u) == 0 &&
+        pools.k_q && pools.v_q && !pools.k_q4 && !pools.v_q4 &&
+#if defined(STRATA_KV_FP8)
+        !qsa_pools_fp8(pools) &&
+#endif
+        wc_attn_on()) {
+        const int nc = int(cap / CHUNK);
+        float* pm = scratch + nc * s.n_head * HD;
+        float* pl = pm + nc * s.n_head;
+        auto st = (cudaStream_t) stream;
+        if (mode & 1) {
+            launch_pdl(mtp_chunk_kernel, dim3(nc, s.n_head_kv), dim3(THREADS), 0, st,
+                       q, pools, ids, steps, int(s.n_head_kv), int(s.page_size), 1.0f / sqrtf(float(HD)),
+                       scratch, pm, pl, nc, int(cap), 0LL);
+        } else launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, st, -1);
+        if (mode & 2)
+            launch_pdl(mtp_merge_kernel, dim3(HD/32, s.n_head), dim3(256), 0, st, scratch, pm, pl, nc, steps, attn);
+        else launch_merge_batch(steps, cap, s, scratch, attn, n_q, attn_merge_v2(), st);
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "mtp attention: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
+    qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream);
+}
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
