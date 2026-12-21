@@ -1,0 +1,701 @@
+diff --git a/include/strata/kernels/verify_kernels.hpp b/include/strata/kernels/verify_kernels.hpp
+index 9afef07..bd13189 100644
+--- a/include/strata/kernels/verify_kernels.hpp
++++ b/include/strata/kernels/verify_kernels.hpp
+@@ -20,6 +20,25 @@
+ 
+ namespace strata::kernels {
+ 
++#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
++// SM86 verify only. T=4 retains wg on the side stream, other supported widths include it here.
++struct GdnPairGates {
++    const float* xm;
++    const uint16_t *wa, *wb;
++    const float *dt, *sa;
++    float *gate, *beta;
++};
++bool gdn_pair_supported();
++void gdn_pair_proj(const void* wqkv, const void* wg, const void* xq, float* qkv, float* z,
++                   int n, GdnPairGates ab, void* stream);
++void gdn_pair_z4(const void* w, const void* xq, float* z, void* stream);
++void gdn_pair_out(const void* w, const void* xq, float* y, int n, void* stream);
++// T=2,3 compute convolution here. Other widths consume the regular conv_l2 output.
++void gdn_fast_step(float* state, float* hb, const float* gate, const float* beta, float* y, const float* z,
++                   const float* gamma, void* dst, int n, void* stream, const float* hist, const float* qkv, const float* w);
++#endif
++
++
+ /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
+ /// kVerifyNarrowT rows runs the kernels it always ran.
+ inline constexpr int kVerifyMaxT = kWindowMaxT;
+diff --git a/src/core/verify.cpp b/src/core/verify.cpp
+index 40fbb22..7eccbfd 100644
+--- a/src/core/verify.cpp
++++ b/src/core/verify.cpp
+@@ -1994,6 +1994,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+     const int side_mixer_mode = loop_on ? 0 : g_side_mixer();
+ #else
+     const int side_mixer_mode = g_side_mixer();
++#endif
++#if defined(STRATA_FIXED_K_CUDA) && defined(STRATA_Q4_OPT) && !defined(STRATA_GDN_PAIR_GROUPED)
++    static const bool pair_requested = env_on("STRATA_GDN_PAIR_PROJ");
++    static const bool step_requested = env_on("STRATA_GDN_FUSE_STEP");
++    const bool fast_window = (pair_requested || step_requested) && !batch_rec_ && !tree_rec_ && !prof_on_ &&
++                             T >= 1 && (T <= 4 || T == 8) && side_mixer_mode == 2 &&
++                             N == 2048 && C == 8192 && ZV == 4096 && HK == 16 && HV == 32 &&
++                             g.ssm_state_size == 128 && g.ssm_d_conv == 4 && gdn_pair_supported();
+ #endif
+     const bool side_mixer = side_mixer_mode >= 1;
+     const bool batch_side = batch_rec_ && batch_side_mixer_on();
+@@ -2540,54 +2548,89 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                     stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);
+                     il_ready = false;
+                 } else {
++#if defined(STRATA_FIXED_K_CUDA) && defined(STRATA_Q4_OPT) && !defined(STRATA_GDN_PAIR_GROUPED)
++                const bool eligible = fast_window && !br && tb == 0 && n == T &&
+ #ifdef STRATA_WITH_LOOP
+-                if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
++                    !has_gdn_l && !has_ab_l &&
++#endif
++                    wqkv->native_type == 8 && wg->native_type == 8 && wout->native_type == 8 &&
++                    ((uintptr_t(wqkv->native_data) | uintptr_t(wg->native_data) |
++                      uintptr_t(wout->native_data) | uintptr_t(xq_)) & 15u) == 0;
++                const bool paired = eligible && pair_requested;
++                const bool fast_step = eligible && step_requested && (n != 1 || self_commit);
++                if (paired) {
++                    if (!q8_attn) quant_in(xm, (int) N);
++                    // For T=4 let conv overlap the z projection, then join it before step_norm.
++                    if (n == 4 && !branch(pfork_, cs, side2_, "fork")) return false;
++                    gdn_pair_proj(wqkv->native_data, wg->native_data, xq_, qkv, z_, n,
++                                  {xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data,
++                                   (const float*) wdt->data, (const float*) wsa->data, gate, beta}, cs);
++                    if (n == 4) {
++                        gdn_pair_z4(wg->native_data, xq_, z_, side2_);
++                        if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) {
++                            err = "verify: paired GDN gate projection could not join";
++                            return false;
++                        }
++                    }
++                    static const bool logged = [] {
++                        std::fprintf(stderr, "strata verify: STRATA_GDN_PAIR_PROJ=1 active (SM86)\n");
++                        return true;
++                    }();
++                    (void) logged;
++                } else
+ #else
+-                if (sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
++                constexpr bool paired = false, fast_step = false;
+ #endif
+-                    if (!branch(mfork_, cs, side_, "fork")) return false;
+-                    gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+-                                 (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+-                                 (int) HV, n, side_);
+-                    note_prio_tail(side_, 1);
+-                    if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
+-                }
+-                if (!q8_attn) quant_in(xm, (int) N);
++                {
+ #ifdef STRATA_WITH_LOOP
+-                if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
++                    if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
+ #else
+-                if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+-#endif
+-                    // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
+-                    // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
+-                    // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
+-                    const bool g_il = g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
+-                    if (g_il && !il_ready && n >= 2) {
+-                        strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
+-                        il_ready = true;
++                    if (sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
++#endif
++                        if (!branch(mfork_, cs, side_, "fork")) return false;
++                        gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
++                                     (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
++                                     (int) HV, n, side_);
++                        note_prio_tail(side_, 1);
++                        if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
+                     }
+-                    if (!branch(pfork_, cs, side2_, "fork")) return false;
++                    if (!q8_attn) quant_in(xm, (int) N);
++#ifdef STRATA_WITH_LOOP
++                    if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
++#else
++                    if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
++#endif
++                        // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
++                        // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
++                        // conv / recurrence that wait for it start sooner (z is read only after the recurrence)
++                        const bool g_il = g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV);
++                        if (g_il && !il_ready && n >= 2) {
++                            strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, n, cs);
++                            il_ready = true;
++                        }
++                        if (!branch(pfork_, cs, side2_, "fork")) return false;
+ #ifdef STRATA_FIXED_K_CUDA
+-                    // STRATA_GDN_FIXED_K=1: n==3 windows (v009); =2: n=2..8 windows (v010)
+-                    static const int gdn_fk_mode = [] {
+-                        const char* v = std::getenv("STRATA_GDN_FIXED_K");
+-                        return (v && v[0] != '\0') ? std::atoi(v) : 0;
+-                    }();
+-                    const bool gdn_fk_n = (gdn_fk_mode >= 2) ? (n >= 2 && n <= 8) : (gdn_fk_mode > 0 && n == 3);
+-                    const bool gdn_fk = gdn_fk_n && !batch_rec_ && (gdn_fk_mode >= 2 || !prof_on_) && !g_il && N == 2048 && C == 8192 &&
+-                                        ZV == 4096 && wqkv->native_type == 8 && wg->native_type == 8 &&
+-                                        !(g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C));
+-                    if (gdn_fk) fixed_run(wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) C, n, (cudaStream_t) cs);
+-                    else
++                        // STRATA_GDN_FIXED_K=1: n==3 windows (v009); =2: n=2..8 windows (v010)
++                        static const int gdn_fk_mode = [] {
++                            const char* v = std::getenv("STRATA_GDN_FIXED_K");
++                            return (v && v[0] != '\0') ? std::atoi(v) : 0;
++                        }();
++                        const bool gdn_fk_n = (gdn_fk_mode >= 2) ? (n >= 2 && n <= 8) : (gdn_fk_mode > 0 && n == 3);
++                        const bool gdn_fk = gdn_fk_n && !batch_rec_ && (gdn_fk_mode >= 2 || !prof_on_) && !g_il && N == 2048 && C == 8192 &&
++                                            ZV == 4096 && wqkv->native_type == 8 && wg->native_type == 8 &&
++                                            !(g_mmvq_il() && strata::kernels::native_mmvq_il_supported(wqkv->native_type, n, (int) C));
++                        if (gdn_fk) fixed_run(wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) C, n, (cudaStream_t) cs);
++                        else
+ #endif
+-                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+-                    if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
+-                                                              (int) N, (int) ZV, n, side2_);
++                            mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
++                        if (g_il) strata::kernels::native_mmvq_il(wg->native_type, wg->native_data, xq_, xil_, z_ + (size_t) tb * ZV,
++                                                                  (int) N, (int) ZV, n, side2_);
+ #ifdef STRATA_FIXED_K_CUDA
+-                    else if (gdn_fk) fixed_run(wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) ZV, n, (cudaStream_t) side2_);
++                        else if (gdn_fk) fixed_run(wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) ZV, n, (cudaStream_t) side2_);
+ #endif
+-                    else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
+-                    if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
++                        else native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, side2_);
++                        if (cudaEventRecord(pjoin_, side2_) != cudaSuccess) { err = "verify: the gate projection's branch could not join"; return false; }
++                    }
+                 }
+ #ifdef STRATA_WITH_LOOP
+                 if (gdn_br) {   // STRATA_DF_BRANCH: a/b and z beside q/k/v and the conv; all of them read only this layer's input
+@@ -2656,8 +2699,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                       xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
+                                       (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
+                                       (int) HV, cs);
+-                else
+-                gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
++                else if (!fast_step || (n != 2 && n != 3))
++                    gdn_conv_l2_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), EPS, n, cs, tb,
+                                   self_commit);
+                 stamp(l, 3, grp);
+ #ifdef STRATA_WITH_LOOP
+@@ -2693,17 +2736,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+                 stamp(l, 5, grp);
+ #ifdef STRATA_WITH_LOOP
+-                if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
++                if ((!paired || n == 4) && gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+ #else
+-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
++                if ((!paired || n == 4) && side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+ #endif
+                     err = "verify: the gate projection's branch could not join";
+                     return false;
+                 }
+ #ifdef STRATA_WITH_LOOP
+-                if (gdn_sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
++                if (!paired && gdn_sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+ #else
+-                if (sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
++                if (!paired && sidem && cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
+ #endif
+                     err = "verify: the GDN gates' branch could not join";
+                     return false;
+@@ -2802,7 +2845,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+ #endif
+                 {
+                     ss.flush_gdn_deferred_layer(gi, cs);
+-                    gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
++#if defined(STRATA_FIXED_K_CUDA) && defined(STRATA_Q4_OPT) && !defined(STRATA_GDN_PAIR_GROUPED)
++                    if (fast_step) {
++                        gdn_fast_step(state, hb, gate, beta, y_, z_, (const float*) wnm->data,
++                                      g_qfuse() ? (void*) xq_ : nullptr, n, cs, conv, qkv, (const float*) wc->data);
++                        static const bool logged = [] {
++                            std::fprintf(stderr, "strata verify: STRATA_GDN_FUSE_STEP=1 active (SM86)\n");
++                            return true;
++                        }();
++                        (void) logged;
++                    } else
++#endif
++                        gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
+                                         (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
+                 }
+                 stamp(l, 6, grp);
+@@ -2810,7 +2864,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
+                 if (!g_qfuse() || (batch_rec_ && !gdn_q_done)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                 else il_ready = false;
+-                mm(wout, bo_ + tb * N, (int) ZV, (int) N);
++#if defined(STRATA_FIXED_K_CUDA) && defined(STRATA_Q4_OPT) && !defined(STRATA_GDN_PAIR_GROUPED)
++                if (paired) gdn_pair_out(wout->native_data, xq_, bo_, n, cs);
++                else
++#endif
++                    mm(wout, bo_ + tb * N, (int) ZV, (int) N);
+ #ifdef STRATA_WITH_LOOP
+                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+ #endif
+diff --git a/src/kernels/cuda/gdn_fast_step_sm86.cuh b/src/kernels/cuda/gdn_fast_step_sm86.cuh
+new file mode 100644
+index 0000000..9bb05e3
+--- /dev/null
++++ b/src/kernels/cuda/gdn_fast_step_sm86.cuh
+@@ -0,0 +1,175 @@
++// Eight columns per warp, four lanes per column. Preserve the four partial sums' order.
++// A four-float pad separates the four 32-row groups in shared memory.
++namespace faststep {
++template <int T, int W, bool Fused>
++__global__ void advance(float* state, float* hb, const float* gate, const float* beta, float* y, const float* z,
++                        const float* gam, GdnQ81* dst, const float* hist, const float* qkv, const float* wt) {
++    constexpr bool NOR = W == 16;
++    constexpr int R = 36;
++    __shared__ float kk[T][4 * R], qq[T][4 * R], oc[T][W * 8];
++    int i = threadIdx.x, l = i % 32, w = i / 32, r = l / 8, h = blockIdx.x / (16 / W),
++        c = blockIdx.x % (16 / W) * W * 8 + w * 8 + l % 8;
++    float* p = state + r * 32 * 4096 + h * 128 + c;
++    float s[32], g[T], v[T], b[T];
++#pragma unroll
++    for (int j = 0; j < 32; j++)
++        s[j] = p[j * 4096];
++    if constexpr (Fused) {
++        // Q and K are shared across two value heads. Only the first head writes hb for commit.
++        __shared__ float part[2][T][4], vv[T][128];
++        int group = i / 128, local = i % 128;
++        if (group < 3) {
++            int chan = group == 2 ? 4096 + h * 128 + local : group * 2048 + (h % 16) * 128 + local;
++            float p0 = hist[3 * chan], p1 = hist[3 * chan + 1], p2 = hist[3 * chan + 2];
++            float4 f = ((const float4*)wt)[chan];
++#pragma unroll
++            for (int t = 0; t < T; t++) {
++                float x = qkv[t * 8192 + chan], a = p0 * f.x + p1 * f.y + p2 * f.z + x * f.w;
++                p0 = p1;
++                p1 = p2;
++                p2 = x;
++                float u = a / (1.f + __expf(-a));
++                if (group == 2) {
++                    vv[t][local] = u;
++                    hb[t * 8192 + chan] = u;
++                } else {
++                    (group ? kk : qq)[t][local / 32 * R + local % 32] = u;
++                    float d = u * u;
++#pragma unroll
++                    for (int j = 16; j; j /= 2)
++                        d += __shfl_xor_sync(~0u, d, j);
++                    if (!l)
++                        part[group][t][local / 32] = d;
++                }
++            }
++        }
++        __syncthreads();
++#pragma unroll
++        for (int t = 0; t < T; t++) {
++            if (group < 2) {
++                float* pp = part[group][t];
++                int k = local / 32 * R + local % 32;
++                float u = (group ? kk : qq)[t][k] * rsqrtf(pp[0] + pp[1] + pp[2] + pp[3] + 1e-6f);
++                (group ? kk : qq)[t][k] = u;
++                if (h < 16)
++                    hb[t * 8192 + group * 2048 + h * 128 + local] = u;
++            }
++            g[t] = __expf(gate[t * 32 + h]);
++            b[t] = beta[t * 32 + h];
++            v[t] = vv[t][c];
++        }
++        __syncthreads();
++    } else {
++#pragma unroll
++        for (int t = 0; t < T; t++) {
++            if (w == t % W) {
++                auto a = hb + t * 8192 + h % 16 * 128 + 4 * l;
++                ((float4*)kk[t])[l + r] = *(const float4*)(a + 2048);
++                ((float4*)qq[t])[l + r] = *(const float4*)a;
++            }
++            g[t] = __expf(gate[t * 32 + h]);
++            b[t] = beta[t * 32 + h];
++            v[t] = hb[t * 8192 + 4096 + h * 128 + c];
++        }
++        if constexpr (W == 1)
++            __syncwarp();
++        else
++            __syncthreads();
++    }
++    auto sum = [&](float x) {
++        return __shfl_sync(~0u, x, l % 8) + __shfl_sync(~0u, x, l % 8 + 8) + __shfl_sync(~0u, x, l % 8 + 16) +
++               __shfl_sync(~0u, x, l % 8 + 24);
++    };
++#pragma unroll
++    for (int t = 0; t < T; t++) {
++        float k = 0, o = 0;
++#pragma unroll
++        for (int j = 0; j < 32; j++)
++            k = fmaf(s[j], kk[t][R * r + j], k);
++        float d = (v[t] - g[t] * sum(k)) * b[t];
++#pragma unroll
++        for (int j = 0; j < 32; j++) {
++            s[j] = fmaf(s[j], g[t], kk[t][R * r + j] * d);
++            o = fmaf(s[j], qq[t][R * r + j], o);
++        }
++        float a = sum(o) * rsqrtf(128.f);
++        if (!r) {
++            if constexpr (NOR)
++                oc[t][c] = a;
++            else
++                y[t * 4096 + h * 128 + c] = a;
++        }
++    }
++    if constexpr (T == 1) {
++#pragma unroll
++        for (int j = 0; j < 32; j++)
++            p[j * 4096] = s[j];
++    }
++    if constexpr (NOR) {
++        __shared__ float sums[T][4];
++        __syncthreads();
++#pragma unroll
++        for (int j = 0; j < T; j += 4) {
++            int t = j + i / 128, col = i % 128, idx = t * 4096 + h * 128 + col;
++            float u = t < T ? oc[t][col] : 0, a = u * u;
++#pragma unroll
++            for (int d = 16; d; d >>= 1)
++                a += __shfl_xor_sync(~0u, a, d);
++            if (!l && t < T)
++                sums[t][col / 32] = a;
++            __syncthreads();
++            if (t < T) {
++                auto m = sums[t];
++                float f = rsqrtf((m[0] + m[1] + m[2] + m[3]) / 128.f + 1e-6f);
++                float q = u * f * gam[col] * (1.f / (1.f + __expf(-z[idx])));
++                y[idx] = q;
++                if (dst)
++                    gdn_q8_1_store(dst, idx, q);
++            }
++        }
++    }
++}
++__global__ void output_norm(float* y, const float* z, const float* gamma, GdnQ81* dst) {
++    const int i = threadIdx.x, ix = blockIdx.x * 128 + i;
++    float u = y[ix], r = u * u;
++#pragma unroll
++    for (int j = 16; j; j >>= 1)
++        r += __shfl_xor_sync(~0u, r, j);
++    __shared__ float w[4];
++    if (!(i % 32))
++        w[i / 32] = r;
++    __syncthreads();
++    float f = rsqrtf((w[0] + w[1] + w[2] + w[3]) / 128.f + 1e-6f);
++    float a = u * f * gamma[i] * (1.f / (1.f + __expf(-z[ix])));
++    y[ix] = a;
++    if (dst)
++        gdn_q8_1_store(dst, ix, a);
++}
++
++} // namespace faststep
++void gdn_fast_step(float* state, float* hb, const float* gate, const float* beta, float* y, const float* z,
++                   const float* gamma, void* out, int n, void* stream, const float* hist, const float* qkv,
++                   const float* wt) {
++    auto dst = static_cast<GdnQ81*>(out);
++    auto st = static_cast<cudaStream_t>(stream);
++    switch (n) {
++    case 1:
++        faststep::advance<1, 16, false><<<32, 512, 0, st>>>(state, hb, gate, beta, y, z, gamma, dst, hist, qkv, wt);
++        break;
++    case 2:
++        faststep::advance<2, 16, true><<<32, 512, 0, st>>>(state, hb, gate, beta, y, z, gamma, dst, hist, qkv, wt);
++        break;
++    case 3:
++        faststep::advance<3, 16, true><<<32, 512, 0, st>>>(state, hb, gate, beta, y, z, gamma, dst, hist, qkv, wt);
++        break;
++    case 4:
++        faststep::advance<4, 16, false><<<32, 512, 0, st>>>(state, hb, gate, beta, y, z, gamma, dst, hist, qkv, wt);
++        break;
++    case 8:
++        faststep::advance<8, 4, false><<<128, 128, 0, st>>>(state, hb, gate, beta, y, z, gamma, dst, hist, qkv, wt);
++        break;
++    }
++    if (n == 8)
++        faststep::output_norm<<<256, 128, 0, st>>>(y, z, gamma, dst);
++    check("gdn_fast_step");
++}
+diff --git a/src/kernels/cuda/gdn_pair_sm86.cuh b/src/kernels/cuda/gdn_pair_sm86.cuh
+new file mode 100644
+index 0000000..1537033
+--- /dev/null
++++ b/src/kernels/cuda/gdn_pair_sm86.cuh
+@@ -0,0 +1,257 @@
++// Included inside strata::kernels for access to the production BF16 gate body.
++namespace gdn_pair_sm86 {
++struct W34 {
++    half d;
++    uint16_t q[16];
++};
++struct X36 {
++    half2 ds;
++    int q[8];
++};
++__device__ int pair16(const uint16_t* a) { return int(unsigned(a[0]) | (unsigned(a[1]) << 16)); }
++
++static_assert(sizeof(W34) == 34 && sizeof(X36) == 36);
++// The first CTAs cover 64 gate rows, one warp per row, with the original FP32 activation.
++template <int T> __device__ __forceinline__ void gates(GdnPairGates arg, int bx) {
++    gdn_ab_body<T, true>(bx, arg.xm, arg.wa, arg.wb, arg.dt, arg.sa, arg.gate, arg.beta, 2048, 32, T, 1);
++}
++template <int T, int R, bool Tail = false>
++__global__ void pair_dp(const W34* w, const W34* w2, const X36* x, float* y, float* z, GdnPairGates arg) {
++#if __CUDA_ARCH__ >= 800
++    if (!Tail && blockIdx.x < 16) {
++        gates<T>(arg, blockIdx.x * 2);
++        return;
++    }
++    int row = (blockIdx.x - (Tail ? 0 : 16)) * R, n = Tail ? 2048 : 8192;
++    if (row >= 8192) {
++        row -= 8192;
++        n = 4096;
++        y = z;
++        w = w2;
++    }
++    int i = threadIdx.x, l = i % 32, h = i / 32, u = i % 4 * 2;
++    float sum[R][T] = {};
++#pragma unroll
++    for (int j = 0; j < (Tail ? 4 : 2); j++) {
++        int k = i / 4 + j * 32;
++#pragma unroll
++        for (int r = 0; r < R; r++) {
++            auto& a = w[(row + r) * (Tail ? 128 : 64) + k];
++            int p, q;
++            if constexpr (T == 3 && !Tail) {
++                // Even blocks begin with an aligned scale, odd blocks with aligned quants.
++                auto bytes = reinterpret_cast<const unsigned char*>(w) + ((row + r) * 64 + k) * 34 + 4 * u;
++                auto v = reinterpret_cast<const unsigned*>(bytes + 2 * (k & 1));
++                unsigned x0 = v[0], x1 = v[1], x2 = (k & 1) ? 0 : v[2];
++                p = (k & 1) ? x0 : __byte_perm(x0, x1, 0x5432);
++                q = (k & 1) ? x1 : __byte_perm(x1, x2, 0x5432);
++            } else {
++                p = pair16(a.q + 2 * u);
++                q = pair16(a.q + 2 * u + 2);
++            }
++#pragma unroll
++            for (int t = 0; t < T; t++) {
++                auto& b = x[(Tail ? 128 : 64) * t + k];
++                int s = __dp4a(q, b.q[u + 1], __dp4a(p, b.q[u], 0));
++                sum[r][t] += __half2float(a.d) * __low2float(b.ds) * float(s);
++            }
++        }
++    }
++    __shared__ float red[R * T][4][32];
++#pragma unroll
++    for (int j = 0; j < R * T; j++)
++        red[j][h][l] = sum[j / T][j % T];
++    __syncthreads();
++#pragma unroll
++    for (int j = h; j < R * T; j += 4) {
++        float s = red[j][0][l] + red[j][1][l] + red[j][2][l] + red[j][3][l];
++#pragma unroll
++        for (int d = 16; d; d /= 2)
++            s += __shfl_xor_sync(~0u, s, d);
++        if (!l)
++            y[j % T * n + row + j / T] = s;
++    }
++#endif
++}
++// Each warp accumulates one of eight K stripes. One stage holds 16 x 256 weights.
++// T=8 stages the complete activation once. T=4 streams it alongside the weights.
++// Lead uses one extra slot so the next transfer can start before this tile's MMA.
++template <int T, int P, bool AB, int K, bool Lead>
++__global__ void pair_tc(const W34* w, const W34* w2, const X36* x, float* y, float* z, GdnPairGates arg) {
++#if __CUDA_ARCH__ >= 800
++    static_assert(P >= 2 && P <= 4 && (T == 3 || T == 4 || T == 8));
++    if constexpr (AB) {
++        if (blockIdx.x < 8) {
++            gates<T>(arg, blockIdx.x * 4);
++            return;
++        }
++    }
++    int row = (blockIdx.x - (AB ? 8 : 0)) * 16, n = K == 8 ? (AB ? 8192 : 4096) : 2048;
++    if (row >= 8192) {
++        row -= 8192;
++        n = 4096;
++        y = z;
++        w = w2;
++    }
++    __shared__ __align__(16) unsigned char sm[P][4352];
++    __shared__ __align__(16) unsigned char sx[T == 8 && AB ? 1 : P][T == 8 && AB ? T * 2320 : T * 304];
++    int i = threadIdx.x, h = i / 32, g = i % 32 / 4, u = i % 4;
++    auto src = (const uint4*)(w + row * K * 8);
++    auto copy = [](void* dst, const void* s) {
++        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(dst)), "l"(s)
++                     : "memory");
++    };
++    // The activation is shared by all row tiles. Keep those transfers in L1.
++    auto copy_x = [](void* dst, const void* s) {
++        asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(dst)), "l"(s)
++                     : "memory");
++    };
++    auto stage = [&](int j) {
++        int a = i / 16, b = i % 16;
++        copy(sm[j % P] + a * 272 + b * 16, src + a * K * 17 + j * 17 + b);
++        if (i < 16)
++            copy(sm[j % P] + i * 272 + 256, src + i * K * 17 + j * 17 + 16);
++        if constexpr (!(T == 8 && AB))
++            if (i >= 32 && i < 32 + T * 18)
++                copy_x(sx[j % P] + ((i - 32) + (i - 32) / 18) * 16,
++                       ((const uint4*)x) + ((i - 32) / 18 * K + j) * 18 + (i - 32) % 18);
++        asm volatile("cp.async.commit_group;" ::: "memory");
++    };
++    // Keep eight input rows resident for the front projection. Pad by one uint4 per token.
++    if constexpr (T == 8 && AB) {
++#pragma unroll
++        for (int j = i; j < T * K * 18; j += 256)
++            copy_x(sx[0] + (j + j / (K * 18)) * 16, ((const uint4*)x) + j);
++        asm volatile("cp.async.commit_group;" ::: "memory");
++    }
++    constexpr int D = P - Lead;
++#pragma unroll
++    for (int j = 0; j < D; j++)
++        stage(j);
++    float s[4] = {};
++#pragma unroll
++    for (int j = 0; j < K; j++) {
++        if (j <= K - D)
++            asm volatile("cp.async.wait_group %0;" ::"n"(D - 1) : "memory");
++        else if (j == K - 3)
++            asm volatile("cp.async.wait_group 2;" ::: "memory");
++        else if (j == K - 2)
++            asm volatile("cp.async.wait_group 1;" ::: "memory");
++        else
++            asm volatile("cp.async.wait_group 0;" ::: "memory");
++        __syncthreads();
++        if (Lead && j + D < K)
++            stage(j + D);
++        int k = h;
++
++        auto &a = ((W34*)sm[j % P])[g * 8 + h], &b = ((W34*)sm[j % P])[(g + 8) * 8 + h];
++        auto xx = [&](int t) -> const X36& {
++            if constexpr (T == 8 && AB)
++                return ((const X36*)(sx[0] + t * 2320))[j * 8 + k];
++            else
++                return ((const X36*)(sx[j % P] + t * 304))[k];
++        };
++        auto& v = xx(g % T);
++        int d0, d1, d2, d3;
++        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{0,0,0,0};"
++            : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
++            : "r"(pair16(a.q + 2 * u)), "r"(pair16(b.q + 2 * u)), "r"(pair16(a.q + 2 * u + 8)),
++              "r"(pair16(b.q + 2 * u + 8)), "r"(v.q[u]), "r"(v.q[u + 4]));
++        float f0 = __low2float(xx(2 * u % T).ds), f1 = __low2float(xx((2 * u + 1) % T).ds);
++        s[0] = fmaf(float(a.d) * f0, float(d0), s[0]);
++        s[1] = fmaf(float(a.d) * f1, float(d1), s[1]);
++        s[2] = fmaf(float(b.d) * f0, float(d2), s[2]);
++        s[3] = fmaf(float(b.d) * f1, float(d3), s[3]);
++        if (!Lead && j + P < K) {
++            __syncthreads();
++            stage(j + P);
++        }
++    }
++    __syncthreads();
++    float* r = (float*)sm;
++#pragma unroll
++    for (int j = 0; j < 4; j++)
++        r[h * 128 + (2 * u + j % 2) * 16 + g + j / 2 * 8] = s[j];
++    __syncthreads();
++    if (i < T * 16) {
++        float v = 0;
++#pragma unroll
++        for (int j = 0; j < 8; j++)
++            v += r[i + 128 * j];
++        y[i / 16 * n + row + i % 16] = v;
++    }
++#endif
++}
++
++} // namespace gdn_pair_sm86
++
++bool gdn_pair_supported() {
++    int dev, major, minor;
++    cudaFuncAttributes attr{};
++    if (cudaGetDevice(&dev) != cudaSuccess ||
++        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
++        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || major != 8 ||
++        minor != 6)
++        return false;
++    if (cudaFuncGetAttributes(&attr, gdn_pair_sm86::pair_tc<4, 4, true, 8, true>) != cudaSuccess) {
++        (void)cudaGetLastError();
++        return false;
++    }
++    return attr.binaryVersion >= 80 && attr.ptxVersion >= 80;
++}
++void gdn_pair_proj(const void* wqkv, const void* wg, const void* xq, float* qkv, float* z, int n, GdnPairGates ab,
++                   void* stream) {
++    using namespace gdn_pair_sm86;
++    auto st = static_cast<cudaStream_t>(stream);
++    auto w = static_cast<const W34*>(wqkv), w2 = static_cast<const W34*>(wg);
++    auto x = static_cast<const X36*>(xq);
++    switch (n) {
++    case 1:
++        pair_dp<1, 2><<<6160, 128, 0, st>>>(w, w2, x, qkv, z, ab);
++        break;
++    case 2:
++        pair_dp<2, 2><<<6160, 128, 0, st>>>(w, w2, x, qkv, z, ab);
++        break;
++    case 3:
++        pair_dp<3, 2><<<6160, 128, 0, st>>>(w, w2, x, qkv, z, ab);
++        break;
++    case 4:
++        pair_tc<4, 4, true, 8, true><<<520, 256, 0, st>>>(w, w2, x, qkv, z, ab);
++        break;
++    case 8:
++        pair_tc<8, 2, true, 8, false><<<776, 256, 0, st>>>(w, w2, x, qkv, z, ab);
++        break;
++    }
++    check("gdn_pair_proj");
++}
++void gdn_pair_z4(const void* w, const void* xq, float* z, void* stream) {
++    using namespace gdn_pair_sm86;
++    pair_tc<4, 4, false, 8, true><<<256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
++        static_cast<const W34*>(w), nullptr, static_cast<const X36*>(xq), z, nullptr, {});
++    check("gdn_pair_z4");
++}
++
++void gdn_pair_out(const void* weight, const void* xq, float* y, int n, void* stream) {
++    using namespace gdn_pair_sm86;
++    auto st = static_cast<cudaStream_t>(stream);
++    auto w = static_cast<const W34*>(weight);
++    auto x = static_cast<const X36*>(xq);
++    switch (n) {
++    case 1:
++        pair_dp<1, 1, true><<<2048, 128, 0, st>>>(w, nullptr, x, y, nullptr, {});
++        break;
++    case 2:
++        pair_dp<2, 1, true><<<2048, 128, 0, st>>>(w, nullptr, x, y, nullptr, {});
++        break;
++    case 3:
++        pair_tc<3, 3, false, 16, true><<<128, 256, 0, st>>>(w, nullptr, x, y, nullptr, {});
++        break;
++    case 4:
++        pair_tc<4, 3, false, 16, true><<<128, 256, 0, st>>>(w, nullptr, x, y, nullptr, {});
++        break;
++    case 8:
++        pair_tc<8, 4, false, 16, true><<<128, 256, 0, st>>>(w, nullptr, x, y, nullptr, {});
++        break;
++    }
++    check("gdn_pair_out");
++}
+diff --git a/src/kernels/cuda/verify_kernels.cu b/src/kernels/cuda/verify_kernels.cu
+index 2ccdc9b..65f4c03 100644
+--- a/src/kernels/cuda/verify_kernels.cu
++++ b/src/kernels/cuda/verify_kernels.cu
+@@ -3897,4 +3897,9 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
+ }
+ #endif
+ 
++#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
++#include "gdn_pair_sm86.cuh"
++#include "gdn_fast_step_sm86.cuh"
++#endif
++
+ }  // namespace strata::kernels

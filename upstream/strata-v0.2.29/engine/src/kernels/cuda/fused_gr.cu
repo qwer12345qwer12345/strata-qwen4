@@ -4704,6 +4704,28 @@ static int hc_sm86_opt_mode() {
     return env;
 }
 
+// STRATA_HC_SM86_FOLD: T=3 and T=4 may take the folded path T<=2 already takes.  gr_up with
+// FROM_MID=false recomputes gr_mid's rs / lo_q / lo_d / inject_out from the same ssg and part with
+// the same formulas in the same order, so dropping the mid launch is bit-identical, and gr_down
+// above writes only the first ssg segment plus part -- exactly what that path reads.
+static int hc_sm86_fold_mode() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_HC_SM86_FOLD");
+        return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 0;
+    }();
+    return env;
+}
+
+// One-shot activation proof for the folded dispatch: the mid=0/1 log inside launch_gr_up_sm86_32 only
+// fires with STRATA_HC_SM86_OPT=1, and the folded q4_fast path logs nothing at all.
+static void hc_sm86_fold_announce() {
+    static const bool once = [] {
+        std::fprintf(stderr, "strata hc: STRATA_HC_SM86_FOLD=1 active (T<=4 mid folded)\n");
+        return true;
+    }();
+    (void) once;
+}
+
 template <int T, bool FROM_MID>
 __global__ void __launch_bounds__(1024, 1)
 gr_up_q8_tc_q4_sm86_32_kernel(GrMulti m, const float* __restrict__ part, const float* __restrict__ ssg) {
@@ -5058,6 +5080,10 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             }
             if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
             if constexpr (T <= 2) {
+                if (use_sm86_up) launch_gr_up_sm86_32<T, false>(m, part, ssg, st);
+                else launch_gr_up_q4_fast<T, false>(m, part, ssg, st, use_cl);
+            } else if (T <= 4 && hc_sm86_fold_mode() != 0) {
+                hc_sm86_fold_announce();
                 if (use_sm86_up) launch_gr_up_sm86_32<T, false>(m, part, ssg, st);
                 else launch_gr_up_q4_fast<T, false>(m, part, ssg, st, use_cl);
             } else {

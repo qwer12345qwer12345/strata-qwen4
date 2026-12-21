@@ -3529,7 +3529,10 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
-    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    static const bool old = [] {
+        const char* v=std::getenv("STRATA_TOPK_OLD");
+        return v && std::atoi(v)!=0;
+    }();
     if (nq <= 0) return;
 #if !defined(__HIPCC__)
     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
@@ -3672,6 +3675,588 @@ static int topk_multi_mode() {
     return 2;
 }
 
+__device__ __forceinline__ int fast_scan(int x) {
+    for (int o=1;o<32;o*=2) {
+        int v=__shfl_up_sync(~0u,x,o);
+        if ((threadIdx.x&31)>=o) x+=v;
+    }
+    return x;
+}
+
+// Return the bucket containing the requested cell, and the exact weight above it.
+__device__ __forceinline__ void choose_bin(int v, int need, int* sums, int* result) {
+    int t=threadIdx.x, w=t>>5, l=t&31;
+    int sum=__reduce_add_sync(~0u,v);
+    if (!l) sums[w]=sum;
+    __syncthreads();
+    int before=__reduce_add_sync(~0u,l<w?sums[l]:0);
+    if (before<need && before+sum>=need) {
+        int end=before+fast_scan(v);
+        if (end>=need && end-v<need) {
+            result[0]=511-t;
+            result[1]=end-v;
+            result[2]=v;
+        }
+    }
+    __syncthreads();
+}
+
+// The streaming page map is read-only until resolve. Cache either a
+// resident slot or a complemented missing page in the existing row scratch.
+__device__ __forceinline__ int page_code(const int* table,int b) {
+    int sl=table[b];
+    return sl>=0?sl:~b;
+}
+__device__ __forceinline__ void cache_pages(const int* table,const int* ids,int width,int* row) {
+    __shared__ int sums[32],pages[514];
+    int t=threadIdx.x,l=t&31,w=t>>5;
+    int first=w*96+l;
+    unsigned masks[3];
+    int count=0;
+#pragma unroll
+    for(int u=0;u<3;++u) {
+        int i=first+32*u;
+        masks[u]=__ballot_sync(~0u,i<width && (!i || ids[i]/4!=ids[i-1]/4));
+        count+=__popc(masks[u]);
+    }
+    if(!l) sums[w]=count;
+    __syncthreads();
+    int n=__reduce_add_sync(~0u,sums[l]);
+    int pos=__reduce_add_sync(~0u,l<w?sums[l]:0);
+#pragma unroll
+    for(int u=0;u<3;++u) {
+        if(masks[u]&(1u<<l)) pages[pos+__popc(masks[u]&((1u<<l)-1))]=ids[first+32*u]/4;
+        pos+=__popc(masks[u]);
+    }
+    __syncthreads();
+    if(!t) row[514]=n;
+    if(t<514) row[t]=t<n?page_code(table,pages[t]):INT_MIN;
+}
+
+// One sample per group (its maximum). All stripes see the same sample.
+// The pivot is only a work estimate. Counts certify that it brackets the
+// answer before any compacted data are consumed.
+constexpr int NS=8, NT=512, NC=576;
+static_assert(NS*(2*NC+8)<=MT_Q_INTS);
+__device__ __forceinline__ uint2* candidates(int* row,int stripe) {
+    return reinterpret_cast<uint2*>(row+64)+stripe*NC;
+}
+// More than 2304 survivors: only this stripe needs refinement. Even
+// with a one-cell tail, 514 blocks suffice. Retain the first equal keys
+// in block order. This branch never revisits any other stripe.
+__device__ __forceinline__ void prune_stripe(const float* sc,int first,int last,
+                                              uint16_t* out,int* counts) {
+    __shared__ int bins[256],rank[3];
+    int t=threadIdx.x,w=t>>5,l=t&31;
+    unsigned pref=0,mask=0;
+    int need=514;
+    for(int shift=24;shift>=0;shift-=8) {
+        if(t<256)bins[t]=0;
+        __syncthreads();
+        for(int i=first+t;i<last;i+=NT) {
+            unsigned k=order_key(sc[i]);
+            if((k&mask)==pref)atomicAdd(bins+((k>>shift)&255),1);
+        }
+        __syncthreads();
+        choose_bin(t<256?bins[255-t]:0,need,counts,rank);
+        pref|=unsigned(rank[0]-256)<<shift;
+        mask|=255u<<shift;
+        need-=rank[1];
+        __syncthreads();
+    }
+    int rows=(last-first+NT-1)/NT;
+    int start=first+w*rows*32+l,ng=0,ne=0;
+    for(int u=0;u<rows;u++) {
+        int i=start+32*u;
+        unsigned k=i<last?order_key(sc[i]):0;
+        ng+=k>pref;
+        ne+=i<last && k==pref;
+    }
+    int pack=__reduce_add_sync(~0u,ng+(ne<<16));
+    if(!l)counts[w]=pack;
+    __syncthreads();
+    int before=__reduce_add_sync(~0u,l<w?counts[l]:0);
+    ng=before&65535;ne=before>>16;
+    for(int u=0;u<rows;u++){
+        int i=start+32*u;
+        unsigned k=i<last?order_key(sc[i]):0;
+        unsigned gt=__ballot_sync(~0u,k>pref),eq=__ballot_sync(~0u,i<last && k==pref);
+        int e=ne+__popc(eq&((1u<<l)-1));
+        if(i<last && (k>pref || (k==pref && e<need)))
+            out[ng+__popc(gt&((1u<<l)-1))+min(e,need)]=uint16_t(i-first);
+        ng+=__popc(gt);ne+=__popc(eq);
+    }
+}
+__global__ void __launch_bounds__(NT,1) topk_filter(const float* scores,const int* steps,int stride,int* tmp) {
+    int q=blockIdx.y,x=blockIdx.x,t=threadIdx.x,l=t&31,w=t>>5;
+    steps+=q*kStepCount;
+    int nk=steps[kStepNKv],nb=steps[kStepNBid],n=nb+(nk>4*nb);
+    if(nk<=steps[kStepWidth]) return;
+    const float* sc=scores+q*stride;
+    int* row=tmp+q*MT_Q_INTS;
+    __shared__ unsigned sample[32],pivot;
+    __shared__ int counts[16];
+    int first=(n*x)/NS,last=(n*(x+1))/NS;
+    int rows=(last-first+NT-1)/NT;
+    int start=first+w*32*rows+l;
+    unsigned early[4];
+#pragma unroll
+    for(int u=0;u<4;u++) {
+        int i=start+32*u;
+        early[u]=u<rows && i<last?order_key(sc[i]):0;
+    }
+    // Adapt the sample size to the row, not to a floating point range.
+    // Subwarp maxima are stratified over the entire score array.
+    int lg=n<=6144?2:n<=12288?3:n<=24576?4:n<=49152?5:6;
+    int group=1<<lg,sub=min(16,group),g=t>>min(4,lg),rank;
+    if(g<32) {
+        int j=(g==31?n-group:(n*g)>>5)+(l&(sub-1));
+        unsigned m=order_key(sc[j]);
+        if(group>=32) m=max(m,order_key(sc[j+16]));
+        if(group==64) m=max(m,max(order_key(sc[j+32]),order_key(sc[j+48])));
+        unsigned mask=((1u<<sub)-1)<<(l&-sub);
+        m=__reduce_max_sync(mask,m);
+        if(!(l&(sub-1))) sample[g]=m;
+    }
+    __syncthreads();
+    // Approximate the desired quantile among group maxima.
+    float p=fmaxf(0.f,1.f-(group==64?1060.f:1180.f)/n);
+    rank=min(31,int(32.f*__powf(p,float(group))));
+    unsigned v=sample[l];
+    unsigned mx=__reduce_max_sync(~0u,v);
+
+#pragma unroll
+    for(int a=0;a<32;a+=16) {
+        unsigned z=sample[w+a];
+        int less=__popc(__ballot_sync(~0u,v<z || (v==z && l<w+a)));
+        if(!l && less==rank) pivot=z;
+    }
+    __syncthreads();
+    unsigned bound=pivot;
+    unsigned upper=__reduce_min_sync(~0u,v>bound?v:~0u);
+    if(!t) {
+        row[16+x]=int(bound);
+        row[32+x]=int(mx);
+        row[48+x]=int(upper);
+    }
+    // A constant stripe can be certified without revisiting the scores.
+    bool constant=mx==bound && __all_sync(~0u,v==bound);
+    int num=0;
+    auto stripe_pass=[&](auto extent) {
+        constexpr int U=decltype(extent)::value;
+        unsigned keys[U];
+#pragma unroll
+        for(int u=0;u<U;++u) {
+            int i=start+32*u;
+            if constexpr(U==4) keys[u]=early[u];
+            else keys[u]=u<rows && i<last?order_key(sc[i]):0;
+        }
+#pragma unroll
+        for(int u=0;u<U;++u){
+            num+=__popc(__ballot_sync(~0u,keys[u]>bound));
+            if(u<rows && start+32*u<last && keys[u]!=bound)constant=false;
+        }
+        if(!l) counts[w]=num;
+        int uniform=__syncthreads_and(constant);
+        int c=l<16?counts[l]:0;
+        int pos=__reduce_add_sync(~0u,l<w?c:0);
+        int total=__reduce_add_sync(~0u,c);
+        auto out=candidates(row,x);
+        if(U>4 && total>4*NC) {
+            if(!t) row[x]=514;
+            prune_stripe(sc,first,last,reinterpret_cast<uint16_t*>(out),counts);
+            return;
+        }
+        if(!t) row[x]=uniform?-1:total;
+        auto emit=[&](unsigned k,unsigned mask,int i) {
+            if(mask&(1u<<l)) {
+                int j=pos+__popc(mask&((1u<<l)-1));
+                if(total<=512) out[j]=make_uint2(k,i);
+                else reinterpret_cast<uint16_t*>(out)[j]=uint16_t(i-first);
+            }
+            pos+=__popc(mask);
+        };
+#pragma unroll
+        for(int u=0;u<U;u++) emit(keys[u],__ballot_sync(~0u,keys[u]>bound),start+32*u);
+    };
+    if(rows<=4) stripe_pass(std::integral_constant<int,4>{});
+    else if(rows<=8) stripe_pass(std::integral_constant<int,8>{});
+    else stripe_pass(std::integral_constant<int,26>{});
+}
+struct CompactSpace {
+    int h[1024],sums[32],r[3],cutoff,trim,selected[514],truncpos,count;
+    unsigned cand[256],threshold;
+};
+__device__ __forceinline__ CompactSpace& compact_space(){
+    __shared__ CompactSpace pool;
+    return pool;
+}
+// Exact weighted selection in a dynamically scaled bucket, with the
+// block index as the low-priority digit for deterministic ties.
+template<int U>
+__device__ __forceinline__ bool compact_select(int* row,int* ids,int nb,int tail,int width,const int* table,
+                                               const float* sc, int stripe, int first) {
+    int t=threadIdx.x,l=t&31,w=t>>5;
+    auto& [h,sums,r,cutoff,trim,selected,truncpos,count,cand,threshold]=compact_space();
+    int num=max(row[stripe],0);
+    uint2 kv[U];
+    const uint2* in=candidates(row,stripe);
+    unsigned low,high;
+    if constexpr(U==2) {
+        low=row[16];high=row[32];
+        unsigned next=row[48];
+        if(next<high && next-low>(high-next)*2u)low=next;
+#pragma unroll
+        for(int u=0;u<U;u++)kv[u]=in[first+32*u];
+    } else {
+        int start=((nb+(tail>0))*stripe)/NS;
+        if(num>512) {
+#pragma unroll
+            for(int u=0;u<U;u++) {
+                int j=first+32*u;
+                int i=j<num?start+reinterpret_cast<const uint16_t*>(in)[j]:0;
+                kv[u]=make_uint2(order_key(sc[i]),i);
+            }
+        } else {
+#pragma unroll
+            for(int u=0;u<U;u++) {
+                int j=first+32*u;
+                kv[u]=j<num?in[j]:make_uint2(0,0);
+            }
+        }
+        unsigned mn=~0u,mx=0;
+#pragma unroll
+        for(int u=0;u<U;u++) {
+            if(first+u*32<num){mn=min(mn,kv[u].x);mx=max(mx,kv[u].x);}
+        }
+        mn=__reduce_min_sync(~0u,mn);mx=__reduce_max_sync(~0u,mx);
+        if(!l){cand[w]=mn;cand[32+w]=mx;}
+        low=high=0;
+    }
+    h[t]=0;
+    if(!t)count=0;
+    __syncthreads();
+    if constexpr(U!=2) {
+        low=__reduce_min_sync(~0u,cand[l]);
+        high=__reduce_max_sync(~0u,cand[32+l]);
+    }
+    int shift=max(0,22-__clz(high-low));
+#pragma unroll
+    for(int u=0;u<U;u++) {
+        int bin=min(1023u,(max(kv[u].x,low)-low)>>shift);
+        if(first+32*u<num) atomicAdd(h+bin,kv[u].y==nb?tail:4);
+    }
+    __syncthreads();
+    choose_bin(h[1023-t],width,sums,r);
+    int bin=r[0]+512,above=r[1];
+    if(r[2]>512 || (shift==0 && bin>0 && bin<1023)) {
+        // Dense boundary: verify the actual bits and locate the unique
+        // tie cutoff by ordinal. Only the last page can have weight < 4.
+        unsigned mn=~0u,mx=0,eq[U];
+        int numeq=0;
+#pragma unroll
+        for(int u=0;u<U;++u) {
+            unsigned k=kv[u].x;
+            bool in=first+32*u<num && int(min(1023u,(max(k,low)-low)>>shift))==bin;
+            if(in){mn=min(mn,k);mx=max(mx,k);}
+            eq[u]=__ballot_sync(~0u,in);
+            numeq+=__popc(eq[u]);
+        }
+        mn=__reduce_min_sync(~0u,mn);mx=__reduce_max_sync(~0u,mx);
+        if(!l){cand[w]=mn;cand[32+w]=mx;sums[w]=numeq;}
+        __syncthreads();
+        unsigned x=__reduce_min_sync(~0u,cand[l]);
+        if(x!=__reduce_max_sync(~0u,cand[32+l])) return false;
+        int ordinal=(width-above-1)/4;
+        int pos=__reduce_add_sync(~0u,l<w?sums[l]:0);
+#pragma unroll
+        for(int u=0;u<U;++u){
+            if((eq[u]&(1u<<l)) && pos+__popc(eq[u]&((1u<<l)-1))==ordinal){
+                threshold=x;cutoff=kv[u].y;trim=3-((width-above-1)&3);
+            }
+            pos+=__popc(eq[u]);
+        }
+        __syncthreads();
+    } else {
+#pragma unroll
+        for(int u=0;u<U;u++) {
+            if(first+32*u<num && int(min(1023u,(max(kv[u].x,low)-low)>>shift))==bin) {
+                int a=atomicAdd(&count,1);
+                cand[a]=kv[u].x;
+                cand[128+a]=kv[u].y;
+            }
+        }
+        __syncthreads();
+        int nc=count;
+        for(int a=w;a<nc;a+=32) {
+            unsigned x=cand[a];
+            int b=cand[128+a],gt=0;
+            for(int j=l;j<nc;j+=32) {
+                unsigned y=cand[j];
+                int i=cand[128+j];
+                gt+=y>x || (x==y && i<b)?(i==nb?tail:4):0;
+            }
+            int rem=width-above-__reduce_add_sync(~0u,gt);
+            if(!l && rem>0 && rem<=(b==nb?tail:4)) {
+                threshold=x;
+                cutoff=b;
+                trim=4-rem;
+            }
+        }
+        __syncthreads();
+    }
+    unsigned thr=threshold;
+    int end=cutoff;
+    unsigned masks[U];
+    int total=0;
+#pragma unroll
+    for(int u=0;u<U;++u) {
+        unsigned k=kv[u].x;
+        masks[u]=__ballot_sync(~0u,first+32*u<num && (k>thr || (k==thr && kv[u].y<=end)));
+        total+=__popc(masks[u]);
+    }
+    if(!l) sums[w]=total;
+    __syncthreads();
+    int pos=__reduce_add_sync(~0u,l<w?sums[l]:0);
+#pragma unroll
+    for(int u=0;u<U;++u) {
+        unsigned mask=masks[u];
+        if(mask&(1u<<l)) {
+            int j=pos+__popc(mask&((1u<<l)-1));
+            selected[j]=kv[u].y;
+            if(kv[u].y==end) truncpos=j;
+        }
+        pos+=__popc(mask);
+    }
+    __syncthreads();
+    int nsel=(width+trim+3)/4;
+    int code=table && t<nsel?page_code(table,selected[t]):INT_MIN;
+    for(int i=t;i<width;i+=1024) {
+        int k=i+(i>=4*truncpos+4-trim?trim:0);
+        ids[i]=4*selected[k>>2]+(k&3);
+    }
+    if(table && t<514) row[t]=code;
+    if(table && !t) row[514]=nsel;
+    return true;
+}
+
+// Too few strictly higher blocks on a plateau. When the prefix
+// certifies enough equal keys, only it and the compacted winners
+// need to be read. A partial final block is always last in ID order.
+__device__ __forceinline__ bool fill_plateau(const float* sc,int* ids,int* row,
+                                              int nb,int tail,int width,int total) {
+    int t=threadIdx.x,l=t&31,w=t>>5;
+    int n=nb+(tail>0);
+    unsigned pivot=row[16];
+    int left=width-4*total;
+    if(tail && order_key(sc[nb])>pivot)left+=4-tail;
+    auto& buf=compact_space();
+    unsigned eq=__ballot_sync(~0u,t<n && order_key(sc[t])==pivot);
+    if(!l)buf.sums[w]=__popc(eq);
+    __syncthreads();
+    int e=buf.sums[l];
+    int missing=tail && nb<1024 && order_key(sc[nb])==pivot?4-tail:0;
+    if(__reduce_add_sync(~0u,e)*4-missing<left)return false;
+    int before=__reduce_add_sync(~0u,l<w?e:0)+__popc(eq&((1u<<l)-1));
+    if((eq&(1u<<l)) && before==(left-1)/4)buf.cutoff=t;
+    __syncthreads();
+    int end=buf.cutoff;
+    // Rank the equal keys against the compacted winners by merging
+    // the prefix and the suffix at the cutoff.
+    int count=l<NS?max(0,row[l]):0;
+    int off=fast_scan(count);
+    // Each thread finds its own stripe via the eight header counts.
+    int stripe=0;
+#pragma unroll
+    for(int j=0;j<NS;++j) stripe+=t>=__shfl_sync(~0u,off,j);
+    int base=__shfl_sync(~0u,off,max(0,stripe-1));
+    int b=n;
+    if(t<total) {
+        int j=t-(stripe?base:0);
+        auto in=candidates(row,stripe);
+        b=row[stripe]>512?n*stripe/NS+int(reinterpret_cast<uint16_t*>(in)[j]):int(in[j].y);
+    }
+    __syncthreads();
+    unsigned take=__ballot_sync(~0u,t<=end && order_key(sc[t])>=pivot);
+    if(!l)buf.sums[w]=__popc(take);
+    __syncthreads();
+    int pos=__reduce_add_sync(~0u,l<w?buf.sums[l]:0)+__popc(take&((1u<<l)-1));
+    if(take&(1u<<l)) {
+        int m=t==end?left-4*before:4;
+        for(int j=0;j<m && 4*pos+j<width;j++)ids[4*pos+j]=4*t+j;
+    }
+    if(b<n && b>end) {
+        int start=4*t+left;
+        for(int j=0;j<4 && start+j<width;j++)ids[start+j]=4*b+j;
+    }
+    return true;
+}
+
+// Dense mixed bins and multi-stripe overloads use only the compact
+// IDs. The original domain is needed only for an underfilled sample.
+__device__ __forceinline__ void radix_select(const float* scores,int* ids,int nb,int tail,int width,int* row) {
+    __shared__ int h[1024],sums[32],r[3];
+    __shared__ unsigned lo[32],hi[32];
+    int t=threadIdx.x,w=t>>5,l=t&31,n=nb+(tail>0);
+    int stripe=w/4,base=n*stripe/NS;
+    int size=row?max(0,row[stripe]):n;
+    int step=row?128:1024,tid=t&(step-1);
+    int rows=(size+step-1)/step;
+    auto index=[&](int j){
+        if(j>=size)return n;
+        if(!row)return j;
+        auto in=candidates(row,stripe);
+        return size>512?base+int(reinterpret_cast<const uint16_t*>(in)[j]):int(in[j].y);
+    };
+    unsigned pref=0,mask=0;
+    int above=0;
+    for(;;) {
+        unsigned mn=~0u,mx=0;
+#pragma unroll 4
+        for(int j=tid;j<size;j+=step) {
+            int i=index(j);
+            unsigned k=order_key(scores[i]);
+            if((k&mask)==pref){mn=min(mn,k);mx=max(mx,k);}
+        }
+        mn=__reduce_min_sync(~0u,mn);mx=__reduce_max_sync(~0u,mx);
+        if(!l){lo[w]=mn;hi[w]=mx;}
+        h[t]=0;
+        __syncthreads();
+        mn=__reduce_min_sync(~0u,lo[l]);mx=__reduce_max_sync(~0u,hi[l]);
+        __syncthreads();
+        if(mn==mx){pref=mn;break;}
+        int shift=max(0,22-__clz(mn^mx));
+#pragma unroll 4
+        for(int j=tid;j<size;j+=step) {
+            int i=index(j);
+            unsigned k=order_key(scores[i]);
+            if((k&mask)==pref) atomicAdd(h+((k>>shift)&1023),i==nb?tail:4);
+        }
+        __syncthreads();
+        choose_bin(h[1023-t],width-above,sums,r);
+        pref=(mn&~(1023u<<shift)&(~0u<<shift))|(unsigned(r[0]+512)<<shift);
+        mask=~0u<<shift;
+        above+=r[1];
+        __syncthreads();
+        if(!shift) break;
+    }
+    unsigned thr=pref;
+    int eq=width-above;
+
+    int gt=0,same=0;
+#pragma unroll 2
+        for (int u=0;u<rows;++u) {
+            int i=index(((tid>>5)*rows+u)*32+l);
+            unsigned k=i<n?order_key(scores[i]):0u;
+            gt+=k>thr;
+            same+=i<n && k==thr;
+        }
+    int g=__reduce_add_sync(~0u,gt), e=__reduce_add_sync(~0u,same);
+    if (!l) sums[w]=g+(min(e,1023)<<16);
+    __syncthreads();
+    int a=l<w?sums[l]:0;
+    int off=__reduce_add_sync(~0u,a);
+    int ng=4*(off&65535), ne=4*(off>>16);
+    auto emit = [&](unsigned k,int i) {
+        unsigned gm=__ballot_sync(~0u,k>thr), em=__ballot_sync(~0u,i<n && k==thr);
+        unsigned before=(1u<<l)-1;
+        int pe=ne+4*__popc(em&before);
+        int pos=ng+4*__popc(gm&before)+min(pe,eq);
+        int take=k>thr?4:k==thr?min(4,eq-pe):0;
+        if (i<n && take>0) {
+#pragma unroll
+            for (int j=0;j<4;++j) if (j<take && pos+j<width) ids[pos+j]=4*i+j;
+        }
+        ng+=4*__popc(gm);
+        ne+=4*__popc(em);
+    };
+        for (int u=0;u<rows;++u) {
+            int i=index(((tid>>5)*rows+u)*32+l);
+            emit(i<n?order_key(scores[i]):0u,i);
+        }
+}
+__global__ void __launch_bounds__(1024) topk_finish(const float* scores,const int* steps,int stride,
+                                                     int* ids,int* tmp,const int* table) {
+    int q=blockIdx.y,t=threadIdx.x,l=t&31;
+    const int* st=steps+q*kStepCount;
+    int nk=st[kStepNKv],nb=st[kStepNBid],width=st[kStepWidth];
+    int* row=tmp+q*MT_Q_INTS;
+    int* out=ids+q*2051;
+    int c=nk>width && l<NS?row[l]:0;
+    if(nk<=width || __all_sync(~0u,l>=NS || c==-1)) {
+        for(int i=t;i<width;i+=1024)out[i]=i;
+        if(table && t<514)row[t]=4*t<width?page_code(table,t):INT_MIN;
+        if(table && !t)row[514]=(width+3)/4;
+        return;
+    }
+    c=max(c,0);
+    int total=__reduce_add_sync(~0u,c),most=__reduce_max_sync(~0u,c);
+    bool enough=total*4-3>=width;
+    if(!enough && total*4>=width) {
+        int tail=nk-4*nb;
+        enough=!tail || total*4-4+tail>=width || order_key(scores[q*stride+nb])<=unsigned(row[16]);
+    }
+    if(enough) {
+        const float* sc=scores+q*stride;
+        if(most<=256) {
+            if(compact_select<2>(row,out,nb,nk-4*nb,width,table,sc,t/128,((t>>5)&3)*64+l))return;
+        } else {
+            // Assign contiguous runs of warps by their stripe's population.
+            // A stripe wider than 512 stores 16-bit local block offsets.
+            int u=total<=768?1:total<=2304?3:total<=3200?4:5;
+            int chunk=32*u;
+            int end=fast_scan((c+chunk-1)/chunk);
+            int nw=__shfl_sync(~0u,end,7);
+            if(nw<=32) {
+                int w=t>>5;
+                int stripe=__popc(__ballot_sync(~0u,l<8 && end<=w));
+                int before=__shfl_sync(~0u,end,max(0,stripe-1));
+                int first=(w-(stripe?before:0))*chunk+l;
+                if(stripe>=8){stripe=0;first=4096;}
+                bool done=u==1?compact_select<1>(row,out,nb,nk-4*nb,width,table,sc,stripe,first):
+                          u==3?compact_select<3>(row,out,nb,nk-4*nb,width,table,sc,stripe,first):
+                          u==4?compact_select<4>(row,out,nb,nk-4*nb,width,table,sc,stripe,first):
+                               compact_select<5>(row,out,nb,nk-4*nb,width,table,sc,stripe,first);
+                if(done)return;
+            }
+        }
+    }
+    __syncthreads();
+    if(enough || !fill_plateau(scores+q*stride,out,row,nb,nk-4*nb,width,total))
+        radix_select(scores+q*stride,out,nb,nk-4*nb,width,enough?row:nullptr);
+    if(table) {
+        __syncthreads();
+        cache_pages(table,out,width,row);
+    }
+}
+
+static void topk_fast_launch(const float* scores,const int* steps,int nq,int stride,int* ids,
+                             cudaStream_t st,int* scratch,const int* table=nullptr) {
+    topk_filter<<<dim3(NS,nq),NT,0,st>>>(scores,steps,stride,scratch);
+    topk_finish<<<dim3(1,nq),1024,0,st>>>(scores,steps,stride,ids,scratch,table);
+}
+
+bool qsa_topk_cached(const float* scores,const int* steps,int64_t nq,int64_t max_blocks,int64_t cap,
+                     int* ids,void* stream,int* scratch,const int* table) {
+    static const bool fast = [] {
+        const char* v = std::getenv("STRATA_QSA_TOPK_FAST");
+        return v && std::atoi(v) == 1;
+    }();
+    static const bool legacy = [] {
+        const char* v=std::getenv("STRATA_TOPK_OLD");
+        return v && std::atoi(v)!=0;
+    }();
+    if (fast && !legacy && scratch && nq>0 && cap == 2051 && max_blocks <= 102402 && nq <= 8) {
+        static std::atomic<bool> active{false};
+        if (nq >= 2 && !active.exchange(true)) std::fprintf(stderr, "STRATA_QSA_TOPK_FAST=1 n=%d\n", int(nq));
+        topk_fast_launch(scores, steps, int(nq), int(max_blocks), ids, (cudaStream_t)stream, scratch, table);
+        const auto e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "topk_fast: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return true;
+    }
+    return false;
+}
+
 static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                                  int32_t* ids, void* stream, int32_t* scratch) {
     // CTAs per query from the capacity (the grid is fixed in a captured graph; each CTA's share follows n_bid): one per
@@ -3681,6 +4266,7 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
     n = n < 1 ? 1 : n > MT_NMAX ? MT_NMAX : n;
     const dim3 grid((unsigned) n, (unsigned) nq);
     const cudaStream_t st = (cudaStream_t) stream;
+    if (qsa_topk_cached(scores,steps,nq,max_blocks,cap,ids,stream,scratch,nullptr)) return true;
     // Audit W8: the one-shot fired note - the independent "multi really ran" channel (W7 lesson 2): it fires on the
     // first host dispatch (the engine's graph capture for a long window, a direct call for benches and tests);
     // replays of a captured graph do not re-fire it.
@@ -3736,7 +4322,10 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
 #if !defined(__HIPCC__)   // audit W6b: was also gated on STRATA_EXPERIMENTAL_SM60
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
-    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
+    static const bool old = [] {
+        const char* v=std::getenv("STRATA_TOPK_OLD");
+        return v && std::atoi(v)!=0;
+    }();
     if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
         cap >= qsa_selection_width(kTopkMaxCells, s)) {
         const int mode = topk_multi_mode();

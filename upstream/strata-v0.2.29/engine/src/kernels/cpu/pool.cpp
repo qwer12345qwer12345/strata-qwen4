@@ -8,6 +8,8 @@
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <atomic>
 #include <cmath>
 #include <chrono>
@@ -43,6 +45,138 @@
 namespace strata::kernels::cpu {
 
 namespace {
+#if !defined(_WIN32)
+    auto cap_read = [](int cpu) -> long {
+        char path[96];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
+        long v = -1;
+        if (std::FILE* f = std::fopen(path, "r")) {
+            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
+            std::fclose(f);
+        }
+        return v;
+    };
+
+    // #798: a cpulist ("0-7,16") of one of the hybrid PMU's CPU sets: /sys/devices/cpu_core/cpus and cpu_atom/cpus
+    auto cpulist_read = [](const char* path, std::vector<int>& out) -> bool {
+        std::FILE* f = std::fopen(path, "r");
+        if (!f) return false;
+        char text[1024] = {0};
+        const size_t n = std::fread(text, 1, sizeof text - 1, f);
+        std::fclose(f);
+        text[n] = '\0';
+        for (const char* p = text; *p;) {
+            char* end = nullptr;
+            const long lo = std::strtol(p, &end, 10);
+            if (end == p) break;
+            long hi = lo;
+            if (*end == '-') {
+                p = end + 1;
+                hi = std::strtol(p, &end, 10);
+            }
+            for (long c = lo; c <= hi && c < 4096; ++c) out.push_back((int) c);
+            p = end;
+            while (*p == ',' || *p == ' ' || *p == '\n')  ++p;
+        }
+        return !out.empty();
+    };
+
+#endif
+// Pool-private scheduling data. Workers bind once, the submitting thread binds
+// for the duration of a native call. No registry access inside a phase.
+struct alignas(64) PhaseArrival {
+    std::atomic<int> arrived{0};
+    void wait(int total) {
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 != total)
+            while (arrived.load(std::memory_order_acquire) != total) strata_cpu_pause();
+    }
+};
+struct OrchState {
+    PhaseArrival gu, quant;
+    bool join = false, fuse = false;
+    int lanes = 0, nb = 0;
+    std::vector<double> prefix;
+    std::vector<int> gate, down;
+    void cuts(std::vector<int>& b, int rows) const {
+        if (!b.empty() && b.back() == rows) return;
+        b.resize(lanes+1);
+        for (int i=0; i<lanes; ++i)
+            b[i] = (int)(rows * prefix[i] / prefix.back());
+        b[lanes] = rows;
+    }
+    void prepare(const NativeFmt& f, int n) {
+        nb = n;
+        cuts(gate, (int)f.n_ff);
+        cuts(down, (int)f.n_embd);
+        gu.arrived.store(0, std::memory_order_relaxed);
+        quant.arrived.store(0, std::memory_order_relaxed);
+    }
+};
+struct OrchOptions {
+    bool join, fuse, automatic;
+    double ratio;
+    bool enabled() const { return join || fuse || automatic || ratio > 0; }
+};
+const OrchOptions& orch_options() {
+    static const auto v = [] {
+        auto on = [](const char* key) { auto s = std::getenv(key); return s && !std::strcmp(s,"1"); };
+        const char* w = std::getenv("STRATA_POOL_PE_WEIGHT");
+        char* end = nullptr;
+        double r = w ? std::strtod(w,&end) : 0;
+        if (!std::isfinite(r) || r <= 0 || (end && *end)) r=0;
+        return OrchOptions{on("STRATA_POOL_HOST_JOIN"), on("STRATA_POOL_FUSE_PHASES"),
+                           w && !std::strcmp(w,"auto"), r};
+    }();
+    return v;
+}
+std::mutex orch_lock;
+std::map<const ExpertPool*, OrchState> orch_states;
+thread_local OrchState* orch_local = nullptr;
+thread_local bool orch_down = false;
+OrchState* orch_bind(const ExpertPool* owner, const CpuTopology& topo, int workers, bool pin) {
+    const auto& opt = orch_options();
+    if (!opt.enabled()) return nullptr;
+    std::lock_guard<std::mutex> guard(orch_lock);
+    auto& st = orch_states[owner];
+    st.join = opt.join;
+    st.fuse = opt.fuse;
+    st.lanes = workers + (int)st.join;
+    std::vector<double> weights(st.lanes,1.);
+#if defined(__linux__)
+    if (pin && (opt.automatic || opt.ratio > 0) && (int)topo.worker_cores.size() >= workers) {
+        std::vector<int> ids(topo.worker_cores.begin(),topo.worker_cores.begin()+workers);
+        if (st.join) ids.push_back(topo.host_core);
+        std::vector<long> caps;
+        for (int id : ids) caps.push_back(cap_read(id));
+        const long hi = *std::max_element(caps.begin(), caps.end());
+        const long lo = *std::min_element(caps.begin(), caps.end());
+        std::vector<int> core, atom, low;
+        const bool pmu = cpulist_read("/sys/devices/cpu_core/cpus",core) &&
+                         cpulist_read("/sys/devices/cpu_atom/cpus",atom);
+        cpulist_read("/sys/devices/cpu_lowpower/cpus",low);
+        for (int i=0; i<st.lanes; ++i) {
+            if (opt.automatic && lo>0) weights[i] = double(caps[i])/lo;
+            if (opt.ratio>0 && !hybrid_cpu_is_efficiency(ids[i],caps[i],hi,pmu,core,atom,low))
+                weights[i] = opt.ratio;
+        }
+    }
+#endif
+    st.prefix.push_back(0);
+    const double scale = *std::max_element(weights.begin(),weights.end());
+    for (double x : weights) st.prefix.push_back(st.prefix.back()+x/scale);
+    return &st;
+}
+struct OrchScope {
+    OrchState* prev = orch_local;
+    explicit OrchScope(const ExpertPool* pool, bool active) {
+        orch_local = nullptr;
+        if (active && orch_options().enabled()) {
+            std::lock_guard<std::mutex> guard(orch_lock);
+            orch_local = &orch_states.at(pool);
+        }
+    }
+    ~OrchScope() { orch_local = prev; }
+};
 #if defined(__linux__) && defined(__GLIBC__)
 // The stall report (issue #29, #35) can show where every pool thread is: each one is sent SIGUSR2, and its handler writes its own call stack ("module(+offset) [address]", what
 // addr2line -e <module> +offset reads) to stderr.  Not async-signal-safe in theory, and it runs once, just before the abort of a process that is already lost.
@@ -487,41 +621,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         }
         return v;
     };
-    auto cap_read = [](int cpu) -> long {
-        char path[96];
-        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu);
-        long v = -1;
-        if (std::FILE* f = std::fopen(path, "r")) {
-            if (std::fscanf(f, "%ld", &v) != 1) v = -1;
-            std::fclose(f);
-        }
-        return v;
-    };
-
-    // #798: a cpulist ("0-7,16") of one of the hybrid PMU's CPU sets: /sys/devices/cpu_core/cpus and cpu_atom/cpus
-    auto cpulist_read = [](const char* path, std::vector<int>& out) -> bool {
-        std::FILE* f = std::fopen(path, "r");
-        if (!f) return false;
-        char text[1024] = {0};
-        const size_t n = std::fread(text, 1, sizeof text - 1, f);
-        std::fclose(f);
-        text[n] = '\0';
-        for (const char* p = text; *p;) {
-            char* end = nullptr;
-            const long lo = std::strtol(p, &end, 10);
-            if (end == p) break;
-            long hi = lo;
-            if (*end == '-') {
-                p = end + 1;
-                hi = std::strtol(p, &end, 10);
-            }
-            for (long c = lo; c <= hi && c < 4096; ++c) out.push_back((int) c);
-            p = end;
-            while (*p == ',' || *p == ' ' || *p == '\n')  ++p;
-        }
-        return !out.empty();
-    };
-
     std::vector<int> allowed;
     std::vector<unsigned long> allowed_mask;
     if (detail::get_thread_affinity(allowed_mask, &allowed) != 0) {
@@ -1066,10 +1165,12 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     }
     g_numa_plan = std::move(plan);
     g_numa_owner = this;
+    auto* state = orch_bind(this, topo_, n_, pin);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core] {
+        threads_.emplace_back([this, i, core, state] {
+            orch_local = state;
             strata::platform::name_this_thread("strata-pool", i);
             strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
             // a failed pin only costs locality under the split: the worker keeps the slice it was given
@@ -1164,6 +1265,10 @@ ExpertPool::~ExpertPool() {
     // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
+    if (orch_options().enabled()) {
+        std::lock_guard<std::mutex> guard(orch_lock);
+        orch_states.erase(this);
+    }
 }
 
 void ExpertPool::publish() {
@@ -1419,7 +1524,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
     SplitBufMulti& sb = split_multi_[(size_t) e];
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;   // 149-cold: same types and rows
-    if (mode_ == 5 && q2_native_kernels(nfmt->gu_type)) {
+    if (mode_ == 5 && !orch_down && q2_native_kernels(nfmt->gu_type)) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
         thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
         float* gp[MAXT];
@@ -1431,7 +1536,7 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
         for (int t = 0; t < mjobs_[e].nt; ++t)
             for (int r = r0; r < r1; ++r)
                 sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
-    } else if (mode_ == 5) {
+    } else if (mode_ == 5 && !orch_down) {
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
@@ -1455,14 +1560,47 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
 }
 
 void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
-    if (per_worker_) {   // task j on worker j, once per batch; the host has none (it never calls this for such a batch)
-        if (id < 0 || id >= n_) return;
+    if (per_worker_) {
+        const bool host = id == n_ && mode_ != 9 && orch_local && orch_local->join;
+        if (id < 0 || (id >= n_ && !host)) return;
         // STRATA_POOL_TICK_DIAG: this is the production batch shape (static slices), so the slice's wall goes to
         // span/busy here, and mode 9's to pfspan.  The claim path below never runs for these batches.
         const bool tkp = tick_diag_on() && (mode_ == 5 || mode_ == 6 || mode_ == 9);
         const int64_t tp0 = tkp ? now_ns() : 0;
-        wstate_[(size_t) id].store(id, std::memory_order_relaxed);
+        if (!host) wstate_[(size_t) id].store(id, std::memory_order_relaxed);
         if (mode_ == 9) prefetch_task(id);
+        else if (orch_local) {
+            auto& st = *orch_local;
+            const auto rows = [&](const std::vector<int>& cuts) {
+                const int lo = cuts[id], hi = cuts[id+1];
+                if (lo < hi)
+                    for (int e=0; e<st.nb; ++e)
+                        if (mjobs_[e].nt > 0) native_rows(e,lo,hi);
+            };
+            if (mode_ == 6) rows(st.down);
+            else {
+                rows(st.gate);
+                if (st.fuse) {
+                    st.gu.wait(st.lanes);
+                    // Round-robin over the concatenated (expert, token) sequences.
+                    int task = id;
+                    for (int e=0; e<st.nb; ++e) {
+                        auto& sb = split_multi_[(size_t)e];
+                        for (; task<mjobs_[e].nt; task+=st.lanes) {
+                            if (q2_native_kernels(nfmt_->d_type))
+                                act_quant_any(sb.ff[task], FF, sb.a2[task]);
+                            else native_quant_h(*nfmt_, sb.ff[task], sb.hq[task]);
+                        }
+                        task -= mjobs_[e].nt;
+                    }
+                    st.quant.wait(st.lanes);
+                    orch_down = true;
+                    rows(st.down);
+                    orch_down = false;
+                }
+            }
+            if (host) return; // no worker accounting for the extra lane
+        }
         else {
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             const int r0 = (int) ((int64_t) per * id / n_), r1 = (int) ((int64_t) per * (id + 1) / n_);
@@ -1685,6 +1823,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     per_worker_ = per_worker;
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
     const uint32_t e = begin_batch(n_tasks);
+    if (per_worker && orch_local && orch_local->join) drain(n_,host_scratch_,e);
     if ((mode == 10 ? ready_host_ : host_works_) && !per_worker) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
     const int64_t dg_c = dg ? now_ns() : 0;
@@ -1769,6 +1908,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
     if (n <= 0) return;
+    OrchScope scope(this, static_slices_);
     thread_local bool doorbell_named = false;
     if (!doorbell_named) {
         strata::platform::name_this_thread("strata-doorbell");
@@ -1813,7 +1953,19 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
         const auto a = std::chrono::steady_clock::now();
+        if (orch_local) {
+            bool live = false;
+            for (int e=0; e<nb; ++e) live |= mjobs_[e].nt > 0;
+            if (!live) { wait_parked("empty native phase"); continue; }
+            orch_local->prepare(f,nb);
+        }
         run_phase(5, mtasks_, static_slices_);
+        if (orch_local && orch_local->fuse) {
+            // Fused timing includes both barriers, quant and down.
+            ms_multi_gu += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-a).count();
+            if (diag_pool_on() || tick_diag_on()) ++dg_batches_;
+            continue;
+        }
         const auto b = std::chrono::steady_clock::now();
         for (int e = 0; e < nb; ++e)
             for (int t = 0; t < mjobs_[e].nt; ++t)
@@ -1866,6 +2018,8 @@ void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_
 void ExpertPool::prefetch_task(int j) {
     const L3Prefetch& q = pfq_;
     const int W = n_;
+    const bool fine = orch_local && orch_local->fuse;
+    auto cancel = [&] { return fine && pf_abort_.load(std::memory_order_relaxed); };
     auto stop = [&] { return pf_abort_.load(std::memory_order_acquire); };
     // 1. this worker's experts of the router: logits [t][e] for e in [e0, e1)
     const int e0 = q.n_expert * j / W, e1 = q.n_expert * (j + 1) / W, ne = e1 - e0;
@@ -1878,7 +2032,15 @@ void ExpertPool::prefetch_task(int j) {
             const float* rx = pf_x_.data() + (size_t) t0 * (size_t) q.n_embd;
 #if defined(STRATA_NATIVE_EXPERTS)
             if (cpu_avx2_ok()) {
-                bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp.data());
+                if (!fine) bf16_rows_dot_multi(rw, ne, q.n_embd, rx, nt, tmp.data());
+                else for (int r=0; r<ne; r+=2) {
+                    if (cancel()) return;
+                    const int count = std::min(2,ne-r);
+                    float block[8*2];
+                    bf16_rows_dot_multi(rw+(size_t)r*q.n_embd,count,q.n_embd,rx,nt,block);
+                    for (int t=0; t<nt; ++t)
+                        std::copy_n(block+t*count,count,tmp.data()+(size_t)t*ne+r);
+                }
             } else {
                 for (int t = 0; t < nt; ++t) {
                     const float* xt = rx + (size_t) t * (size_t) q.n_embd;
@@ -1887,6 +2049,7 @@ void ExpertPool::prefetch_task(int j) {
                         const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
                         float s = 0.0f;
                         for (int k = 0; k < q.n_embd; ++k) {
+                        if (!(k & 255) && cancel()) return;
                             const uint32_t u = (uint32_t) wr[k] << 16;
                             float wv;
                             std::memcpy(&wv, &u, sizeof(wv));
@@ -1904,6 +2067,7 @@ void ExpertPool::prefetch_task(int j) {
                     const uint16_t* wr = rw + (size_t) r * (size_t) q.n_embd;
                     float s = 0.0f;
                     for (int k = 0; k < q.n_embd; ++k) {
+                        if (!(k & 255) && cancel()) return;
                         const uint32_t u = (uint32_t) wr[k] << 16;
                         float wv;
                         std::memcpy(&wv, &u, sizeof(wv));
@@ -1931,11 +2095,13 @@ void ExpertPool::prefetch_task(int j) {
     votes.assign((size_t) q.n_expert, 0);
     const int k = (std::min)(q.k, q.n_expert);
     for (int t = 0; t < q.nt; ++t) {
+        if (cancel()) return;
         const float* lt = pf_logits_.data() + (size_t) t * (size_t) q.n_expert;
         for (int e = 0; e < q.n_expert; ++e) order[(size_t) e] = e;
         std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int32_t a, int32_t b) {
             return lt[(size_t) a] > lt[(size_t) b] || (lt[(size_t) a] == lt[(size_t) b] && a < b);
         });
+        if (cancel()) return;
         for (int r = 0; r < k; ++r)
             if (pf_res_[(size_t) order[(size_t) r]] < 0) votes[(size_t) order[(size_t) r]] += k - r;
     }
@@ -1943,6 +2109,7 @@ void ExpertPool::prefetch_task(int j) {
     int np = 0;
     const int top = (std::min)(q.top, 16);
     for (int p = 0; p < top; ++p) {
+        if (cancel()) return;
         int best = -1;
         for (int e = 0; e < q.n_expert; ++e)
             if (votes[(size_t) e] > 0 && (best < 0 || votes[(size_t) e] > votes[(size_t) best])) best = e;
@@ -1953,8 +2120,15 @@ void ExpertPool::prefetch_task(int j) {
     // 4. read this worker's slices of the picked blobs: the gate and up rows [ff*j/W, ff*(j+1)/W), the down rows
     // [embd*j/W, embd*(j+1)/W) - exactly the rows the static phases give this worker
     const NativeFmt& f = q.fmt;
-    const int64_t g0 = f.n_ff * j / W, g1 = f.n_ff * (j + 1) / W;
-    const int64_t d0 = f.n_embd * j / W, d1 = f.n_embd * (j + 1) / W;
+    int64_t g0 = f.n_ff * j / W, g1 = f.n_ff * (j + 1) / W;
+    int64_t d0 = f.n_embd * j / W, d1 = f.n_embd * (j + 1) / W;
+    if (orch_local && (size_t) (j + 1) < orch_local->gate.size() && (size_t) (j + 1) < orch_local->down.size() &&
+        orch_local->gate.back() == (int) f.n_ff && orch_local->down.back() == (int) f.n_embd) {
+        g0 = orch_local->gate[(size_t) j];
+        g1 = orch_local->gate[(size_t) (j + 1)];
+        d0 = orch_local->down[(size_t) j];
+        d1 = orch_local->down[(size_t) (j + 1)];
+    }
     uint64_t acc = 0;
     auto touch = [&](const uint8_t* a, size_t n) -> bool {
         for (size_t i = 0; i < n; i += 64) {
@@ -1964,6 +2138,7 @@ void ExpertPool::prefetch_task(int j) {
         return true;
     };
     for (int p = 0; p < np; ++p) {
+        if (cancel()) return;
         const uint8_t* b = q.blob(picks[p]);
         if (b == nullptr) continue;
         if (!touch(b + (size_t) g0 * f.gu_row, (size_t) (g1 - g0) * f.gu_row)) break;

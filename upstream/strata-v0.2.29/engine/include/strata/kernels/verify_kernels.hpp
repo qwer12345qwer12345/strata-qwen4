@@ -20,6 +20,25 @@
 
 namespace strata::kernels {
 
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+// SM86 verify only. T=4 retains wg on the side stream, other supported widths include it here.
+struct GdnPairGates {
+    const float* xm;
+    const uint16_t *wa, *wb;
+    const float *dt, *sa;
+    float *gate, *beta;
+};
+bool gdn_pair_supported();
+void gdn_pair_proj(const void* wqkv, const void* wg, const void* xq, float* qkv, float* z,
+                   int n, GdnPairGates ab, void* stream);
+void gdn_pair_z4(const void* w, const void* xq, float* z, void* stream);
+void gdn_pair_out(const void* w, const void* xq, float* y, int n, void* stream);
+// T=2,3 compute convolution here. Other widths consume the regular conv_l2 output.
+void gdn_fast_step(float* state, float* hb, const float* gate, const float* beta, float* y, const float* z,
+                   const float* gamma, void* dst, int n, void* stream, const float* hist, const float* qkv, const float* w);
+#endif
+
+
 /// The most rows one verify / batch window holds (8; 16 in the CUDA / HIP builds, window_limits.hpp).  A window of up to
 /// kVerifyNarrowT rows runs the kernels it always ran.
 inline constexpr int kVerifyMaxT = kWindowMaxT;

@@ -112,6 +112,8 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 /// qsa_block_scores_long: qsa_block_scores's bits; a call of 2..8 queries with no active count runs
 /// block_scores_dx_kernel when STRATA_SCORES_DX is not 0 (default-on for every CUDA card, audit W9 deployment;
 /// single-query calls keep the plain kernel - the one shape where DX loses); otherwise it is qsa_block_scores.
+bool qsa_topk_cached(const float* scores,const int* steps,int64_t nq,int64_t max_blocks,int64_t cap,
+                     int* ids,void* stream,int* scratch,const int* table);
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch);
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

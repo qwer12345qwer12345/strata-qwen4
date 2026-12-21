@@ -1,0 +1,1224 @@
+--- a/include/strata/kernels/kv_stream.hpp
++++ b/include/strata/kernels/kv_stream.hpp
+@@ -85,6 +85,9 @@
+ /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
+ /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
+ /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).
++void kv_stream_resolve_cached(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
++                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
++                       void* stream, const int32_t* cached);
+ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                        void* stream);
+--- a/include/strata/kernels/qsa_decode_attn.hpp
++++ b/include/strata/kernels/qsa_decode_attn.hpp
+@@ -64,6 +64,11 @@
+ 
+ /// Plan v0.3 P5: `n_q` queries at once, each with its own selection: q [n_q, n_head, 256], ids [n_q, cap], steps
+ /// [n_q, kStepCount], attn [n_q, n_head, 256]; scratch is `n_q` times the single-query size.
++void qsa_merge_quant(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
++                     const float* gate, void* dst, int64_t nq, void* stream);
++void qsa_decode_attn_quant(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                           int64_t cap, const QsaShapes& s, float* scratch, const float* gate, void* dst, int64_t n_q, void* stream);
++
+ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
+ 
+--- a/include/strata/kernels/qsa_select.hpp
++++ b/include/strata/kernels/qsa_select.hpp
+@@ -112,6 +112,8 @@
+ /// qsa_block_scores_long: qsa_block_scores's bits; a call of 2..8 queries with no active count runs
+ /// block_scores_dx_kernel when STRATA_SCORES_DX is not 0 (default-on for every CUDA card, audit W9 deployment;
+ /// single-query calls keep the plain kernel - the one shape where DX loses); otherwise it is qsa_block_scores.
++bool qsa_topk_cached(const float* scores,const int* steps,int64_t nq,int64_t max_blocks,int64_t cap,
++                     int* ids,void* stream,int* scratch,const int* table);
+ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch);
+ void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+--- a/src/core/verify.cpp
++++ b/src/core/verify.cpp
+@@ -2822,6 +2822,7 @@
+ #else
+                 const int64_t qi = qsa_idx[(size_t) l];
+ #endif
++                bool merged_q8 = false;
+                 const QsaState& st = ss.qsa_states[qi];
+ #ifdef STRATA_WITH_LOOP
+                 const bool has_qsa_l = loop_on && (loop_adapter().has_lora(pass, l, LoopTarget::kQsaQ) ||
+@@ -3051,6 +3052,7 @@
+                                strata::kernels::qsa_key_i8() == 0 &&
+                                te - tb <= (nv8211_batch_wide() ? strata::kernels::kAttnRowsMax : std::min(8, strata::kernels::kAttnRowsMax));
+                 for (int t = tb; rows_ok && t < te; ++t) rows_ok = slot_ss(t).qsa_states[qi].kv_mode != 1;
++                bool cached_pages = false;
+                 auto idx_select = [&](cudaStream_t ns) {
+                     if (batch_rec_) {
+                         const int n_rows = te - tb;
+@@ -3122,6 +3124,20 @@
+                         qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount, n,
+                                               max_blocks_, s, scores_ + (size_t) tb * max_blocks_, ns, -1, -1, -1,
+                                               st.idx_bsum, st.idx_s1, st.idx_cand);
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
++                        static const bool cache_on = [] {
++                            const char* v = std::getenv("STRATA_QSA_RESOLVE_FAST");
++                            return v && std::atoi(v)==1;
++                        }();
++                        const bool want_pages = cache_on && !tree_rec_ && st.kv_mode==1 &&
++                            st.map.n_slots==4096 && st.map.n_blocks<=102402 && s.page_size==4;
++                        const bool fast_topk = s.idx_block==4 &&
++                            strata::kernels::qsa_topk_cached(scores_ + (size_t) tb * max_blocks_,
++                                step_ + tb * kStepCount, n, max_blocks_, cap_, sel_ + (size_t) tb * cap_, ns,
++                                topk_scratch_, want_pages ? st.map.page_table : nullptr);
++                        cached_pages = fast_topk && want_pages;
++                        if (!fast_topk)
++#endif
+                         qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
+                                             cap_, s, sel_ + (size_t) tb * cap_, ns, -1, topk_scratch_);
+ #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+@@ -3519,6 +3535,12 @@
+                 stamp(l, 11, grp);
+                 const int32_t* const attn_step = tree_rec_ ? (step_tree_attn_ + tb * kStepCount) : (step_ + tb * kStepCount);
+                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
++#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
++                if (cached_pages)
++                    strata::kernels::kv_stream_resolve_cached(st.map, qsa_attn_pools(st), st.host, qsa_kv_format(st),
++                        sel_ + (size_t) tb * cap_, attn_step, n, cap_, s, cs, topk_scratch_);
++                else
++#endif
+                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
+                 stamp(l, 12, grp);
+                 if (qbr) join(0);   // the query, for attention
+@@ -3531,24 +3553,51 @@
+                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
+                 {
+                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
++#if !defined(STRATA_USE_HIP)
++                static const bool fuse = [] {
++                    const char* v = std::getenv("STRATA_QSA_MERGE_FUSE");
++                    return v && std::atoi(v) == 1;
++                }();
++                static const int qil_mode = [] {
++                    const char* v = std::getenv("STRATA_QIL");
++                    return v ? std::atoi(v) : -1;
++                }();
++                if (fuse && cap_ <= 2051 && !st.kv_rot && !st.kv_hybrid && native_qsa_enabled() &&
++#ifdef STRATA_WITH_LOOP
++                    !loop_on &&
++#endif
++                    !(qil_mode < 0 ? device_is_sm75() : qil_mode != 0)) {
++                    strata::kernels::qsa_decode_attn_quant(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
++                        attn_step, cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
++                        qfull_ + tb * NH * 2 * HD, xq_, n, cs);
++                    merged_q8 = true;
++                    static std::atomic<bool> noted{false};
++                    if (n >= 2 && !noted.exchange(true)) std::fprintf(stderr, "STRATA_QSA_MERGE_FUSE=1 n=%d\n", int(n));
++                } else
++#endif
+                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
+                                       s, attn_scratch_ + (size_t) tb * attn_scratch_floats_, attn_ + tb * NH * HD, n, cs);
+                 }
+                 }
+                 stamp(l, 13, grp);
+-                if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+-                                              (int) (n * NH), (int) HD, cs);
+-                else
+-                for (int t = tb; t < te; ++t) {
+-                    if (native_qsa_enabled())
+-                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+-                                              (int) NH, (int) HD, cs);
++                if (merged_q8) {
++                    il_ready = false;
++                    stamp(l, 14, grp);
++                } else {
++                    if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
++                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
++                                                  (int) (n * NH), (int) HD, cs);
+                     else
+-                        qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
++                    for (int t = tb; t < te; ++t) {
++                        if (native_qsa_enabled())
++                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
++                                                  (int) NH, (int) HD, cs);
++                        else
++                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
++                    }
++                    stamp(l, 14, grp);
++                    quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                 }
+-                stamp(l, 14, grp);
+-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+ #ifdef STRATA_WITH_LOOP
+                 if (has_qsa_l)
+--- a/src/kernels/cuda/kv_stream.cu
++++ b/src/kernels/cuda/kv_stream.cu
+@@ -6,6 +6,7 @@
+ #include <cuda_runtime.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
+ 
+@@ -170,6 +171,269 @@
+     resolve_body(m, ids, steps, n_q, cap, page_size);
+ }
+ 
++// Stage the exact page set for each query. A thread sees both sides of
++// each possible interior boundary. The first 512 entries of each result
++// are sufficient except for the clipped threshold and the final page.
++template<int Q>
++__global__ void __launch_bounds__(1024) resolve_fast_kernel(KvStreamMap m,const int* ids,const int* steps,int nq) {
++    __shared__ int used[4096],misses[4096],prefix[128],count,lookups,stop;
++    __shared__ unsigned seen[3201];
++    int t=threadIdx.x,lane=t&31,warp=t>>5;
++    int epoch=m.ctl[0]+1,hand=m.ctl[1];
++    int old[4],ref[4];
++    if(!t) count=lookups=stop=0;
++#pragma unroll
++    for(int u=0;u<4;++u) {
++        int j=(hand+t+1024*u)&4095;
++        old[u]=m.slot_block[j];
++        ref[u]=m.slot_ref[j];
++        used[t+1024*u]=0;
++        if(t+1024*u<3201) seen[t+1024*u]=0;
++    }
++    int hits=0;
++    auto visit=[&](int b,int sl) {
++        ++hits;
++        if(sl>=0) atomicExch(used+sl,1);
++        else {
++            unsigned bit=1u<<(b&31);
++            if(!(atomicOr(seen+(b>>5),bit)&bit)) {
++                int index=atomicAdd(&count,1);
++                if(index<4096) misses[index]=b;
++            }
++        }
++    };
++    int i=(t&511)*4;
++    int b[Q],sl[Q],extra[Q],width[Q];
++#pragma unroll
++    for(int u=0;u<Q;++u) {
++        int q=(t>>9)+2*u;
++        const int* p=ids+2051*q;
++        int w=q<nq?steps[q*kStepCount+kStepWidth]:0;
++        width[u]=w;
++        b[u]=i<w?p[i]>>2:-1;
++        extra[u]=-1;
++        if(i<w) {
++            int d=p[min(i+3,w-1)]>>2;
++            int next=i+4<w?p[i+4]>>2:-1;
++            if(d!=b[u] && d!=next) extra[u]=d;
++        }
++    }
++#pragma unroll
++    for(int u=0;u<Q;++u) sl[u]=b[u]>=0?m.page_table[b[u]]:-1;
++    __syncthreads();
++#pragma unroll
++    for(int u=0;u<Q;++u) {
++        int q=(t>>9)+2*u;
++        const int* p=ids+2051*q;
++        int w=width[u];
++        if(b[u]>=0) visit(b[u],sl[u]);
++        if(extra[u]>=0) visit(extra[u],m.page_table[extra[u]]);
++        if(i+2<w) {
++            int x=p[i+1]>>2,y=p[i+2]>>2,z=p[min(i+3,w-1)]>>2;
++            if(x!=b[u] && x!=y) visit(x,m.page_table[x]);
++            if(y!=b[u] && y!=z) visit(y,m.page_table[y]);
++        }
++    }
++    if(t<3*nq) {
++        int q=t/3,k=t%3;
++        const int* p=ids+2051*q+2048;
++        if(2048+k<steps[q*kStepCount+kStepWidth] && (!k || (p[k-1]>>2)!=(p[k]>>2))) visit(p[k]>>2,m.page_table[p[k]>>2]);
++    }
++    int nh=__reduce_add_sync(~0u,hits);
++    if(!lane) atomicAdd(&lookups,nh);
++    __syncthreads();
++    // Two disjoint sweeps. Pack counts of cold and referenced candidates
++    // into separate half words. A referenced victim requires a full first pass.
++    int local[4], kind[4];
++#pragma unroll
++    for (int u=0;u<4;++u) {
++        int j = (hand+t+1024*u)&4095;
++        int mine = used[j];
++        int k = mine ? 0 : (old[u] < 0 || !ref[u]) ? 1 : 65536;
++        kind[u] = k;
++        unsigned cold = __ballot_sync(~0u,k==1), hot = __ballot_sync(~0u,k==65536);
++        unsigned before = (1u<<lane)-1;
++        local[u] = __popc(cold&before) + (__popc(hot&before)<<16);
++        if (!lane) prefix[32*u+warp] = __popc(cold) + (__popc(hot)<<16);
++    }
++    __syncthreads();
++    int p0=prefix[lane],p1=prefix[32+lane],p2=prefix[64+lane],p3=prefix[96+lane];
++    int s0=__reduce_add_sync(~0u,p0),s1=__reduce_add_sync(~0u,p1);
++    int s2=__reduce_add_sync(~0u,p2),s3=__reduce_add_sync(~0u,p3);
++    int offset[4]={0,s0,s0+s1,s0+s1+s2};
++    int total=s0+s1+s2+s3, cold=total&65535, need=count;
++    int placed = min(need,cold+(total>>16));
++    int rank[4];
++#pragma unroll
++    for (int u=0;u<4;++u) {
++        int v = local[u]+offset[u]+__reduce_add_sync(~0u,lane<warp?prefix[32*u+lane]:0);
++        local[u]=v&65535;
++        rank[u] = kind[u]==1 ? (v&65535) : cold+(v>>16);
++        if (kind[u] && rank[u]+1 == need) stop = t+1024*u+1;
++    }
++    // Each cold prefix already tells us whether the hand reached
++    // that slot, even before the winning lane publishes the final cut.
++#pragma unroll
++    for (int u=0;u<4;++u) {
++        int j=(hand+t+1024*u)&4095;
++        int k=rank[u];
++        if (!kind[u] || k<placed) {
++            m.slot_stamp[j]=epoch;
++            m.slot_ref[j]=1;
++        } else if (kind[u]==65536 && local[u]<need) m.slot_ref[j]=0;
++        if (kind[u] && k<placed) {
++            m.miss_slot[k]=j;
++            if(old[u]>=0) m.page_table[old[u]]=-1;
++            int b=misses[k];
++            m.slot_block[j]=b;
++            m.page_table[b]=j;
++        }
++    }
++    for (int k=t;k<min(need,4096);k+=1024) {
++        int b=misses[k];
++        m.miss_block[k]=b;
++        if (k>=placed) m.page_table[b]=-1;
++    }
++    __syncthreads();
++    int cut=stop;
++    if (!t) {
++        m.ctl[0]=epoch;
++        m.ctl[1]=(hand+cut)&4095;
++        m.ctl[2]=placed;
++        if (placed<need) ++m.ctl[3];
++        auto c=reinterpret_cast<unsigned long long*>(m.ctl+4);
++        c[0]+=placed; c[1]+=lookups; ++c[2];
++    }
++}
++
++void launch_resolve_fast(KvStreamMap m,const int* ids,const int* steps,int nq,cudaStream_t cs) {
++    if(nq<=2) resolve_fast_kernel<1><<<1,1024,0,cs>>>(m,ids,steps,nq);
++    else if(nq<=4) resolve_fast_kernel<2><<<1,1024,0,cs>>>(m,ids,steps,nq);
++    else resolve_fast_kernel<4><<<1,1024,0,cs>>>(m,ids,steps,nq);
++}
++
++template<int Q>
++__global__ void __launch_bounds__(1024) resolve_cached_kernel(KvStreamMap m,const int* ids,const int* steps,int nq) {
++    __shared__ int used[4096],misses[4096],prefix[128],count,lookups,stop;
++    __shared__ unsigned seen[3201];
++    int t=threadIdx.x,lane=t&31,warp=t>>5;
++    int epoch=m.ctl[0]+1,hand=m.ctl[1];
++    int pre[Q];
++#pragma unroll
++    for(int u=0;u<Q;++u) {
++        int q=(t>>9)+2*u;
++        pre[u]=q<nq?ids[q*9552+(t&511)]:INT_MIN;
++    }
++    int extra=t<2*nq?ids[9552*(t>>1)+512+(t&1)]:INT_MIN;
++    int nn=t<nq?ids[9552*t+514]:0;
++    int4 stamp=reinterpret_cast<const int4*>(m.slot_stamp)[t];
++    int stamps[]={stamp.x,stamp.y,stamp.z,stamp.w};
++    int old[4],ref[4];
++    int4 o=reinterpret_cast<const int4*>(m.slot_block)[t];
++    int4 f=reinterpret_cast<const int4*>(m.slot_ref)[t];
++    old[0]=o.x;old[1]=o.y;old[2]=o.z;old[3]=o.w;
++    ref[0]=f.x;ref[1]=f.y;ref[2]=f.z;ref[3]=f.w;
++    if(!t) count=stop=0;
++#pragma unroll
++    for(int u=0;u<4;++u) {
++
++        used[t+1024*u]=0;
++        if(t+1024*u<3201) seen[t+1024*u]=0;
++    }
++    // Page codes occupy [0,514). The following count includes cross-query duplicates.
++    __syncthreads();
++    auto mark=[&](int code) {
++        if(code>=0) atomicExch(used+code,1);
++        else if(code!=INT_MIN) {
++            int b=~code;
++            unsigned bit=1u<<(b&31);
++            if(!(atomicOr(seen+(b>>5),bit)&bit)) {
++                int index=atomicAdd(&count,1);
++                if(index<4096) misses[index]=b;
++            }
++        }
++    };
++#pragma unroll
++    for(int u=0;u<Q;++u) mark(pre[u]);
++    if(!warp) {
++        int tot=__reduce_add_sync(~0u,nn);
++        if(!lane) lookups=tot;
++        mark(extra);
++    }
++    __syncthreads();
++    // Two disjoint sweeps. Pack counts of cold and referenced candidates
++    // into separate half words. A referenced victim requires a full first pass.
++    int local[4],kind[4],sum=0;
++    __shared__ int base;
++#pragma unroll
++    for(int u=0;u<4;++u) {
++        int j=t*4+u;
++        int k=used[j]?0:(old[u]<0 || !ref[u])?1:65536;
++        local[u]=sum;
++        kind[u]=k;
++        sum+=k;
++    }
++    int part=sum;
++    for(int o=1;o<32;o*=2) {
++        int y=__shfl_up_sync(~0u,part,o);
++        if(lane>=o)part+=y;
++    }
++    if(lane==31)prefix[warp]=part;
++    if(t==hand/4) {
++        int pos=0;
++#pragma unroll
++        for(int u=0;u<4;++u) if(u<(hand&3)) pos+=kind[u];
++        base=part-sum+pos;
++    }
++    __syncthreads();
++    int pv=prefix[lane];
++    int total=__reduce_add_sync(~0u,pv),cold=total&65535,need=count;
++    int off=part-sum+__reduce_add_sync(~0u,lane<warp?pv:0)-base-__reduce_add_sync(~0u,lane<hand/128?pv:0);
++    int placed = min(need,cold+(total>>16));
++
++#pragma unroll
++    for(int u=0;u<4;++u) {
++        int j=4*t+u;
++        int v=local[u]+off+(j<hand?total:0);
++        int k=kind[u]==1?(v&65535):cold+(v>>16);
++        bool take=kind[u] && k<placed;
++        if(kind[u] && k+1==need) stop=j-hand+1;
++        if(!kind[u] || take) stamps[u]=epoch;
++        if(!kind[u] || take || (v&65535)<need) ref[u]=!kind[u] || take;
++        if(take) {
++            if(old[u]>=0) m.page_table[old[u]]=-1;
++            old[u]=misses[k];
++            used[k]=j;
++        }
++    }
++    reinterpret_cast<int4*>(m.slot_block)[t]=make_int4(old[0],old[1],old[2],old[3]);
++    reinterpret_cast<int4*>(m.slot_stamp)[t]=make_int4(stamps[0],stamps[1],stamps[2],stamps[3]);
++    reinterpret_cast<int4*>(m.slot_ref)[t]=make_int4(ref[0],ref[1],ref[2],ref[3]);
++    __syncthreads();
++    for(int k=t;k<min(need,4096);k+=1024) {
++        int b=misses[k];
++        m.miss_block[k]=b;
++        if(k<placed) {
++            int j=used[k];m.miss_slot[k]=j;m.page_table[b]=j;
++        }
++    }
++    int cut=stop;
++    if (!t) {
++        m.ctl[0]=epoch;
++        m.ctl[1]=(hand+cut)&4095;
++        m.ctl[2]=placed;
++        if (placed<need) ++m.ctl[3];
++        auto c=reinterpret_cast<unsigned long long*>(m.ctl+4);
++        c[0]+=placed; c[1]+=lookups; ++c[2];
++    }
++}
++
++void launch_resolve_cached(KvStreamMap m,const int* ids,const int* steps,int nq,cudaStream_t cs) {
++    if(nq<=2) resolve_cached_kernel<1><<<1,1024,0,cs>>>(m,ids,steps,nq);
++    else if(nq<=4) resolve_cached_kernel<2><<<1,1024,0,cs>>>(m,ids,steps,nq);
++    else resolve_cached_kernel<4><<<1,1024,0,cs>>>(m,ids,steps,nq);
++}
++
+ // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
+ struct KvResolveMapGroups {
+     KvStreamMap map[kKvResolveMaxGroups];
+@@ -268,6 +532,12 @@
+ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                        void* stream) {
++    kv_stream_resolve_cached(m,slots,host,fmt,ids,steps,n_q,cap,s,stream,nullptr);
++}
++
++void kv_stream_resolve_cached(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
++                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
++                       void* stream, const int32_t* cached) {
+     if (n_q <= 0) return;
+     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
+         std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
+@@ -281,7 +551,16 @@
+                              "slot twice\n", (long long) m.n_slots, RT);
+         std::exit(1);
+     }
+-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
++    static const bool fast = [] {
++        const char* v = std::getenv("STRATA_QSA_RESOLVE_FAST");
++        return v && std::atoi(v) == 1;
++    }();
++    if (fast && m.n_blocks <= 102402 && m.n_slots == 4096 && cap == 2051 && s.page_size == 4 && n_q <= 8) {
++        static std::atomic<bool> noted{false};
++        if (n_q >= 2 && !noted.exchange(true)) std::fprintf(stderr, "STRATA_QSA_RESOLVE_FAST=1 n=%d\n", int(n_q));
++        if (cached) launch_resolve_cached(m,cached,steps,int(n_q),(cudaStream_t)stream);
++        else launch_resolve_fast(m,ids,steps,int(n_q),(cudaStream_t)stream);
++    } else resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+     check("resolve");
+     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+     check("copy");
+--- a/src/kernels/cuda/qsa_decode_attn.cu
++++ b/src/kernels/cuda/qsa_decode_attn.cu
+@@ -24,6 +24,8 @@
+ #include <cuda_pipeline.h>   // cp.async: the staged-K decode attention research variant; CUDA only
+ #endif
+ 
++#define STRATA_Q81_FASTMATH_DIV
++#include "strata/kernels/q8_1_finite.hpp"
+ #include <cfloat>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -1022,12 +1024,15 @@
+     }
+ }
+ 
+-template <int U>
++struct MergeQ81 { half2 ds; int8_t qs[32]; };
++static_assert(sizeof(MergeQ81) == 36);
++template <int U, bool Fuse = false>
+ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* part_acc_,
+                                                            const float* part_m_,
+                                                            const float* part_l_, int n_chunks,
+                                                            const int32_t* steps_,
+-                                                           float* attn_, long long scratch_stride = 0) {
++                                                           float* attn_, long long scratch_stride,
++                                                           const float* gate, MergeQ81* dst) {
+     pdl_trigger();
+     pdl_wait();
+     const float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
+@@ -1038,7 +1043,7 @@
+     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
+     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
+     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
+-    attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
++    if constexpr (!Fuse) attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+     // the step record the chunk kernel read for this query (attn_chunk_kernel: step + blockIdx.z * kStepCount)
+     const int width = steps[(size_t) blockIdx.y * kStepCount + kStepWidth];
+     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
+@@ -1050,14 +1055,56 @@
+     const float* pm = part_m + base;
+     const float* pl = part_l + base;
+     const float* pa = part_acc + base * HD + (size_t) d;
+-    const int n_full = n_act - n_act % U;
+-    float M = -FLT_MAX;
+-    for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
+-    if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+     float L = 0.0f, acc = 0.0f;
+-    for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+-    if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+-    attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
++    if constexpr (Fuse) {
++        // Cap 2051 has at most 33 chunks. Load partials independently of
++        // the normalizer, preserving the exact left-to-right FMA order.
++        float aa[33];
++        __shared__ float weights[33], denom;
++#pragma unroll
++        for (int i=0;i<33;++i) aa[i]=i<n_act ? pa[i*G*HD] : 0.0f;
++        if (d<32) {
++            float m = d<n_act ? pm[d*G] : -FLT_MAX;
++            float last = n_act==33 ? pm[32*G] : -FLT_MAX;
++            float M = fmaxf(warp_max(m),last);
++            float w = m==-FLT_MAX ? 0.0f : __expf(m-M);
++            float wl = last==-FLT_MAX ? 0.0f : __expf(last-M);
++            weights[d]=w;
++            float ll = d<n_act && m!=-FLT_MAX ? pl[d*G] : 0.0f;
++#pragma unroll
++            for (int i=0;i<32;++i)
++                L=fmaf(__shfl_sync(~0u,ll,i),__shfl_sync(~0u,w,i),L);
++            if (!d) {
++                weights[32]=wl;
++                denom=last==-FLT_MAX ? L : fmaf(pl[32*G],wl,L);
++            }
++        }
++        __syncthreads();
++        L=denom;
++#pragma unroll
++        for (int i=0;i<33;++i) {
++            float w=weights[i];
++            if (w!=0.0f) acc=fmaf(aa[i],w,acc);
++        }
++    } else {
++        const int n_full = n_act - n_act % U;
++        float M = -FLT_MAX;
++        for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
++        if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
++        for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
++        if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
++    }
++    const float val = L > 0.0f ? acc / L : 0.0f;
++    if constexpr (Fuse) {
++        const int head = blockIdx.y * gridDim.x + h;
++        const float raw = gate[head * 2 * HD + HD + d];
++        const float x = val * q81_div(1.0f, 1.0f + __expf(-raw));
++        const float amax = warp_max(fabsf(x)), sum = warp_sum(x);
++        const float scale = q8_1_finite(amax * (1.0f / 127.0f));
++        MergeQ81& y = dst[(head * HD + d) / 32];
++        y.qs[d % 32] = q8_1_quant(x, scale, amax);
++        if (d % 32 == 0) y.ds = q8_1_ds(scale, sum);
++    } else attn[(size_t) h * HD + d] = val;
+ }
+ 
+ #if defined(STRATA_HIP_GFX906)
+@@ -1235,7 +1282,7 @@
+                   const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st) {
+     if (v2)
+         launch_pdl(attn_merge_v2_kernel<kMergeU>, dim3(n_head, n_q), dim3(HD), 0, st, part_acc, part_m, part_l,
+-                   n_chunks, steps, attn, stride);
++                   n_chunks, steps, attn, stride, (const float*) nullptr, (MergeQ81*) nullptr);
+     else
+         launch_pdl(attn_merge_kernel, dim3(n_head, n_q), dim3(HD), 0, st, part_acc, part_m, part_l, n_chunks, attn,
+                    stride);
+@@ -1653,6 +1700,26 @@
+     qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream);
+ }
+ 
++void qsa_merge_quant(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
++                     const float* gate, void* dst, int64_t nq, void* stream) {
++    const int nc = (cap + CHUNK - 1) / CHUNK;
++    const long long stride = qsa_decode_attn_scratch_floats(cap, s);
++    const float* pm = scratch + nc * s.n_head * HD;
++    launch_pdl(attn_merge_v2_kernel<kMergeU, true>, dim3(s.n_head, nq), dim3(HD), 0, (cudaStream_t)stream,
++               scratch, pm, pm + nc * s.n_head, nc, steps, (float*)nullptr, stride, gate, (MergeQ81*)dst);
++}
++
++void qsa_decode_attn_quant(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
++                           int64_t cap, const QsaShapes& s, float* scratch, const float* gate, void* dst, int64_t n_q, void* stream) {
++    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, (cudaStream_t)stream, -1);
++    qsa_merge_quant(steps, cap, s, scratch, gate, dst, n_q, stream);
++    const auto e = cudaGetLastError();
++    if (e != cudaSuccess) {
++        std::fprintf(stderr, "qsa_decode_attn_quant: %s\n", cudaGetErrorString(e));
++        std::exit(1);
++    }
++}
++
+ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream) {
+     if (n_q <= 0) return;
+--- a/src/kernels/cuda/qsa_select.cu
++++ b/src/kernels/cuda/qsa_select.cu
+@@ -3529,7 +3529,10 @@
+                     const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+     // keys in registers when every query's blocks fit (contexts up to ~135K cells), else (CUDA) the same threads
+     // reading them from memory; the same ids. STRATA_TOPK_OLD=1: the original kernel
+-    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
++    static const bool old = [] {
++        const char* v=std::getenv("STRATA_TOPK_OLD");
++        return v && std::atoi(v)!=0;
++    }();
+     if (nq <= 0) return;
+ #if !defined(__HIPCC__)
+     // sm_90+: a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids.
+@@ -3672,6 +3675,588 @@
+     return 2;
+ }
+ 
++__device__ __forceinline__ int fast_scan(int x) {
++    for (int o=1;o<32;o*=2) {
++        int v=__shfl_up_sync(~0u,x,o);
++        if ((threadIdx.x&31)>=o) x+=v;
++    }
++    return x;
++}
++
++// Return the bucket containing the requested cell, and the exact weight above it.
++__device__ __forceinline__ void choose_bin(int v, int need, int* sums, int* result) {
++    int t=threadIdx.x, w=t>>5, l=t&31;
++    int sum=__reduce_add_sync(~0u,v);
++    if (!l) sums[w]=sum;
++    __syncthreads();
++    int before=__reduce_add_sync(~0u,l<w?sums[l]:0);
++    if (before<need && before+sum>=need) {
++        int end=before+fast_scan(v);
++        if (end>=need && end-v<need) {
++            result[0]=511-t;
++            result[1]=end-v;
++            result[2]=v;
++        }
++    }
++    __syncthreads();
++}
++
++// The streaming page map is read-only until resolve. Cache either a
++// resident slot or a complemented missing page in the existing row scratch.
++__device__ __forceinline__ int page_code(const int* table,int b) {
++    int sl=table[b];
++    return sl>=0?sl:~b;
++}
++__device__ __forceinline__ void cache_pages(const int* table,const int* ids,int width,int* row) {
++    __shared__ int sums[32],pages[514];
++    int t=threadIdx.x,l=t&31,w=t>>5;
++    int first=w*96+l;
++    unsigned masks[3];
++    int count=0;
++#pragma unroll
++    for(int u=0;u<3;++u) {
++        int i=first+32*u;
++        masks[u]=__ballot_sync(~0u,i<width && (!i || ids[i]/4!=ids[i-1]/4));
++        count+=__popc(masks[u]);
++    }
++    if(!l) sums[w]=count;
++    __syncthreads();
++    int n=__reduce_add_sync(~0u,sums[l]);
++    int pos=__reduce_add_sync(~0u,l<w?sums[l]:0);
++#pragma unroll
++    for(int u=0;u<3;++u) {
++        if(masks[u]&(1u<<l)) pages[pos+__popc(masks[u]&((1u<<l)-1))]=ids[first+32*u]/4;
++        pos+=__popc(masks[u]);
++    }
++    __syncthreads();
++    if(!t) row[514]=n;
++    if(t<514) row[t]=t<n?page_code(table,pages[t]):INT_MIN;
++}
++
++// One sample per group (its maximum). All stripes see the same sample.
++// The pivot is only a work estimate. Counts certify that it brackets the
++// answer before any compacted data are consumed.
++constexpr int NS=8, NT=512, NC=576;
++static_assert(NS*(2*NC+8)<=MT_Q_INTS);
++__device__ __forceinline__ uint2* candidates(int* row,int stripe) {
++    return reinterpret_cast<uint2*>(row+64)+stripe*NC;
++}
++// More than 2304 survivors: only this stripe needs refinement. Even
++// with a one-cell tail, 514 blocks suffice. Retain the first equal keys
++// in block order. This branch never revisits any other stripe.
++__device__ __forceinline__ void prune_stripe(const float* sc,int first,int last,
++                                              uint16_t* out,int* counts) {
++    __shared__ int bins[256],rank[3];
++    int t=threadIdx.x,w=t>>5,l=t&31;
++    unsigned pref=0,mask=0;
++    int need=514;
++    for(int shift=24;shift>=0;shift-=8) {
++        if(t<256)bins[t]=0;
++        __syncthreads();
++        for(int i=first+t;i<last;i+=NT) {
++            unsigned k=order_key(sc[i]);
++            if((k&mask)==pref)atomicAdd(bins+((k>>shift)&255),1);
++        }
++        __syncthreads();
++        choose_bin(t<256?bins[255-t]:0,need,counts,rank);
++        pref|=unsigned(rank[0]-256)<<shift;
++        mask|=255u<<shift;
++        need-=rank[1];
++        __syncthreads();
++    }
++    int rows=(last-first+NT-1)/NT;
++    int start=first+w*rows*32+l,ng=0,ne=0;
++    for(int u=0;u<rows;u++) {
++        int i=start+32*u;
++        unsigned k=i<last?order_key(sc[i]):0;
++        ng+=k>pref;
++        ne+=i<last && k==pref;
++    }
++    int pack=__reduce_add_sync(~0u,ng+(ne<<16));
++    if(!l)counts[w]=pack;
++    __syncthreads();
++    int before=__reduce_add_sync(~0u,l<w?counts[l]:0);
++    ng=before&65535;ne=before>>16;
++    for(int u=0;u<rows;u++){
++        int i=start+32*u;
++        unsigned k=i<last?order_key(sc[i]):0;
++        unsigned gt=__ballot_sync(~0u,k>pref),eq=__ballot_sync(~0u,i<last && k==pref);
++        int e=ne+__popc(eq&((1u<<l)-1));
++        if(i<last && (k>pref || (k==pref && e<need)))
++            out[ng+__popc(gt&((1u<<l)-1))+min(e,need)]=uint16_t(i-first);
++        ng+=__popc(gt);ne+=__popc(eq);
++    }
++}
++__global__ void __launch_bounds__(NT,1) topk_filter(const float* scores,const int* steps,int stride,int* tmp) {
++    int q=blockIdx.y,x=blockIdx.x,t=threadIdx.x,l=t&31,w=t>>5;
++    steps+=q*kStepCount;
++    int nk=steps[kStepNKv],nb=steps[kStepNBid],n=nb+(nk>4*nb);
++    if(nk<=steps[kStepWidth]) return;
++    const float* sc=scores+q*stride;
++    int* row=tmp+q*MT_Q_INTS;
++    __shared__ unsigned sample[32],pivot;
++    __shared__ int counts[16];
++    int first=(n*x)/NS,last=(n*(x+1))/NS;
++    int rows=(last-first+NT-1)/NT;
++    int start=first+w*32*rows+l;
++    unsigned early[4];
++#pragma unroll
++    for(int u=0;u<4;u++) {
++        int i=start+32*u;
++        early[u]=u<rows && i<last?order_key(sc[i]):0;
++    }
++    // Adapt the sample size to the row, not to a floating point range.
++    // Subwarp maxima are stratified over the entire score array.
++    int lg=n<=6144?2:n<=12288?3:n<=24576?4:n<=49152?5:6;
++    int group=1<<lg,sub=min(16,group),g=t>>min(4,lg),rank;
++    if(g<32) {
++        int j=(g==31?n-group:(n*g)>>5)+(l&(sub-1));
++        unsigned m=order_key(sc[j]);
++        if(group>=32) m=max(m,order_key(sc[j+16]));
++        if(group==64) m=max(m,max(order_key(sc[j+32]),order_key(sc[j+48])));
++        unsigned mask=((1u<<sub)-1)<<(l&-sub);
++        m=__reduce_max_sync(mask,m);
++        if(!(l&(sub-1))) sample[g]=m;
++    }
++    __syncthreads();
++    // Approximate the desired quantile among group maxima.
++    float p=fmaxf(0.f,1.f-(group==64?1060.f:1180.f)/n);
++    rank=min(31,int(32.f*__powf(p,float(group))));
++    unsigned v=sample[l];
++    unsigned mx=__reduce_max_sync(~0u,v);
++
++#pragma unroll
++    for(int a=0;a<32;a+=16) {
++        unsigned z=sample[w+a];
++        int less=__popc(__ballot_sync(~0u,v<z || (v==z && l<w+a)));
++        if(!l && less==rank) pivot=z;
++    }
++    __syncthreads();
++    unsigned bound=pivot;
++    unsigned upper=__reduce_min_sync(~0u,v>bound?v:~0u);
++    if(!t) {
++        row[16+x]=int(bound);
++        row[32+x]=int(mx);
++        row[48+x]=int(upper);
++    }
++    // A constant stripe can be certified without revisiting the scores.
++    bool constant=mx==bound && __all_sync(~0u,v==bound);
++    int num=0;
++    auto stripe_pass=[&](auto extent) {
++        constexpr int U=decltype(extent)::value;
++        unsigned keys[U];
++#pragma unroll
++        for(int u=0;u<U;++u) {
++            int i=start+32*u;
++            if constexpr(U==4) keys[u]=early[u];
++            else keys[u]=u<rows && i<last?order_key(sc[i]):0;
++        }
++#pragma unroll
++        for(int u=0;u<U;++u){
++            num+=__popc(__ballot_sync(~0u,keys[u]>bound));
++            if(u<rows && start+32*u<last && keys[u]!=bound)constant=false;
++        }
++        if(!l) counts[w]=num;
++        int uniform=__syncthreads_and(constant);
++        int c=l<16?counts[l]:0;
++        int pos=__reduce_add_sync(~0u,l<w?c:0);
++        int total=__reduce_add_sync(~0u,c);
++        auto out=candidates(row,x);
++        if(U>4 && total>4*NC) {
++            if(!t) row[x]=514;
++            prune_stripe(sc,first,last,reinterpret_cast<uint16_t*>(out),counts);
++            return;
++        }
++        if(!t) row[x]=uniform?-1:total;
++        auto emit=[&](unsigned k,unsigned mask,int i) {
++            if(mask&(1u<<l)) {
++                int j=pos+__popc(mask&((1u<<l)-1));
++                if(total<=512) out[j]=make_uint2(k,i);
++                else reinterpret_cast<uint16_t*>(out)[j]=uint16_t(i-first);
++            }
++            pos+=__popc(mask);
++        };
++#pragma unroll
++        for(int u=0;u<U;u++) emit(keys[u],__ballot_sync(~0u,keys[u]>bound),start+32*u);
++    };
++    if(rows<=4) stripe_pass(std::integral_constant<int,4>{});
++    else if(rows<=8) stripe_pass(std::integral_constant<int,8>{});
++    else stripe_pass(std::integral_constant<int,26>{});
++}
++struct CompactSpace {
++    int h[1024],sums[32],r[3],cutoff,trim,selected[514],truncpos,count;
++    unsigned cand[256],threshold;
++};
++__device__ __forceinline__ CompactSpace& compact_space(){
++    __shared__ CompactSpace pool;
++    return pool;
++}
++// Exact weighted selection in a dynamically scaled bucket, with the
++// block index as the low-priority digit for deterministic ties.
++template<int U>
++__device__ __forceinline__ bool compact_select(int* row,int* ids,int nb,int tail,int width,const int* table,
++                                               const float* sc, int stripe, int first) {
++    int t=threadIdx.x,l=t&31,w=t>>5;
++    auto& [h,sums,r,cutoff,trim,selected,truncpos,count,cand,threshold]=compact_space();
++    int num=max(row[stripe],0);
++    uint2 kv[U];
++    const uint2* in=candidates(row,stripe);
++    unsigned low,high;
++    if constexpr(U==2) {
++        low=row[16];high=row[32];
++        unsigned next=row[48];
++        if(next<high && next-low>(high-next)*2u)low=next;
++#pragma unroll
++        for(int u=0;u<U;u++)kv[u]=in[first+32*u];
++    } else {
++        int start=((nb+(tail>0))*stripe)/NS;
++        if(num>512) {
++#pragma unroll
++            for(int u=0;u<U;u++) {
++                int j=first+32*u;
++                int i=j<num?start+reinterpret_cast<const uint16_t*>(in)[j]:0;
++                kv[u]=make_uint2(order_key(sc[i]),i);
++            }
++        } else {
++#pragma unroll
++            for(int u=0;u<U;u++) {
++                int j=first+32*u;
++                kv[u]=j<num?in[j]:make_uint2(0,0);
++            }
++        }
++        unsigned mn=~0u,mx=0;
++#pragma unroll
++        for(int u=0;u<U;u++) {
++            if(first+u*32<num){mn=min(mn,kv[u].x);mx=max(mx,kv[u].x);}
++        }
++        mn=__reduce_min_sync(~0u,mn);mx=__reduce_max_sync(~0u,mx);
++        if(!l){cand[w]=mn;cand[32+w]=mx;}
++        low=high=0;
++    }
++    h[t]=0;
++    if(!t)count=0;
++    __syncthreads();
++    if constexpr(U!=2) {
++        low=__reduce_min_sync(~0u,cand[l]);
++        high=__reduce_max_sync(~0u,cand[32+l]);
++    }
++    int shift=max(0,22-__clz(high-low));
++#pragma unroll
++    for(int u=0;u<U;u++) {
++        int bin=min(1023u,(max(kv[u].x,low)-low)>>shift);
++        if(first+32*u<num) atomicAdd(h+bin,kv[u].y==nb?tail:4);
++    }
++    __syncthreads();
++    choose_bin(h[1023-t],width,sums,r);
++    int bin=r[0]+512,above=r[1];
++    if(r[2]>512 || (shift==0 && bin>0 && bin<1023)) {
++        // Dense boundary: verify the actual bits and locate the unique
++        // tie cutoff by ordinal. Only the last page can have weight < 4.
++        unsigned mn=~0u,mx=0,eq[U];
++        int numeq=0;
++#pragma unroll
++        for(int u=0;u<U;++u) {
++            unsigned k=kv[u].x;
++            bool in=first+32*u<num && int(min(1023u,(max(k,low)-low)>>shift))==bin;
++            if(in){mn=min(mn,k);mx=max(mx,k);}
++            eq[u]=__ballot_sync(~0u,in);
++            numeq+=__popc(eq[u]);
++        }
++        mn=__reduce_min_sync(~0u,mn);mx=__reduce_max_sync(~0u,mx);
++        if(!l){cand[w]=mn;cand[32+w]=mx;sums[w]=numeq;}
++        __syncthreads();
++        unsigned x=__reduce_min_sync(~0u,cand[l]);
++        if(x!=__reduce_max_sync(~0u,cand[32+l])) return false;
++        int ordinal=(width-above-1)/4;
++        int pos=__reduce_add_sync(~0u,l<w?sums[l]:0);
++#pragma unroll
++        for(int u=0;u<U;++u){
++            if((eq[u]&(1u<<l)) && pos+__popc(eq[u]&((1u<<l)-1))==ordinal){
++                threshold=x;cutoff=kv[u].y;trim=3-((width-above-1)&3);
++            }
++            pos+=__popc(eq[u]);
++        }
++        __syncthreads();
++    } else {
++#pragma unroll
++        for(int u=0;u<U;u++) {
++            if(first+32*u<num && int(min(1023u,(max(kv[u].x,low)-low)>>shift))==bin) {
++                int a=atomicAdd(&count,1);
++                cand[a]=kv[u].x;
++                cand[128+a]=kv[u].y;
++            }
++        }
++        __syncthreads();
++        int nc=count;
++        for(int a=w;a<nc;a+=32) {
++            unsigned x=cand[a];
++            int b=cand[128+a],gt=0;
++            for(int j=l;j<nc;j+=32) {
++                unsigned y=cand[j];
++                int i=cand[128+j];
++                gt+=y>x || (x==y && i<b)?(i==nb?tail:4):0;
++            }
++            int rem=width-above-__reduce_add_sync(~0u,gt);
++            if(!l && rem>0 && rem<=(b==nb?tail:4)) {
++                threshold=x;
++                cutoff=b;
++                trim=4-rem;
++            }
++        }
++        __syncthreads();
++    }
++    unsigned thr=threshold;
++    int end=cutoff;
++    unsigned masks[U];
++    int total=0;
++#pragma unroll
++    for(int u=0;u<U;++u) {
++        unsigned k=kv[u].x;
++        masks[u]=__ballot_sync(~0u,first+32*u<num && (k>thr || (k==thr && kv[u].y<=end)));
++        total+=__popc(masks[u]);
++    }
++    if(!l) sums[w]=total;
++    __syncthreads();
++    int pos=__reduce_add_sync(~0u,l<w?sums[l]:0);
++#pragma unroll
++    for(int u=0;u<U;++u) {
++        unsigned mask=masks[u];
++        if(mask&(1u<<l)) {
++            int j=pos+__popc(mask&((1u<<l)-1));
++            selected[j]=kv[u].y;
++            if(kv[u].y==end) truncpos=j;
++        }
++        pos+=__popc(mask);
++    }
++    __syncthreads();
++    int nsel=(width+trim+3)/4;
++    int code=table && t<nsel?page_code(table,selected[t]):INT_MIN;
++    for(int i=t;i<width;i+=1024) {
++        int k=i+(i>=4*truncpos+4-trim?trim:0);
++        ids[i]=4*selected[k>>2]+(k&3);
++    }
++    if(table && t<514) row[t]=code;
++    if(table && !t) row[514]=nsel;
++    return true;
++}
++
++// Too few strictly higher blocks on a plateau. When the prefix
++// certifies enough equal keys, only it and the compacted winners
++// need to be read. A partial final block is always last in ID order.
++__device__ __forceinline__ bool fill_plateau(const float* sc,int* ids,int* row,
++                                              int nb,int tail,int width,int total) {
++    int t=threadIdx.x,l=t&31,w=t>>5;
++    int n=nb+(tail>0);
++    unsigned pivot=row[16];
++    int left=width-4*total;
++    if(tail && order_key(sc[nb])>pivot)left+=4-tail;
++    auto& buf=compact_space();
++    unsigned eq=__ballot_sync(~0u,t<n && order_key(sc[t])==pivot);
++    if(!l)buf.sums[w]=__popc(eq);
++    __syncthreads();
++    int e=buf.sums[l];
++    int missing=tail && nb<1024 && order_key(sc[nb])==pivot?4-tail:0;
++    if(__reduce_add_sync(~0u,e)*4-missing<left)return false;
++    int before=__reduce_add_sync(~0u,l<w?e:0)+__popc(eq&((1u<<l)-1));
++    if((eq&(1u<<l)) && before==(left-1)/4)buf.cutoff=t;
++    __syncthreads();
++    int end=buf.cutoff;
++    // Rank the equal keys against the compacted winners by merging
++    // the prefix and the suffix at the cutoff.
++    int count=l<NS?max(0,row[l]):0;
++    int off=fast_scan(count);
++    // Each thread finds its own stripe via the eight header counts.
++    int stripe=0;
++#pragma unroll
++    for(int j=0;j<NS;++j) stripe+=t>=__shfl_sync(~0u,off,j);
++    int base=__shfl_sync(~0u,off,max(0,stripe-1));
++    int b=n;
++    if(t<total) {
++        int j=t-(stripe?base:0);
++        auto in=candidates(row,stripe);
++        b=row[stripe]>512?n*stripe/NS+int(reinterpret_cast<uint16_t*>(in)[j]):int(in[j].y);
++    }
++    __syncthreads();
++    unsigned take=__ballot_sync(~0u,t<=end && order_key(sc[t])>=pivot);
++    if(!l)buf.sums[w]=__popc(take);
++    __syncthreads();
++    int pos=__reduce_add_sync(~0u,l<w?buf.sums[l]:0)+__popc(take&((1u<<l)-1));
++    if(take&(1u<<l)) {
++        int m=t==end?left-4*before:4;
++        for(int j=0;j<m && 4*pos+j<width;j++)ids[4*pos+j]=4*t+j;
++    }
++    if(b<n && b>end) {
++        int start=4*t+left;
++        for(int j=0;j<4 && start+j<width;j++)ids[start+j]=4*b+j;
++    }
++    return true;
++}
++
++// Dense mixed bins and multi-stripe overloads use only the compact
++// IDs. The original domain is needed only for an underfilled sample.
++__device__ __forceinline__ void radix_select(const float* scores,int* ids,int nb,int tail,int width,int* row) {
++    __shared__ int h[1024],sums[32],r[3];
++    __shared__ unsigned lo[32],hi[32];
++    int t=threadIdx.x,w=t>>5,l=t&31,n=nb+(tail>0);
++    int stripe=w/4,base=n*stripe/NS;
++    int size=row?max(0,row[stripe]):n;
++    int step=row?128:1024,tid=t&(step-1);
++    int rows=(size+step-1)/step;
++    auto index=[&](int j){
++        if(j>=size)return n;
++        if(!row)return j;
++        auto in=candidates(row,stripe);
++        return size>512?base+int(reinterpret_cast<const uint16_t*>(in)[j]):int(in[j].y);
++    };
++    unsigned pref=0,mask=0;
++    int above=0;
++    for(;;) {
++        unsigned mn=~0u,mx=0;
++#pragma unroll 4
++        for(int j=tid;j<size;j+=step) {
++            int i=index(j);
++            unsigned k=order_key(scores[i]);
++            if((k&mask)==pref){mn=min(mn,k);mx=max(mx,k);}
++        }
++        mn=__reduce_min_sync(~0u,mn);mx=__reduce_max_sync(~0u,mx);
++        if(!l){lo[w]=mn;hi[w]=mx;}
++        h[t]=0;
++        __syncthreads();
++        mn=__reduce_min_sync(~0u,lo[l]);mx=__reduce_max_sync(~0u,hi[l]);
++        __syncthreads();
++        if(mn==mx){pref=mn;break;}
++        int shift=max(0,22-__clz(mn^mx));
++#pragma unroll 4
++        for(int j=tid;j<size;j+=step) {
++            int i=index(j);
++            unsigned k=order_key(scores[i]);
++            if((k&mask)==pref) atomicAdd(h+((k>>shift)&1023),i==nb?tail:4);
++        }
++        __syncthreads();
++        choose_bin(h[1023-t],width-above,sums,r);
++        pref=(mn&~(1023u<<shift)&(~0u<<shift))|(unsigned(r[0]+512)<<shift);
++        mask=~0u<<shift;
++        above+=r[1];
++        __syncthreads();
++        if(!shift) break;
++    }
++    unsigned thr=pref;
++    int eq=width-above;
++
++    int gt=0,same=0;
++#pragma unroll 2
++        for (int u=0;u<rows;++u) {
++            int i=index(((tid>>5)*rows+u)*32+l);
++            unsigned k=i<n?order_key(scores[i]):0u;
++            gt+=k>thr;
++            same+=i<n && k==thr;
++        }
++    int g=__reduce_add_sync(~0u,gt), e=__reduce_add_sync(~0u,same);
++    if (!l) sums[w]=g+(min(e,1023)<<16);
++    __syncthreads();
++    int a=l<w?sums[l]:0;
++    int off=__reduce_add_sync(~0u,a);
++    int ng=4*(off&65535), ne=4*(off>>16);
++    auto emit = [&](unsigned k,int i) {
++        unsigned gm=__ballot_sync(~0u,k>thr), em=__ballot_sync(~0u,i<n && k==thr);
++        unsigned before=(1u<<l)-1;
++        int pe=ne+4*__popc(em&before);
++        int pos=ng+4*__popc(gm&before)+min(pe,eq);
++        int take=k>thr?4:k==thr?min(4,eq-pe):0;
++        if (i<n && take>0) {
++#pragma unroll
++            for (int j=0;j<4;++j) if (j<take && pos+j<width) ids[pos+j]=4*i+j;
++        }
++        ng+=4*__popc(gm);
++        ne+=4*__popc(em);
++    };
++        for (int u=0;u<rows;++u) {
++            int i=index(((tid>>5)*rows+u)*32+l);
++            emit(i<n?order_key(scores[i]):0u,i);
++        }
++}
++__global__ void __launch_bounds__(1024) topk_finish(const float* scores,const int* steps,int stride,
++                                                     int* ids,int* tmp,const int* table) {
++    int q=blockIdx.y,t=threadIdx.x,l=t&31;
++    const int* st=steps+q*kStepCount;
++    int nk=st[kStepNKv],nb=st[kStepNBid],width=st[kStepWidth];
++    int* row=tmp+q*MT_Q_INTS;
++    int* out=ids+q*2051;
++    int c=nk>width && l<NS?row[l]:0;
++    if(nk<=width || __all_sync(~0u,l>=NS || c==-1)) {
++        for(int i=t;i<width;i+=1024)out[i]=i;
++        if(table && t<514)row[t]=4*t<width?page_code(table,t):INT_MIN;
++        if(table && !t)row[514]=(width+3)/4;
++        return;
++    }
++    c=max(c,0);
++    int total=__reduce_add_sync(~0u,c),most=__reduce_max_sync(~0u,c);
++    bool enough=total*4-3>=width;
++    if(!enough && total*4>=width) {
++        int tail=nk-4*nb;
++        enough=!tail || total*4-4+tail>=width || order_key(scores[q*stride+nb])<=unsigned(row[16]);
++    }
++    if(enough) {
++        const float* sc=scores+q*stride;
++        if(most<=256) {
++            if(compact_select<2>(row,out,nb,nk-4*nb,width,table,sc,t/128,((t>>5)&3)*64+l))return;
++        } else {
++            // Assign contiguous runs of warps by their stripe's population.
++            // A stripe wider than 512 stores 16-bit local block offsets.
++            int u=total<=768?1:total<=2304?3:total<=3200?4:5;
++            int chunk=32*u;
++            int end=fast_scan((c+chunk-1)/chunk);
++            int nw=__shfl_sync(~0u,end,7);
++            if(nw<=32) {
++                int w=t>>5;
++                int stripe=__popc(__ballot_sync(~0u,l<8 && end<=w));
++                int before=__shfl_sync(~0u,end,max(0,stripe-1));
++                int first=(w-(stripe?before:0))*chunk+l;
++                if(stripe>=8){stripe=0;first=4096;}
++                bool done=u==1?compact_select<1>(row,out,nb,nk-4*nb,width,table,sc,stripe,first):
++                          u==3?compact_select<3>(row,out,nb,nk-4*nb,width,table,sc,stripe,first):
++                          u==4?compact_select<4>(row,out,nb,nk-4*nb,width,table,sc,stripe,first):
++                               compact_select<5>(row,out,nb,nk-4*nb,width,table,sc,stripe,first);
++                if(done)return;
++            }
++        }
++    }
++    __syncthreads();
++    if(enough || !fill_plateau(scores+q*stride,out,row,nb,nk-4*nb,width,total))
++        radix_select(scores+q*stride,out,nb,nk-4*nb,width,enough?row:nullptr);
++    if(table) {
++        __syncthreads();
++        cache_pages(table,out,width,row);
++    }
++}
++
++static void topk_fast_launch(const float* scores,const int* steps,int nq,int stride,int* ids,
++                             cudaStream_t st,int* scratch,const int* table=nullptr) {
++    topk_filter<<<dim3(NS,nq),NT,0,st>>>(scores,steps,stride,scratch);
++    topk_finish<<<dim3(1,nq),1024,0,st>>>(scores,steps,stride,ids,scratch,table);
++}
++
++bool qsa_topk_cached(const float* scores,const int* steps,int64_t nq,int64_t max_blocks,int64_t cap,
++                     int* ids,void* stream,int* scratch,const int* table) {
++    static const bool fast = [] {
++        const char* v = std::getenv("STRATA_QSA_TOPK_FAST");
++        return v && std::atoi(v) == 1;
++    }();
++    static const bool legacy = [] {
++        const char* v=std::getenv("STRATA_TOPK_OLD");
++        return v && std::atoi(v)!=0;
++    }();
++    if (fast && !legacy && scratch && nq>0 && cap == 2051 && max_blocks <= 102402 && nq <= 8) {
++        static std::atomic<bool> active{false};
++        if (nq >= 2 && !active.exchange(true)) std::fprintf(stderr, "STRATA_QSA_TOPK_FAST=1 n=%d\n", int(nq));
++        topk_fast_launch(scores, steps, int(nq), int(max_blocks), ids, (cudaStream_t)stream, scratch, table);
++        const auto e = cudaGetLastError();
++        if (e != cudaSuccess) { std::fprintf(stderr, "topk_fast: %s\n", cudaGetErrorString(e)); std::exit(1); }
++        return true;
++    }
++    return false;
++}
++
+ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                                  int32_t* ids, void* stream, int32_t* scratch) {
+     // CTAs per query from the capacity (the grid is fixed in a captured graph; each CTA's share follows n_bid): one per
+@@ -3681,6 +4266,7 @@
+     n = n < 1 ? 1 : n > MT_NMAX ? MT_NMAX : n;
+     const dim3 grid((unsigned) n, (unsigned) nq);
+     const cudaStream_t st = (cudaStream_t) stream;
++    if (qsa_topk_cached(scores,steps,nq,max_blocks,cap,ids,stream,scratch,nullptr)) return true;
+     // Audit W8: the one-shot fired note - the independent "multi really ran" channel (W7 lesson 2): it fires on the
+     // first host dispatch (the engine's graph capture for a long window, a direct call for benches and tests);
+     // replays of a captured graph do not re-fire it.
+@@ -3736,7 +4322,10 @@
+                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
+ #if !defined(__HIPCC__)   // audit W6b: was also gated on STRATA_EXPERIMENTAL_SM60
+     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
+-    static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
++    static const bool old = [] {
++        const char* v=std::getenv("STRATA_TOPK_OLD");
++        return v && std::atoi(v)!=0;
++    }();
+     if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
+         cap >= qsa_selection_width(kTopkMaxCells, s)) {
+         const int mode = topk_multi_mode();

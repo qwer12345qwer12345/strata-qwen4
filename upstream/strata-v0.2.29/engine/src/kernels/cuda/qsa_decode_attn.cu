@@ -24,6 +24,8 @@
 #include <cuda_pipeline.h>   // cp.async: the staged-K decode attention research variant; CUDA only
 #endif
 
+#define STRATA_Q81_FASTMATH_DIV
+#include "strata/kernels/q8_1_finite.hpp"
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -1022,12 +1024,15 @@ __device__ __forceinline__ void merge_sum_block(const float* STRATA_PDL_RESTRICT
     }
 }
 
-template <int U>
+struct MergeQ81 { half2 ds; int8_t qs[32]; };
+static_assert(sizeof(MergeQ81) == 36);
+template <int U, bool Fuse = false>
 __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* part_acc_,
                                                            const float* part_m_,
                                                            const float* part_l_, int n_chunks,
                                                            const int32_t* steps_,
-                                                           float* attn_, long long scratch_stride = 0) {
+                                                           float* attn_, long long scratch_stride,
+                                                           const float* gate, MergeQ81* dst) {
     pdl_trigger();
     pdl_wait();
     const float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
@@ -1038,7 +1043,7 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* part_acc
     part_acc += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.y * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.y * (size_t) scratch_stride;
-    attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
+    if constexpr (!Fuse) attn += (size_t) blockIdx.y * (size_t) gridDim.x * HD;
     // the step record the chunk kernel read for this query (attn_chunk_kernel: step + blockIdx.z * kStepCount)
     const int width = steps[(size_t) blockIdx.y * kStepCount + kStepWidth];
     const int n_act = width > 0 ? min(n_chunks, (width - 1) / CHUNK + 1) : 0;
@@ -1050,14 +1055,56 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* part_acc
     const float* pm = part_m + base;
     const float* pl = part_l + base;
     const float* pa = part_acc + base * HD + (size_t) d;
-    const int n_full = n_act - n_act % U;
-    float M = -FLT_MAX;
-    for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
-    if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
     float L = 0.0f, acc = 0.0f;
-    for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
-    if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
-    attn[(size_t) h * HD + d] = L > 0.0f ? acc / L : 0.0f;
+    if constexpr (Fuse) {
+        // Cap 2051 has at most 33 chunks. Load partials independently of
+        // the normalizer, preserving the exact left-to-right FMA order.
+        float aa[33];
+        __shared__ float weights[33], denom;
+#pragma unroll
+        for (int i=0;i<33;++i) aa[i]=i<n_act ? pa[i*G*HD] : 0.0f;
+        if (d<32) {
+            float m = d<n_act ? pm[d*G] : -FLT_MAX;
+            float last = n_act==33 ? pm[32*G] : -FLT_MAX;
+            float M = fmaxf(warp_max(m),last);
+            float w = m==-FLT_MAX ? 0.0f : __expf(m-M);
+            float wl = last==-FLT_MAX ? 0.0f : __expf(last-M);
+            weights[d]=w;
+            float ll = d<n_act && m!=-FLT_MAX ? pl[d*G] : 0.0f;
+#pragma unroll
+            for (int i=0;i<32;++i)
+                L=fmaf(__shfl_sync(~0u,ll,i),__shfl_sync(~0u,w,i),L);
+            if (!d) {
+                weights[32]=wl;
+                denom=last==-FLT_MAX ? L : fmaf(pl[32*G],wl,L);
+            }
+        }
+        __syncthreads();
+        L=denom;
+#pragma unroll
+        for (int i=0;i<33;++i) {
+            float w=weights[i];
+            if (w!=0.0f) acc=fmaf(aa[i],w,acc);
+        }
+    } else {
+        const int n_full = n_act - n_act % U;
+        float M = -FLT_MAX;
+        for (int c0 = 0; c0 < n_full; c0 += U) merge_max_block<U, false>(pm, c0, n_act, M);
+        if (n_full < n_act) merge_max_block<U, true>(pm, n_full, n_act, M);
+        for (int c0 = 0; c0 < n_full; c0 += U) merge_sum_block<U, false>(pm, pl, pa, c0, n_act, M, L, acc);
+        if (n_full < n_act) merge_sum_block<U, true>(pm, pl, pa, n_full, n_act, M, L, acc);
+    }
+    const float val = L > 0.0f ? acc / L : 0.0f;
+    if constexpr (Fuse) {
+        const int head = blockIdx.y * gridDim.x + h;
+        const float raw = gate[head * 2 * HD + HD + d];
+        const float x = val * q81_div(1.0f, 1.0f + __expf(-raw));
+        const float amax = warp_max(fabsf(x)), sum = warp_sum(x);
+        const float scale = q8_1_finite(amax * (1.0f / 127.0f));
+        MergeQ81& y = dst[(head * HD + d) / 32];
+        y.qs[d % 32] = q8_1_quant(x, scale, amax);
+        if (d % 32 == 0) y.ds = q8_1_ds(scale, sum);
+    } else attn[(size_t) h * HD + d] = val;
 }
 
 #if defined(STRATA_HIP_GFX906)
@@ -1235,7 +1282,7 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
                   const int32_t* steps, float* attn, long long stride, unsigned n_head, unsigned n_q, cudaStream_t st) {
     if (v2)
         launch_pdl(attn_merge_v2_kernel<kMergeU>, dim3(n_head, n_q), dim3(HD), 0, st, part_acc, part_m, part_l,
-                   n_chunks, steps, attn, stride);
+                   n_chunks, steps, attn, stride, (const float*) nullptr, (MergeQ81*) nullptr);
     else
         launch_pdl(attn_merge_kernel, dim3(n_head, n_q), dim3(HD), 0, st, part_acc, part_m, part_l, n_chunks, attn,
                    stride);
@@ -1651,6 +1698,26 @@ void mtp_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     }
 #endif
     qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream);
+}
+
+void qsa_merge_quant(const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch,
+                     const float* gate, void* dst, int64_t nq, void* stream) {
+    const int nc = (cap + CHUNK - 1) / CHUNK;
+    const long long stride = qsa_decode_attn_scratch_floats(cap, s);
+    const float* pm = scratch + nc * s.n_head * HD;
+    launch_pdl(attn_merge_v2_kernel<kMergeU, true>, dim3(s.n_head, nq), dim3(HD), 0, (cudaStream_t)stream,
+               scratch, pm, pm + nc * s.n_head, nc, steps, (float*)nullptr, stride, gate, (MergeQ81*)dst);
+}
+
+void qsa_decode_attn_quant(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                           int64_t cap, const QsaShapes& s, float* scratch, const float* gate, void* dst, int64_t n_q, void* stream) {
+    launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, (cudaStream_t)stream, -1);
+    qsa_merge_quant(steps, cap, s, scratch, gate, dst, n_q, stream);
+    const auto e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_decode_attn_quant: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
 }
 
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,

@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -170,6 +171,269 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     resolve_body(m, ids, steps, n_q, cap, page_size);
 }
 
+// Stage the exact page set for each query. A thread sees both sides of
+// each possible interior boundary. The first 512 entries of each result
+// are sufficient except for the clipped threshold and the final page.
+template<int Q>
+__global__ void __launch_bounds__(1024) resolve_fast_kernel(KvStreamMap m,const int* ids,const int* steps,int nq) {
+    __shared__ int used[4096],misses[4096],prefix[128],count,lookups,stop;
+    __shared__ unsigned seen[3201];
+    int t=threadIdx.x,lane=t&31,warp=t>>5;
+    int epoch=m.ctl[0]+1,hand=m.ctl[1];
+    int old[4],ref[4];
+    if(!t) count=lookups=stop=0;
+#pragma unroll
+    for(int u=0;u<4;++u) {
+        int j=(hand+t+1024*u)&4095;
+        old[u]=m.slot_block[j];
+        ref[u]=m.slot_ref[j];
+        used[t+1024*u]=0;
+        if(t+1024*u<3201) seen[t+1024*u]=0;
+    }
+    int hits=0;
+    auto visit=[&](int b,int sl) {
+        ++hits;
+        if(sl>=0) atomicExch(used+sl,1);
+        else {
+            unsigned bit=1u<<(b&31);
+            if(!(atomicOr(seen+(b>>5),bit)&bit)) {
+                int index=atomicAdd(&count,1);
+                if(index<4096) misses[index]=b;
+            }
+        }
+    };
+    int i=(t&511)*4;
+    int b[Q],sl[Q],extra[Q],width[Q];
+#pragma unroll
+    for(int u=0;u<Q;++u) {
+        int q=(t>>9)+2*u;
+        const int* p=ids+2051*q;
+        int w=q<nq?steps[q*kStepCount+kStepWidth]:0;
+        width[u]=w;
+        b[u]=i<w?p[i]>>2:-1;
+        extra[u]=-1;
+        if(i<w) {
+            int d=p[min(i+3,w-1)]>>2;
+            int next=i+4<w?p[i+4]>>2:-1;
+            if(d!=b[u] && d!=next) extra[u]=d;
+        }
+    }
+#pragma unroll
+    for(int u=0;u<Q;++u) sl[u]=b[u]>=0?m.page_table[b[u]]:-1;
+    __syncthreads();
+#pragma unroll
+    for(int u=0;u<Q;++u) {
+        int q=(t>>9)+2*u;
+        const int* p=ids+2051*q;
+        int w=width[u];
+        if(b[u]>=0) visit(b[u],sl[u]);
+        if(extra[u]>=0) visit(extra[u],m.page_table[extra[u]]);
+        if(i+2<w) {
+            int x=p[i+1]>>2,y=p[i+2]>>2,z=p[min(i+3,w-1)]>>2;
+            if(x!=b[u] && x!=y) visit(x,m.page_table[x]);
+            if(y!=b[u] && y!=z) visit(y,m.page_table[y]);
+        }
+    }
+    if(t<3*nq) {
+        int q=t/3,k=t%3;
+        const int* p=ids+2051*q+2048;
+        if(2048+k<steps[q*kStepCount+kStepWidth] && (!k || (p[k-1]>>2)!=(p[k]>>2))) visit(p[k]>>2,m.page_table[p[k]>>2]);
+    }
+    int nh=__reduce_add_sync(~0u,hits);
+    if(!lane) atomicAdd(&lookups,nh);
+    __syncthreads();
+    // Two disjoint sweeps. Pack counts of cold and referenced candidates
+    // into separate half words. A referenced victim requires a full first pass.
+    int local[4], kind[4];
+#pragma unroll
+    for (int u=0;u<4;++u) {
+        int j = (hand+t+1024*u)&4095;
+        int mine = used[j];
+        int k = mine ? 0 : (old[u] < 0 || !ref[u]) ? 1 : 65536;
+        kind[u] = k;
+        unsigned cold = __ballot_sync(~0u,k==1), hot = __ballot_sync(~0u,k==65536);
+        unsigned before = (1u<<lane)-1;
+        local[u] = __popc(cold&before) + (__popc(hot&before)<<16);
+        if (!lane) prefix[32*u+warp] = __popc(cold) + (__popc(hot)<<16);
+    }
+    __syncthreads();
+    int p0=prefix[lane],p1=prefix[32+lane],p2=prefix[64+lane],p3=prefix[96+lane];
+    int s0=__reduce_add_sync(~0u,p0),s1=__reduce_add_sync(~0u,p1);
+    int s2=__reduce_add_sync(~0u,p2),s3=__reduce_add_sync(~0u,p3);
+    int offset[4]={0,s0,s0+s1,s0+s1+s2};
+    int total=s0+s1+s2+s3, cold=total&65535, need=count;
+    int placed = min(need,cold+(total>>16));
+    int rank[4];
+#pragma unroll
+    for (int u=0;u<4;++u) {
+        int v = local[u]+offset[u]+__reduce_add_sync(~0u,lane<warp?prefix[32*u+lane]:0);
+        local[u]=v&65535;
+        rank[u] = kind[u]==1 ? (v&65535) : cold+(v>>16);
+        if (kind[u] && rank[u]+1 == need) stop = t+1024*u+1;
+    }
+    // Each cold prefix already tells us whether the hand reached
+    // that slot, even before the winning lane publishes the final cut.
+#pragma unroll
+    for (int u=0;u<4;++u) {
+        int j=(hand+t+1024*u)&4095;
+        int k=rank[u];
+        if (!kind[u] || k<placed) {
+            m.slot_stamp[j]=epoch;
+            m.slot_ref[j]=1;
+        } else if (kind[u]==65536 && local[u]<need) m.slot_ref[j]=0;
+        if (kind[u] && k<placed) {
+            m.miss_slot[k]=j;
+            if(old[u]>=0) m.page_table[old[u]]=-1;
+            int b=misses[k];
+            m.slot_block[j]=b;
+            m.page_table[b]=j;
+        }
+    }
+    for (int k=t;k<min(need,4096);k+=1024) {
+        int b=misses[k];
+        m.miss_block[k]=b;
+        if (k>=placed) m.page_table[b]=-1;
+    }
+    __syncthreads();
+    int cut=stop;
+    if (!t) {
+        m.ctl[0]=epoch;
+        m.ctl[1]=(hand+cut)&4095;
+        m.ctl[2]=placed;
+        if (placed<need) ++m.ctl[3];
+        auto c=reinterpret_cast<unsigned long long*>(m.ctl+4);
+        c[0]+=placed; c[1]+=lookups; ++c[2];
+    }
+}
+
+void launch_resolve_fast(KvStreamMap m,const int* ids,const int* steps,int nq,cudaStream_t cs) {
+    if(nq<=2) resolve_fast_kernel<1><<<1,1024,0,cs>>>(m,ids,steps,nq);
+    else if(nq<=4) resolve_fast_kernel<2><<<1,1024,0,cs>>>(m,ids,steps,nq);
+    else resolve_fast_kernel<4><<<1,1024,0,cs>>>(m,ids,steps,nq);
+}
+
+template<int Q>
+__global__ void __launch_bounds__(1024) resolve_cached_kernel(KvStreamMap m,const int* ids,const int* steps,int nq) {
+    __shared__ int used[4096],misses[4096],prefix[128],count,lookups,stop;
+    __shared__ unsigned seen[3201];
+    int t=threadIdx.x,lane=t&31,warp=t>>5;
+    int epoch=m.ctl[0]+1,hand=m.ctl[1];
+    int pre[Q];
+#pragma unroll
+    for(int u=0;u<Q;++u) {
+        int q=(t>>9)+2*u;
+        pre[u]=q<nq?ids[q*9552+(t&511)]:INT_MIN;
+    }
+    int extra=t<2*nq?ids[9552*(t>>1)+512+(t&1)]:INT_MIN;
+    int nn=t<nq?ids[9552*t+514]:0;
+    int4 stamp=reinterpret_cast<const int4*>(m.slot_stamp)[t];
+    int stamps[]={stamp.x,stamp.y,stamp.z,stamp.w};
+    int old[4],ref[4];
+    int4 o=reinterpret_cast<const int4*>(m.slot_block)[t];
+    int4 f=reinterpret_cast<const int4*>(m.slot_ref)[t];
+    old[0]=o.x;old[1]=o.y;old[2]=o.z;old[3]=o.w;
+    ref[0]=f.x;ref[1]=f.y;ref[2]=f.z;ref[3]=f.w;
+    if(!t) count=stop=0;
+#pragma unroll
+    for(int u=0;u<4;++u) {
+
+        used[t+1024*u]=0;
+        if(t+1024*u<3201) seen[t+1024*u]=0;
+    }
+    // Page codes occupy [0,514). The following count includes cross-query duplicates.
+    __syncthreads();
+    auto mark=[&](int code) {
+        if(code>=0) atomicExch(used+code,1);
+        else if(code!=INT_MIN) {
+            int b=~code;
+            unsigned bit=1u<<(b&31);
+            if(!(atomicOr(seen+(b>>5),bit)&bit)) {
+                int index=atomicAdd(&count,1);
+                if(index<4096) misses[index]=b;
+            }
+        }
+    };
+#pragma unroll
+    for(int u=0;u<Q;++u) mark(pre[u]);
+    if(!warp) {
+        int tot=__reduce_add_sync(~0u,nn);
+        if(!lane) lookups=tot;
+        mark(extra);
+    }
+    __syncthreads();
+    // Two disjoint sweeps. Pack counts of cold and referenced candidates
+    // into separate half words. A referenced victim requires a full first pass.
+    int local[4],kind[4],sum=0;
+    __shared__ int base;
+#pragma unroll
+    for(int u=0;u<4;++u) {
+        int j=t*4+u;
+        int k=used[j]?0:(old[u]<0 || !ref[u])?1:65536;
+        local[u]=sum;
+        kind[u]=k;
+        sum+=k;
+    }
+    int part=sum;
+    for(int o=1;o<32;o*=2) {
+        int y=__shfl_up_sync(~0u,part,o);
+        if(lane>=o)part+=y;
+    }
+    if(lane==31)prefix[warp]=part;
+    if(t==hand/4) {
+        int pos=0;
+#pragma unroll
+        for(int u=0;u<4;++u) if(u<(hand&3)) pos+=kind[u];
+        base=part-sum+pos;
+    }
+    __syncthreads();
+    int pv=prefix[lane];
+    int total=__reduce_add_sync(~0u,pv),cold=total&65535,need=count;
+    int off=part-sum+__reduce_add_sync(~0u,lane<warp?pv:0)-base-__reduce_add_sync(~0u,lane<hand/128?pv:0);
+    int placed = min(need,cold+(total>>16));
+
+#pragma unroll
+    for(int u=0;u<4;++u) {
+        int j=4*t+u;
+        int v=local[u]+off+(j<hand?total:0);
+        int k=kind[u]==1?(v&65535):cold+(v>>16);
+        bool take=kind[u] && k<placed;
+        if(kind[u] && k+1==need) stop=j-hand+1;
+        if(!kind[u] || take) stamps[u]=epoch;
+        if(!kind[u] || take || (v&65535)<need) ref[u]=!kind[u] || take;
+        if(take) {
+            if(old[u]>=0) m.page_table[old[u]]=-1;
+            old[u]=misses[k];
+            used[k]=j;
+        }
+    }
+    reinterpret_cast<int4*>(m.slot_block)[t]=make_int4(old[0],old[1],old[2],old[3]);
+    reinterpret_cast<int4*>(m.slot_stamp)[t]=make_int4(stamps[0],stamps[1],stamps[2],stamps[3]);
+    reinterpret_cast<int4*>(m.slot_ref)[t]=make_int4(ref[0],ref[1],ref[2],ref[3]);
+    __syncthreads();
+    for(int k=t;k<min(need,4096);k+=1024) {
+        int b=misses[k];
+        m.miss_block[k]=b;
+        if(k<placed) {
+            int j=used[k];m.miss_slot[k]=j;m.page_table[b]=j;
+        }
+    }
+    int cut=stop;
+    if (!t) {
+        m.ctl[0]=epoch;
+        m.ctl[1]=(hand+cut)&4095;
+        m.ctl[2]=placed;
+        if (placed<need) ++m.ctl[3];
+        auto c=reinterpret_cast<unsigned long long*>(m.ctl+4);
+        c[0]+=placed; c[1]+=lookups; ++c[2];
+    }
+}
+
+void launch_resolve_cached(KvStreamMap m,const int* ids,const int* steps,int nq,cudaStream_t cs) {
+    if(nq<=2) resolve_cached_kernel<1><<<1,1024,0,cs>>>(m,ids,steps,nq);
+    else if(nq<=4) resolve_cached_kernel<2><<<1,1024,0,cs>>>(m,ids,steps,nq);
+    else resolve_cached_kernel<4><<<1,1024,0,cs>>>(m,ids,steps,nq);
+}
+
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
 struct KvResolveMapGroups {
     KvStreamMap map[kKvResolveMaxGroups];
@@ -268,6 +532,12 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
+    kv_stream_resolve_cached(m,slots,host,fmt,ids,steps,n_q,cap,s,stream,nullptr);
+}
+
+void kv_stream_resolve_cached(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                       const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
+                       void* stream, const int32_t* cached) {
     if (n_q <= 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
@@ -281,7 +551,16 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
                              "slot twice\n", (long long) m.n_slots, RT);
         std::exit(1);
     }
-    resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
+    static const bool fast = [] {
+        const char* v = std::getenv("STRATA_QSA_RESOLVE_FAST");
+        return v && std::atoi(v) == 1;
+    }();
+    if (fast && m.n_blocks <= 102402 && m.n_slots == 4096 && cap == 2051 && s.page_size == 4 && n_q <= 8) {
+        static std::atomic<bool> noted{false};
+        if (n_q >= 2 && !noted.exchange(true)) std::fprintf(stderr, "STRATA_QSA_RESOLVE_FAST=1 n=%d\n", int(n_q));
+        if (cached) launch_resolve_cached(m,cached,steps,int(n_q),(cudaStream_t)stream);
+        else launch_resolve_fast(m,ids,steps,int(n_q),(cudaStream_t)stream);
+    } else resolve_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, (int) n_q, (int) cap, (int) s.page_size);
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");

@@ -3897,4 +3897,9 @@ bool pdl_launch_ok(const void* kernel, cudaStream_t stream) {
 }
 #endif
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#include "gdn_pair_sm86.cuh"
+#include "gdn_fast_step_sm86.cuh"
+#endif
+
 }  // namespace strata::kernels

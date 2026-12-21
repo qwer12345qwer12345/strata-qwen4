@@ -303,6 +303,164 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
+// 2B-1 final (plan_B_ungated).  Producer warps 0..7 (TopK + bar.sync 1, 256 + Plan + the thread-255
+// early ring read) and the __syncthreads -> __threadfence_system -> *seq = old + 1 tail are the v4
+// kernel verbatim; the streamer warps 8..31 lose the misses[]/rescan/bar.sync 2, 768/__any_sync gate
+// and the a[] register hoarding: from cycle 0 they push x -> m_x_ as 16B-aligned float4 in one
+// coalesced stride (see the else-branch comment).  Guard unified with verify.cpp's declaration side:
+// STRATA_Q4_OPT && !STRATA_USE_HIP, standalone (no nested #ifdef STRATA_Q4_OPT).
+__global__ void __launch_bounds__(1024, 1) fused_route_plan_doorbell_256x8_kernel(
+    const float* logits, int32_t* ids, float* weights, int n,
+    const int32_t* res, const uint8_t* cache, const unsigned long long* off, long long blob,
+    int32_t* pl, long long cap, const float* x, float* out, int32_t* host_ids, uint32_t* seq, int after) {
+#if __CUDA_ARCH__ >= 800
+    constexpr unsigned full = 0xffffffffu;
+    const int i = threadIdx.x, t = i >> 5, lane = i & 31;
+    __shared__ int s_ids[64], slots[64], prefix[64], subtotal[2];
+    // Single writer on this stream. Overlap the mapped read with routing,
+    // retaining the original release sequence for the incrementing store.
+    __shared__ unsigned old;
+    if (i == 255) old = *(volatile uint32_t*)seq;
+    if (i < 256) {
+        if (t < n) {
+            unsigned v[8];
+            float selected = 0, top = 0;
+            int pick = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float f = logits[t * 256 + lane + 32*j];
+                if (isnan(f)) f = -FLT_MAX;
+                // Precompute monotone keys once. Canonicalize both signed zeros.
+                unsigned b = __float_as_uint(f == 0 ? 0.f : f);
+                v[j] = b ^ ((b >> 31) ? full : 0x80000000u);
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                // Independent max tree, followed by a stable minimum ID.
+                unsigned key = v[0];
+#pragma unroll
+                for (int j = 1; j < 8; ++j) key = max(key,v[j]);
+                unsigned win = __reduce_max_sync(full,key);
+                int id = 256;
+#pragma unroll
+                for (int j = 7; j >= 0; --j)
+                    if (v[j] == win) id = lane + 32*j;
+                int e = __reduce_min_sync(full,id);
+                float f = __uint_as_float(win ^ ((win >> 31) ? 0x80000000u : full));
+                if (!r) top = f;
+                if (r == lane) { selected = f; pick = e; }
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    if (lane + j*32 == e) v[j] = 0x007fffffu; // -inf
+            }
+            if (lane < 8) {
+                int p = t*8 + lane;
+                int slot = res[pick];
+                ids[p] = s_ids[p] = host_ids[p] = pick;
+                slots[p] = slot;
+            }
+            float raw = lane < 8 ? expf(selected - top) : 0.f;
+            float sum = raw;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(full, sum, d);
+            if (lane < 8) weights[t*8+lane] = raw / max(sum, 6.103515625e-5f);
+        }
+        asm volatile("bar.sync 1, 256;" ::: "memory");
+    } else {
+        // plan_B_ungated: no misses[]/rescan/bar.sync 2 gate, no a[] register hoarding - from cycle 0 the
+        // 768 streamer threads push x -> m_x_ as 16B-aligned float4 in one coalesced stride.  At n <= 8 with
+        // typical residency P(window all-hit) ~ 0, so the any-miss gate almost never skips the copy; it only
+        // delays the PCIe stream by the full 256-expert logit rescan.  Always-copy also leaves fresher rows
+        // for the L3 prefetch / router lookahead.  16B alignment of x/out is guaranteed by the host wrapper.
+        const int total_f4 = n * 512;   // N = 2048 floats = 512 float4 per token
+        const float4* __restrict__ x4 = reinterpret_cast<const float4*>(x);
+        float4* __restrict__ out4 = reinterpret_cast<float4*>(out);
+        for (int p = i - 256; p < total_f4; p += 768) {
+            out4[p] = x4[p];
+        }
+    }
+    if (i < (n <= 4 ? 32 : 64)) {
+        int slot = i < n*8 ? slots[i] : -1;
+        int id = slot >= 0 ? s_ids[i] : -1;
+        unsigned mask = __match_any_sync(full, id);
+        int first = t*32 + __ffs(mask)-1, rank = __popc(mask & ((1u<<lane)-1));
+        int count = __popc(mask);
+        if (n > 4) {
+            // Include matches in the opposite half, maintaining input order.
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                int p = (1-t)*32+j;
+                if (p < n*8 && s_ids[p] == id) {
+                    ++count;
+                    if (t) { ++rank; first = min(first,p); }
+                }
+            }
+        }
+        bool leader = slot >= 0 && first == i;
+        int pack = leader ? (count<<16)+1 : 0, sum = pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            int up = __shfl_up_sync(full, sum, d);
+            if (lane >= d) sum += up;
+        }
+        int excl = sum-pack, total = __shfl_sync(full,sum,31);
+        int base = __shfl_sync(full,excl,first & 31);
+        if (n > 4) {
+            prefix[i] = excl;
+            if (lane == 31) subtotal[t] = sum;
+            asm volatile("bar.sync 3, 64;" ::: "memory");
+            base = prefix[first] + (first >= 32 ? subtotal[0] : 0);
+            total = subtotal[0]+subtotal[1];
+        }
+        int* start = pl+4;
+        int* dst = start+cap+1;
+        int* tok = dst+cap;
+        int* ptr = pl+((6+3*cap)&~1ll);
+        if (leader) {
+            int g = base & 65535;
+            ((unsigned long long*)ptr)[g] = (unsigned long long)(cache + (off ? off[slot] : slot*blob));
+            start[g] = base>>16;
+        }
+        if (slot >= 0) {
+            int pos = (base>>16)+rank;
+            dst[pos] = i;
+            tok[pos] = t*4 + lane/8;
+        }
+        if (!i) {
+            pl[0] = total & 65535;
+            pl[1] = ptr[4*cap] = start[total & 65535] = total>>16;
+            pl[2] = 0;
+        }
+    }
+    __syncthreads();
+    if (!i) {
+        __threadfence_system();
+        *(volatile uint32_t*)seq = old + 1u;
+        if (after) __threadfence_system();
+    }
+#endif
+}
+
+bool fused_route_plan_doorbell_256x8(
+    const float* logits, int32_t* ids, float* weights, int n,
+    const int32_t* res, const uint8_t* cache, const unsigned long long* off, long long blob,
+    int32_t* pl, long long cap, const float* x, float* out, int32_t* host_ids, uint32_t* seq, void* stream) {
+    int dev, major;
+    if (!stream || !res || !cache || !pl || !x || !out || !host_ids || !seq ||
+        n < 1 || n > 8 || cap < 8*n || (((uintptr_t)x | (uintptr_t)out) & 15) ||
+        cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 8)
+        return false;
+    static const int after = [] { const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); return int(e && std::atoi(e)); }();
+    fused_route_plan_doorbell_256x8_kernel<<<1,1024,0,(cudaStream_t)stream>>>(
+        logits,ids,weights,n,res,cache,off,blob,pl,cap,x,out,host_ids,seq,after);
+    auto err = cudaGetLastError();
+    if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
+    return true;
+}
+#endif
+
 #ifdef STRATA_Q4_OPT
 void native_router_topk_logits(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 256 * 4) || !valid(ids, (size_t) n_tok * 8 * 4) ||
