@@ -1,6 +1,8 @@
 # OPTIMIZATION_BACKLOG — strata-qwen4 优化作战图（单源）
 
 > 更新：2026-12-21 · 里程碑 M1（tag `m1-c2-gdn-qsa`）· 本文档是长期维护的唯一入口：只记结论与锚点，不堆历史日志。证据原文见 `history` 与 `patches/perf/`。
+>
+> **v0.14.0 记账（2026-12-22）**：`#29 ExpertPool::drain()` ↔ `wait_parked()` 活锁根治（`host_mu_` 18 行最小修复，25,000+ 轮双 host 并发压测通过）与规范化 FHS/cgroup v2 软优先发版基建（`tools/release_v014.sh` / `deploy_v014.sh` / `rollback_v013.sh` + `prod-sm86` preset + `/etc/strata/production.json` 外置）已合入 `main`，tag `v0.14.0`；生产切换待操作员手动执行 deploy。
 
 ## 0. 基线锚点
 
@@ -83,6 +85,10 @@ NCU 摸底（占用/DRAM SOL/寄存器）后再定优化方向；生产已有 `S
 **已存在（勿重复造）**：GPU 采样 · `cudaMemcpyBatchAsync`（`STRATA_DMA_BATCH`，生产=2）· L3 top-4 预取（`STRATA_L3_PF_TOP=4`）· MTP 106K Q4_0 草稿头（`STRATA_MTP_Q4_HEAD=1`、`STRATA_MTP_EXPERTS_Q=q4k`）· `--kv-resident`（非丢上下文缺陷版本）。
 
 **已证伪 / 负收益（带条件）**：GDN 零 `hb` 重算（负收益）· GDN 拆并发全融合（负收益）· adaptive overlap 默认开（RTX 5070 -2.6%、RTX 5090 Laptop -21% 回归 → #2010 改 opt-in）· NT512 在 cc≠12.0/8.9 默认关（未测卡型不自动开）。
+
+**方案 A 锚点（2026-12-21 c2 战役，两案均未采纳/未实现，登记防重查）**：
+- ① **`STRATA_FUSE_HITS` CUDA 移植 → 未采纳**：fused combine 移植后实测 Δ−0.18 ms/w，低于同配置噪声底 ~0.2 ms/w（§6 方法学铁律）；decTPS 与 normTPS 两口径矛盾、Turn-1 SHA 跨窗口分叉（DraftPolicy 时序漂移，HANDOFF_CAMPAIGN2 同陷阱）。锚点：远端 `/home/pc/v013tmp/c2-b2a/b2a.patch`（FUSE_HITS 自证行 + `mtp.hpp` `draft_long_begin/finish` 拆分；目录含 154 行生产同款 `commands` 与 `build.log`）。
+- ② **`sh_reuse_q8`（shared-expert Q8_1 零拷贝复用）→ 未实现（死码依赖）**：门控 `engine/src/core/verify.cpp:3944`（快照行号；战役树 `verify.cpp:3701`）要求 `n >= 9` ∧ `shared_expert_w64_tc_enabled()`；生产 `STRATA_VERIFY_MAX_T=8` 使窗口行数 ≤8，且 w64_tc 家族整文件受 `src/kernels/cuda/moe_tc_kq_w64.cuh:17` 的 `VERIFY_MAX_T > 8` 门控（§3.1 纠偏③）→ 生产构建中该路径恒为死码，启用须先解窗宽门。锚点：`c2-b2a/engine/src/core/verify.cpp`。
 
 ## 6. 2026-12-21 Tier-0 ABBA 附注（M1 生产同款 `c2-clean/strata` + 生产 43+11 env，`agent_bench_c2t.py` 4-turn `answer_room=False` 长答案口径，单变量）
 

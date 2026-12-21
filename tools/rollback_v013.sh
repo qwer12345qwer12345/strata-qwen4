@@ -19,6 +19,9 @@
 #
 # 注意: 还原 unit 即还原其原始形态（含手工 taskset 与旧 --profile 路径）—— 这是"原配置"的忠实语义；
 #       规范化（qwen4.slice 绑核、外置配置、去钩子）是 deploy_v014.sh 的增量，可之后重新执行。
+# 持久化状态: release/deploy 对 v013 的 expert-profile-v013-*.bin / sessions-v013-* 只读不删
+#       （deploy 的迁移仅 cp -a 复制到模型级稳定名，绝不动旧文件），故 v013 切回后无缝续用其
+#       原路径，已学习状态零损坏。本脚本不迁移、不删除任何 /var/lib/strata-prod 文件。
 set -uo pipefail
 
 REL=v014-agentic387-m1-fix29

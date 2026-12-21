@@ -117,6 +117,8 @@ for sw in switches:
     assert env.get(sw) == "1", f"M1 switch missing/not-1 in release config: {sw}"
 assert cfg["expert_profile_save"].startswith("/var/lib/strata-prod/"), "expert_profile_save must be /var/lib/strata-prod"
 assert cfg["slot_save_path"].startswith("/var/lib/strata-prod/"), "slot_save_path must be /var/lib/strata-prod"
+assert "agentic387-qwen4" in cfg["expert_profile_save"] and "agentic387-qwen4" in cfg["slot_save_path"], \
+    "state paths must use model-level stable names (release-decoupled)"
 paths = [cfg["exe"], cfg["cwd"], cfg["tokenizer"], cfg["data_dir"], cfg["log"],
          cfg["expert_profile_save"], cfg["slot_save_path"]] + [a for a in cfg["args"] if a.startswith("/")]
 for p in paths:
@@ -130,6 +132,32 @@ json.load(open(dst))  # re-read what we wrote
 print("config ok:", len(env), "env keys,", len(paths), "absolute paths")
 PY
 chmod 0644 "$CFG"
+
+# ---- 2b. 持久化状态继承（模型级稳定名；绝不删旧文件 = v013 回滚面） ----------------
+# release 配置已指向稳定名（expert-profile-agentic387-qwen4.bin / sessions-agentic387-qwen4）；
+# v013 用发版号名。若新路径不存在而 v013 旧文件存在 → cp -a 继承（保留 strata-prod 属主），
+# 使 v014 续接已学习状态而非冷启动；旧文件原地不动，rollback_v013.sh 无缝可用。
+mapfile -t OLD_PATHS < <(python3 -c '
+import json
+cfg = json.load(open("'"$PREV_DIR"'/data/run-production.json"))
+print(cfg.get("expert_profile_save", ""))
+print(cfg.get("slot_save_path", ""))
+')
+OLD_SAVE=${OLD_PATHS[0]:-}
+OLD_SAVE_DIR=${OLD_PATHS[1]:-}
+SAVE_NEW=$(python3 -c 'import json; print(json.load(open("'"$CFG"'"))["expert_profile_save"])')
+SAVE_DIR_NEW=$(python3 -c 'import json; print(json.load(open("'"$CFG"'"))["slot_save_path"])')
+if [ -n "$OLD_SAVE" ] && [ ! -e "$SAVE_NEW" ] && [ -e "$OLD_SAVE" ]; then
+  cp -a "$OLD_SAVE" "$SAVE_NEW"
+  chown --reference="$OLD_SAVE" "$SAVE_NEW"
+  log "inherited expert profile: $OLD_SAVE -> $SAVE_NEW (owner $(stat -c '%U:%G' "$SAVE_NEW"))"
+fi
+if [ -n "$OLD_SAVE_DIR" ] && [ ! -e "$SAVE_DIR_NEW" ] && [ -d "$OLD_SAVE_DIR" ]; then
+  cp -a "$OLD_SAVE_DIR" "$SAVE_DIR_NEW"
+  chown -R --reference="$OLD_SAVE_DIR" "$SAVE_DIR_NEW"
+  log "inherited session state: $OLD_SAVE_DIR -> $SAVE_DIR_NEW"
+fi
+if [ -e "$SAVE_NEW" ]; then log "expert profile state: $SAVE_NEW"; else log "no expert profile state yet (fresh start)"; fi
 
 # ---- 3. systemd cgroup v2 规范化 ------------------------------------------------
 log "systemd drop-ins (no taskset; qwen4.slice + unit own the cpuset)"

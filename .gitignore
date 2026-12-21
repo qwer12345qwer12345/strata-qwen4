@@ -1,0 +1,9 @@
+# build outputs — release builds are recorded by MANIFEST.json, never committed
+engine/build/
+
+# macOS junk
+.DS_Store
+
+# python bytecode
+__pycache__/
+*.pyc
