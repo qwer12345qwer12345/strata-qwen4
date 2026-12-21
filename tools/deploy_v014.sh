@@ -72,17 +72,19 @@ MAN_SHA=$(python3 -c "import json;print(json.load(open('$REL_DIR/MANIFEST.json')
   || fail "MANIFEST.json unreadable"
 ACT_SHA=$(sha256sum "$REL_DIR/build-cuda13-sm86/strata" | awk '{print $1}')
 [ "$MAN_SHA" = "$ACT_SHA" ] || fail "strata sha256 mismatch vs MANIFEST (packaged=$MAN_SHA actual=$ACT_SHA)"
-# 配置基线校验: 路径全部指向 v014 且为绝对路径
+# 配置基线校验: L2 路径全部 v014-scoped 且绝对; L4 状态路径全部在 /var/lib/strata-prod 下
 python3 - "$REL_DIR/data/run-production.json" "$REL" <<'PY' || fail "release config invalid"
-import json, sys
+import json, os, sys
 cfg = json.load(open(sys.argv[1])); rel = sys.argv[2]
-paths = [cfg["exe"], cfg["cwd"], cfg["tokenizer"], cfg["data_dir"], cfg["log"],
-         cfg["expert_profile_save"], cfg["slot_save_path"]] + [a for a in cfg["args"] if a.startswith("/")]
-import os
-for p in paths:
+rel_paths = [cfg["exe"], cfg["cwd"], cfg["tokenizer"], cfg["data_dir"]] + [a for a in cfg["args"] if a.startswith("/")]
+state_paths = [cfg["log"], cfg["expert_profile_save"], cfg["slot_save_path"]]
+for p in rel_paths + state_paths:
     assert os.path.isabs(p), f"not absolute: {p}"
-    assert f"releases/{rel}" in p, f"path not v014-scoped: {p}"
-print("release config ok:", len(paths), "absolute v014 paths")
+for p in rel_paths:
+    assert f"releases/{rel}" in p, f"release path not v014-scoped: {p}"
+for p in state_paths:
+    assert p.startswith("/var/lib/strata-prod/"), f"state path not under /var/lib/strata-prod: {p}"
+print("release config ok:", len(rel_paths), "release-scoped +", len(state_paths), "L4 state paths")
 PY
 # 拓扑提示（不阻断）: 期望 24 核 0-23（8P+16E）
 ONLINE=$(cat /sys/devices/system/cpu/online 2>/dev/null || echo unknown)

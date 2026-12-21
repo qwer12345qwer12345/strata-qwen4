@@ -266,7 +266,7 @@ if [ "$CUR" != "$MAN_STRATA" ]; then
   mv "build-cuda13-sm86/strata" "build-cuda13-sm86/strata.m1-${CUR:0:8}"
   log "archived non-pure binary as strata.m1-${CUR:0:8}"
 fi
-if [ "$(sha256sum build-cuda13-sm86/strata | awk '{print $1}')" != "$MAN_STRATA" ]; then
+if [ "$(sha256sum build-cuda13-sm86/strata 2>/dev/null | awk '{print $1}')" != "$MAN_STRATA" ]; then
   [ -f build-cuda13-sm86/strata.prev ] || fail "strata.prev missing — cannot restore pure binary"
   cp -a build-cuda13-sm86/strata.prev build-cuda13-sm86/strata.new
   mv -f build-cuda13-sm86/strata.new build-cuda13-sm86/strata

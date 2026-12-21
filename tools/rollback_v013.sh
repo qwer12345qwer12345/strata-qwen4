@@ -49,6 +49,17 @@ log() { echo "[rollback-v013] $*"; }
 if [ -z "$BK" ]; then
   BK=$(ls -1dt /var/lib/strata-prod/pre-v014-* 2>/dev/null | head -1 || true)
 fi
+# 无需回滚门: current 已指 v013、无 v014 drop-in、无备份目录 → deploy 从未落地，服务不动
+DROPIN_PRESENT=0
+for d in /etc/systemd/system/strata-swift.service.d/10-v014-cpuset.conf \
+         /etc/systemd/system/strata-experiment.service.d/10-v014-cpuset.conf \
+         /etc/systemd/system/qwen4.slice.d/10-cpuset.conf; do
+  [ -e "$d" ] && DROPIN_PRESENT=1
+done
+if [ "$(readlink -f "$LINK" 2>/dev/null)" = "$(readlink -f "$PREV_DIR")" ] && [ "$DROPIN_PRESENT" = 0 ] && [ -z "$BK" ]; then
+  log "nothing to roll back: current already -> releases/$PREV, no v014 drop-ins, no backup dir — service untouched"
+  exit 0
+fi
 if [ -n "$BK" ] && [ -d "$BK" ]; then
   log "backup dir: $BK"
 else
@@ -88,12 +99,13 @@ fi
 
 # ---- restore pre-deploy unit/config state ----------------------------------------
 if [ -n "$BK" ]; then
-  for pair in "strata-swift.service:/etc/systemd/system/strata-swift.service" \
-              "strata-experiment.service:/etc/systemd/system/strata-experiment.service" \
-              "strata-qwen4.service.d_90-gyro-aligned.conf:/etc/systemd/system/strata-qwen4.service.d/90-gyro-aligned.conf" \
-              "strata.service.d_zz-cpu-headless-sched.conf:/etc/systemd/system/strata.service.d/zz-cpu-headless-sched.conf"; do
+  # 备份文件名 = deploy 端 `tr / _` 的实际产物（_etc_systemd_system_*），必须逐一对应
+  for pair in "_etc_systemd_system_strata-swift.service:/etc/systemd/system/strata-swift.service" \
+              "_etc_systemd_system_strata-experiment.service:/etc/systemd/system/strata-experiment.service" \
+              "_etc_systemd_system_strata-qwen4.service.d_90-gyro-aligned.conf:/etc/systemd/system/strata-qwen4.service.d/90-gyro-aligned.conf" \
+              "_etc_systemd_system_strata.service.d_zz-cpu-headless-sched.conf:/etc/systemd/system/strata.service.d/zz-cpu-headless-sched.conf"; do
     src="$BK/etc-systemd/${pair%%:*}"; dst="${pair##*:}"
-    if [ -f "$src" ]; then cp -a "$src" "$dst" && log "restored $dst"; fi
+    if [ -f "$src" ]; then cp -a "$src" "$dst" && log "restored $dst"; else log "WARN: $src missing from backup — $dst NOT restored"; fi
   done
   if [ -d "$BK/etc-systemd/qwen4.slice.d" ]; then
     rm -rf /etc/systemd/system/qwen4.slice.d
@@ -111,6 +123,8 @@ rm -f /etc/systemd/system/strata-swift.service.d/10-v014-cpuset.conf \
       /etc/systemd/system/strata-experiment.service.d/10-v014-cpuset.conf \
       /etc/systemd/system/qwen4.slice.d/10-cpuset.conf
 log "v014 drop-ins removed"
+# deploy 新建的空 drop-in 目录顺手移除（rmdir 仅删空目录; swift.service.d 含 90-force-xhigh.conf 会保留）
+rmdir /etc/systemd/system/strata-swift.service.d /etc/systemd/system/strata-experiment.service.d /etc/systemd/system/qwen4.slice.d 2>/dev/null || true
 
 # ---- runtime masks: keep the full online set (engine is taskset-pinned by the restored unit) --
 FULL=$(cat /sys/devices/system/cpu/online 2>/dev/null || echo 0-23)
