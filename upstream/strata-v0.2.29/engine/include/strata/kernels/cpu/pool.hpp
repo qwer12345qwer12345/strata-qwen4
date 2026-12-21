@@ -386,6 +386,18 @@ private:
     alignas(64) std::atomic<uint32_t> sleepers_{0};
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
+    // issue #29 fix: every public host entry (run, run_split, run_split_multi, run_split_multi_native, run_range,
+    // prefetch_next) holds this for the whole call.  Two host threads - e.g. a decode drain and a batched-prefill
+    // layer, both renamed `strata-doorbell` by pool.cpp's thread_local naming - entering the pool at once could
+    // BOTH pass wait_parked's point-in-time "all parked" check and then interleave prepare()/begin_batch()/
+    // publish(): epoch_ skipped two values, done_/head_ were overwritten, the fused barrier's arrival counters
+    // were reused across the two batches without a reset, and one worker spun forever in PhaseArrival::wait
+    // (pool.cpp:91) - the 2026-12-21 production abort: 18 workers parked, 1 in drain, the other host in
+    // wait_parked until kStall (60 s) fired.  The workers never take this lock, so the hot path is untouched;
+    // the only lock taken under it is sleep_mu_ (publish), which no worker holds while waiting for host_mu_.
+    // It is recursive because the entries nest through each other: run_split_multi() chunks through the public
+    // run_split() (pool.cpp:1884), which falls back to the public run() (pool.cpp:1852).
+    std::recursive_mutex host_mu_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data

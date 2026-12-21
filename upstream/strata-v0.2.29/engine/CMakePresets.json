@@ -54,13 +54,54 @@
         "STRATA_PORTABLE": "ON",
         "CMAKE_HIP_ARCHITECTURES": "gfx1100;gfx1201"
       }
+    },
+    {
+      "name": "prod-sm86",
+      "displayName": "Production M1 (RTX 3080 sm_86, q4_lite, CUDA 13.5, ccache)",
+      "description": "镜像生产构建: 远端 /home/pc/strata-opt-batch1/build/CMakeCache.txt + v013tmp/{c2-clean,c2-b2a,c2-b2b1,orch-opt}/commands (154 行实测参数)。要点: (1) CMAKE_CUDA_ARCHITECTURES 必须是裸 '86' —— STRATA_V009_SM86 守卫 (strata_gpu_engine.cmake:623-631) 要求 STREQUAL \"86\", '86-real' 会 FATAL_ERROR, 实测命令行为 --generate-code=arch=compute_86,code=[compute_86,sm_86]; (2) nvcc 不在远端 PATH, 必须绝对路径 /opt/cuda/bin/nvcc (13.5.37); (3) 以下自动派生无需显式 flag: STRATA_CUBLASLT_MXFP8=1 (CUDA>=12.8, cuda.cmake:91), STRATA_HAVE_DFLASH2=1 (strata_gpu_engine.cmake:13), STRATA_HAVE_QWEN35=1 (gpu_engine:670), STRATA_PREFILL_FUSED=1 (cuda.cmake:157), STRATA_KV_FP8=1/KV, STRATA_Q4_OPT=1, STRATA_WITH_LOOP=1 (geometry q4_lite, strata_geometry.cmake:38-74), STRATA_VERIFY_MAX_T=8 (WINDOW_MAX_T=auto 在 CUDA 下解析为 8), STRATA_OWN_CPU_QUANT=1 (默认 ON, CMakeLists:191); (4) 二进制不注入 Git SHA —— 仅 CMakeLists.txt:37 STRATA_VERSION=\"0.1.77\", 源 SHA 与文件校验统一记录在发版 MANIFEST.json (见 docs/RELEASE_CHECKLIST.md 与 tools/release_v014.sh); (5) ccache (4.14.1) 已装于远端, 三个 *_COMPILER_LAUNCHER 启用; (6) 生产引擎占 0-19 —— 构建请经 taskset -c 20-23 + nice 隔离 (2026-12-22 实测: SSH 会话已恢复全 0-23 核, 旧的 20,23 运行时限制已清除)。",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/prod-sm86",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_C_COMPILER": "/usr/bin/cc",
+        "CMAKE_CXX_COMPILER": "/usr/bin/c++",
+        "CMAKE_CUDA_COMPILER": "/opt/cuda/bin/nvcc",
+        "CMAKE_CUDA_ARCHITECTURES": "86",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CUDA_COMPILER_LAUNCHER": "ccache",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_GEOMETRY": "q4_lite",
+        "STRATA_V009_SM86": "ON",
+        "STRATA_Q6K_EXPERTS": "ON",
+        "STRATA_NATIVE_EXPERTS": "ON",
+        "STRATA_WINDOW_MAX_T": "auto",
+        "STRATA_PORTABLE": "OFF",
+        "STRATA_EXPERIMENTAL_SM60": "OFF",
+        "STRATA_BUILD_TESTS": "OFF",
+        "STRATA_BUILD_CONVERSATION_TESTS": "OFF",
+        "STRATA_BUILD_HY4": "OFF",
+        "STRATA_BUILD_HY4_FLASH": "OFF",
+        "STRATA_BUILD_LING32": "OFF",
+        "STRATA_BUILD_SPLIT": "OFF",
+        "STRATA_BUILD_INKLING": "ON",
+        "STRATA_BUILD_INKLING2": "ON",
+        "STRATA_KEEP_SYMBOLS": "OFF"
+      }
     }
   ],
   "buildPresets": [
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
-    { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
+    { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 },
+    {
+      "name": "prod-sm86",
+      "configurePreset": "prod-sm86",
+      "displayName": "Build strata (production target)",
+      "description": "生产目标 target=strata (engine_targets.sh 同口径; STRATA_MMQ=ON 时才加 strata_kq, 生产 cache 未开)。jobs 缺省=可见核数; 生产引擎占 0-19, 构建建议 taskset -c 20-23 + nice -n 19 隔离。",
+      "targets": ["strata"]
+    }
   ],
   "testPresets": [
     {

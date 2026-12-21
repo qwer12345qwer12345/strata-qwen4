@@ -1803,6 +1803,7 @@ void ExpertPool::ready_drain(int diagnostic_worker) {
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
+    std::lock_guard<std::recursive_mutex> lk(host_mu_);
     if (n_tasks <= 0 || fn == nullptr) return;
     if (n_ <= 0 || n_tasks == 1) {
         for (int i = 0; i < n_tasks; ++i) fn(ctx, i);
@@ -1848,6 +1849,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
 }
 
 void ExpertPool::run_split(ExpertJob* jobs, int n) {
+    std::lock_guard<std::recursive_mutex> lk(host_mu_);
     if (n <= 0) return;
     if (n > kMaxSplit || n_ == 1 || expert_oracle_q8_0_enabled()) { run(jobs, n); return; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -1868,6 +1870,7 @@ int ExpertPool::phase_tasks(int64_t rows) const {
 }
 
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
+    std::lock_guard<std::recursive_mutex> lk(host_mu_);
     if (n <= 0) return;
     if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
         // one token at a time through the single-token path (the oracle contract has no multi kernel)
@@ -1907,6 +1910,7 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, NativeArithmetic arithmetic) {
+    std::lock_guard<std::recursive_mutex> lk(host_mu_);
     if (n <= 0) return;
     OrchScope scope(this, static_slices_);
     thread_local bool doorbell_named = false;
@@ -2001,6 +2005,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 }
 
 void ExpertPool::prefetch_next(const L3Prefetch& q, const float* x, const int32_t* res_row) {
+    std::lock_guard<std::recursive_mutex> lk(host_mu_);
     if (!static_slices_ || q.router == nullptr || q.nt <= 0 || q.top <= 0 || !q.blob) return;
     wait_parked("before a prefetch");
     pfq_ = q;
@@ -2149,6 +2154,7 @@ void ExpertPool::prefetch_task(int j) {
 }
 
 void ExpertPool::run(ExpertJob* jobs, int n) {
+    std::lock_guard<std::recursive_mutex> lk(host_mu_);
     if (n <= 0) return;
     if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
         for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);

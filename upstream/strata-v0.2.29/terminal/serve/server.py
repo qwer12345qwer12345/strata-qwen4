@@ -5086,6 +5086,8 @@ class Service:
         wins; of the other names the first in that order does.  0 (or less) means no budget, so a request can
         turn a configured one off.  ValueError (a 400) for anything that is not a whole number."""
         req = req if isinstance(req, dict) else {}
+        if self.force_xhigh():
+            req = {}
         value = req.get("reasoning_budget_tokens")
         for alias in ("thinking_token_budget", "thinking_budget", "thinking_budget_tokens"):
             if value is None:                            # a null does not hide the other names
@@ -5631,15 +5633,62 @@ class Service:
                 print(f"[strata] could not save the shared settings: {e}", flush=True)
         return self.shared
 
+    def force_xhigh(self):
+        import os
+        return os.environ.get("STRATA_FORCE_EFFORT") == "xhigh"
+
+    def force_xhigh_request(self, req, api):
+        if not self.force_xhigh():
+            return req
+
+        req = dict(req)
+
+        # 客户端不得独立降低思考预算
+        for key in (
+            "reasoning_budget_tokens",
+            "thinking_token_budget",
+            "thinking_budget",
+            "thinking_budget_tokens",
+            "strata_default_thinking_budget",
+        ):
+            req.pop(key, None)
+
+        if api == "openai":
+            req["reasoning_effort"] = "xhigh"
+            ctk = req.get("chat_template_kwargs")
+            if isinstance(ctk, dict) or not ctk:
+                ctk = dict(ctk or {})
+                ctk.pop("thinking_mode", None)
+                ctk["reasoning_effort"] = "xhigh"
+                ctk["enable_thinking"] = True
+                req["chat_template_kwargs"] = ctk
+
+        elif api == "anthropic":
+            req.pop("thinking", None)
+            out = req.get("output_config")
+            out = dict(out) if isinstance(out, dict) else {}
+            out["effort"] = "xhigh"
+            req["output_config"] = out
+
+        elif api == "responses":
+            reasoning = dict(req.get("reasoning") or {})
+            reasoning["effort"] = "xhigh"
+            req["reasoning"] = reasoning
+
+        return req
+
     def effort_default(self) -> str | None:  # (see also thinking_level_line, the start-up line that says the same)
         """The thinking level of a request that names none: the Chat settings shared with apps first, then the config's
         "reasoning_effort" (#1641).  Every API reads it here (the Responses API did not: 0.1.44.1).  Inkling-2-Mini
         too (#7035; it used to return None here, from the time it could not think): a request that names a level and
         finds none here gets inkling_dialect.DEFAULT_EFFORT (low, or STRATA_INKLING_EFFORT)."""
+        if self.force_xhigh():
+            return "xhigh"
         return self.shared.get("reasoning_effort") or self.config_effort
 
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
+        req = self.force_xhigh_request(req, api)
         s = self.shared
         effort = self.effort_default()
         if not s and not effort:
@@ -5940,6 +5989,9 @@ class Service:
         if getattr(self, "ling32", False):            # Ling's template thinks when `enable_thinking` is missing: it is always passed (serve/ling32_dialect.py)
             return self.template.render(messages, tools=tools, **ling32_dialect.template_kwargs(kwargs))
         if getattr(self, "family", None) == "qwen4":   # Qwen4-35B-A3B: its own levels (serve/qwen4_dialect.py); the history is at the request's level, no effort-end rewrite
+            if self.force_xhigh():
+                if kwargs.get("reasoning_effort") != "xhigh" or kwargs.get("enable_thinking") is False:
+                    raise ValueError("STRATA_FORCE_EFFORT: only xhigh is permitted")
             return self.template.render(messages, tools=tools, **qwen4_dialect.template_kwargs(kwargs))
         if self.inkling:                               # Inkling-2-Mini: the request's thinking level reaches the template; level 0 skips the thinking turn at the prompt boundary (#6612, #6620, #6627)
             tk = inkling_dialect.template_kwargs(kwargs)
@@ -8370,6 +8422,10 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
+            if path in ("/load","/unload","/v1/load","/v1/unload","/v1/vram","/config","/settings"):
+                self.close_connection = True
+                self._json(403, {"error":{"message":"Managed by Strata Manager"}})
+                return
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
             if path == "/settings":
@@ -9137,6 +9193,7 @@ def make_handler(svc: Service):
 
         def _responses_prepare(self, req, cancel=None):
             responses_api.check_request(req)
+            req = svc.force_xhigh_request(req, "responses")
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             force = svc.force_text(forced_call(req.get("tool_choice"), tools))   # "required" / {"type": "function", "name": N}
@@ -9247,7 +9304,7 @@ def make_handler(svc: Service):
             ctx_limit = int(getattr(svc.engine, "max_context", 0) or 0)
             req_max = token_limit(req.get("max_tokens"), "max_tokens") or 0
             near_limit = bool(ctx_limit >= 32768 and len(ids) >= int(ctx_limit * 0.85))
-            if thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
+            if not svc.force_xhigh() and thinking and not asked_thinking and near_limit and kw.get("enable_thinking") is not False:
                 kw_no_think = {**kw, "enable_thinking": False}
                 try:
                     ids, thinking, max_new = svc.prepare(messages, tools, kw_no_think, req_max, force=force, req=req, cancel=cancel)
@@ -10558,6 +10615,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                 return 6                                # the finally below closes everything once
         if event_sink is not None:
             notify_lifecycle("ready", record)
+        if os.getenv("NOTIFY_SOCKET"):
+            import socket as _sd
+            with _sd.socket(_sd.AF_UNIX, _sd.SOCK_DGRAM) as _n:
+                _n.connect(os.environ["NOTIFY_SOCKET"].replace("@", chr(0), 1))
+                _n.send(b"READY=1")
         while True:
             time.sleep(1)                               # Windows never delivers Ctrl+C to an untimed Event.wait()
     except KeyboardInterrupt:
@@ -10566,24 +10628,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print("\n[strata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
     finally:
         cancelled = 0
-        if a.shutdown_timeout is not None:
-            pending = svc.begin_drain()
-            notify_lifecycle("draining", {"instance_id": svc.instance_id,
-                                          "pending_requests": pending,
-                                          "deadline_s": a.shutdown_timeout})
-            if pending:
-                print(f"[strata] draining {pending} inference call(s) for up to {a.shutdown_timeout:g} s ...",
-                      flush=True)
-            pending = svc.wait_for_drain(a.shutdown_timeout)
-            if pending:
-                cancelled = svc.cancel_owned_requests()
-                print(f"[strata] drain deadline expired; cancelling {cancelled} owned request(s) ...", flush=True)
-                svc.wait_for_drain(5)
-                drained = False
-        else:
-            # #6055: without --shutdown-timeout there is no wait, but a request that arrives while the engine closes is
-            # still refused (503 server_draining, retry elsewhere) instead of being accepted and cut off with 0 tokens
-            svc.begin_drain()
+        pending = svc.begin_drain()
+        print(f"[manager] draining {pending} call(s)", flush=True)
+        with svc.admission_changed:
+            svc.admission_changed.wait_for(lambda: svc.admission_reserved == 0)
         closers =[httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
                    hub.close if hub is not None else None]
         try:

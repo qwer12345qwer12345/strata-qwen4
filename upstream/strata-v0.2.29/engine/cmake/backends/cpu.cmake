@@ -616,6 +616,13 @@ if(STRATA_BUILD_TESTS)
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE strata_kernels_cpu)
   add_test(NAME pool_stress COMMAND pool_stress 20)
+  # issue #29 (fix regression): TWO host threads in the pool at once under the production fused profile -
+  # pre-fix both pass wait_parked's point-in-time check and livelock (PhaseArrival::wait); post-fix they
+  # serialize on host_mu_ and every round stays bitwise the single-host reference
+  add_executable(pool_dualhost_test src/kernels/cpu/pool_dualhost_test.cpp)
+  target_link_libraries(pool_dualhost_test PRIVATE strata_kernels_cpu)
+  add_test(NAME pool_dualhost_test COMMAND pool_dualhost_test 5000)
+  set_tests_properties(pool_dualhost_test PROPERTIES TIMEOUT 1800)
 
   # #795: nothing an AVX2-only CPU can reach may hold AVX-512 / AVX-VNNI-class instructions.  (1) the linked test binary
   # (every CPU kernel file plus ggml-cpu; on Linux, the kernel library) is disassembled and any function with such instructions must be a kernel of
