@@ -4060,6 +4060,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
+#if defined(STRATA_Q6K_EXPERTS) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+                if (vram && gy == 0 && K == 8 && sm86_q6k_resident(L, gp, gs, gn, p_dst, p_tok, cap,
+                        nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs)) return;
+#endif
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
             } else {

@@ -3,6 +3,8 @@
 > 更新：2026-12-21 · 里程碑 M1（tag `m1-c2-gdn-qsa`）· 本文档是长期维护的唯一入口：只记结论与锚点，不堆历史日志。证据原文见 `history` 与 `patches/perf/`。
 >
 > **v0.14.0 记账（2026-12-22）**：`#29 ExpertPool::drain()` ↔ `wait_parked()` 活锁根治（`host_mu_` 18 行最小修复，25,000+ 轮双 host 并发压测通过）与规范化 FHS/cgroup v2 软优先发版基建（`tools/release_v014.sh` / `deploy_v014.sh` / `rollback_v013.sh` + `prod-sm86` preset + `/etc/strata/production.json` 外置）已合入 `main`，tag `v0.14.0`；生产切换待操作员手动执行 deploy。
+>
+> **v0.15.0 记账（2026-12-22）**：合入 `STRATA_SM86_Q6K_FAST=1`（默认关闭）—— v12-B 常驻 MoE `UD-Q6_K_XL` 直读核（`moe_q6k_sm86.cuh` 新文件 + `iq_kernels.cu/.hpp`/`verify.cpp:4064` 共 13 行守卫增量）：GU `gu_stream_q6k<256,32,64,true,2>`(T=1, 64r)/`<256,16,64,true,4>`(T≥2, 64r) + down `direct_q6<128,16,true,48,true,2>`(48r) `REG_MAX_N=2` 全寄存器 RegAct 缓存（顺序累加防 FMA 收缩，与 `Split<14>::apply` 比特等价）；`g_arrivals[64*16]` 4 KB 自复位原子计数（后到 CTA 清零，resident 去 per-launch memset）；0 新增常驻 VRAM（复用 mode-8 scratch 分区）。20E NCU：GU 49.22 µs（纯读 45.57 的 92.6%）、down 26.40 µs（纯读 25.57 的 96.8%），全核 0 spill / STACK=0 / LOCAL=0。4-Turn CUDA Graph ABBA（`b51abce`，生产 43+11 env，`answer_room=False` 长答案口径）：T2+T3 wall −7.0%（−0.416 s，4/4 成对全胜）、decTPS 194.1→210.6（+8.5%）、GPU-reach 5.96→5.70 ms/w（−0.26，4/4 分离；T2+T3 子集 −0.31）、hit% −0.45pp、PeakVRAM +2 MiB。冠军存档 `exp/moe-q6k-v12` @ `b51abce`；探针分支 v11/v13/v14 均证伪（§5 锚点）。发版基建：`tools/release_v015.sh` / `deploy_v015.sh` / `rollback_v014.sh`（tag `v0.15.0`，生产切换待操作员手动执行）。
 
 ## 0. 基线锚点
 
@@ -85,6 +87,11 @@ NCU 摸底（占用/DRAM SOL/寄存器）后再定优化方向；生产已有 `S
 **已存在（勿重复造）**：GPU 采样 · `cudaMemcpyBatchAsync`（`STRATA_DMA_BATCH`，生产=2）· L3 top-4 预取（`STRATA_L3_PF_TOP=4`）· MTP 106K Q4_0 草稿头（`STRATA_MTP_Q4_HEAD=1`、`STRATA_MTP_EXPERTS_Q=q4k`）· `--kv-resident`（非丢上下文缺陷版本）。
 
 **已证伪 / 负收益（带条件）**：GDN 零 `hb` 重算（负收益）· GDN 拆并发全融合（负收益）· adaptive overlap 默认开（RTX 5070 -2.6%、RTX 5090 Laptop -21% 回归 → #2010 改 opt-in）· NT512 在 cc≠12.0/8.9 默认关（未测卡型不自动开）。
+
+**Q6_K 常驻直读核路线证伪锚点（2026-12-22，`bench_q6k` 同场双向 20E，冠军 = AoS `v12-B`；细节：`SUMMARY_v13.md`/`SUMMARY_v14.md` @ 探针分支）**：
+- `v11`（105-word SMEM 暂存使 GU MIO 翻倍 `3.09→6.05`；`down` `out_s` 合并写虽 8× 降 ST 但 L2 已吸收写扇区，额外屏障净亏）；
+- `v13`（Matrix-Wide SoA 拆 4 平面相隔 512–832 KB，撕裂 DRAM Row Buffer 且多指针挤穿 `down` 48-reg 悬崖、重排 100.8 µs/专家）；
+- `v14`（Tile32-Local SoA 虽做到 48-reg 与 3.92 µs/专家原地重排，但实证 MIO 已被 DRAM 延迟掩盖、单指针 IMAD 拉高 `down` math 停顿 `0.58→1.07`、换槽重排税无法摊销——确认 AoS `v12-B` 已达实用天花板）。
 
 **方案 A 锚点（2026-12-21 c2 战役，两案均未采纳/未实现，登记防重查）**：
 - ① **`STRATA_FUSE_HITS` CUDA 移植 → 未采纳**：fused combine 移植后实测 Δ−0.18 ms/w，低于同配置噪声底 ~0.2 ms/w（§6 方法学铁律）；decTPS 与 normTPS 两口径矛盾、Turn-1 SHA 跨窗口分叉（DraftPolicy 时序漂移，HANDOFF_CAMPAIGN2 同陷阱）。锚点：远端 `/home/pc/v013tmp/c2-b2a/b2a.patch`（FUSE_HITS 自证行 + `mtp.hpp` `draft_long_begin/finish` 拆分；目录含 154 行生产同款 `commands` 与 `build.log`）。

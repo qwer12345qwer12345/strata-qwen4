@@ -91,6 +91,12 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
                                const void* sh_gate, const void* sh_up, const void* sh_down, void* sh_hq, float* sh_out,
                                int sh_ntok, void* stream);
 
+#if defined(STRATA_Q6K_EXPERTS) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+bool sm86_q6k_resident(const NativeExpertLayout& L, const unsigned long long* weights, const int32_t* start,
+                       const int32_t* count, const int32_t* dst, const int32_t* tok, int64_t cap,
+                       const void* x, void* scratch, float* out, void* stream);
+#endif
+
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
