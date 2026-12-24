@@ -33,6 +33,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
+#include "strata/platform/cpu_relax.hpp"   // strata_cpu_pause(): the fused path's phase barriers spin on it
 
 #include <atomic>
 #include <cstdio>
@@ -102,6 +103,15 @@ struct CpuTopology {
     int logical = 0;
     bool layout_known = true;
     double cpu_quota = 0;
+    /// Per-worker hardware capacity and P/E flag, PARALLEL to `worker_cores` (worker_caps[i] <= 0: unknown;
+    /// worker_is_e[i]: 1 an efficiency core, 0 a performance core).  Read once, in detect_cpu_topology_impl, from the
+    /// same `cpu_capacity` / hybrid-PMU pass that places the workers; the pool's P/E-weighted row slices (`orch_`)
+    /// consume them, so nothing re-reads /sys.  Empty when the placement was overridden (--pool-cores) or the
+    /// platform does not report capacity.
+    std::vector<long> worker_caps;
+    std::vector<uint8_t> worker_is_e;
+    long host_cap = -1;            ///< the host core's capacity (-1: unknown)
+    uint8_t host_is_e = 0;         ///< 1: the host core is an efficiency core
 };
 
 /// The description plan_pool_workers() takes, from a detected topology.
@@ -276,6 +286,10 @@ public:
         const int p_avail = topo_.host_core >= 0 ? topo_.p_cores - 1 : topo_.p_cores;
         return n_ > p_avail;
     }
+    /// True when the pool's static row slices are P/E-weighted (the hybrid capacity weighting is on and the lanes'
+    /// weights are not all equal).  The L3 prefetch auto-default treats a weighted pool as no longer "hybrid mixed"
+    /// (the weighting removes the E-core stall that made equal slices pathological), so it may be unlocked there.
+    bool pe_weighted() const noexcept { return orch_.enabled && pe_weighted_; }
     /// The next layer's prefetch: its router (n_expert x n_embd BF16), the expert layout, how many experts the window's
     /// tokens route to (k) and how many non-resident ones to read (top), and the RAM blob of an expert (null: skip it).
     struct L3Prefetch {
@@ -333,7 +347,53 @@ private:
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
-    void native_rows(int e, int r0, int r1);
+    /// `force_down`: run the DOWN rows even while `mode_ == 5` (the fused path's down sub-phase).  Every `mode_ == 5`
+    /// test below it is guarded by `!force_down`, so the fused down stage takes the down kernel for every format.
+    void native_rows(int e, int r0, int r1, bool force_down = false);
+    /// Build the P/E-weighted scheduling state (`orch_`) once, from the detected per-core capacity.  Called in the
+    /// constructor, after `topo_`/`n_`/`pinned_` are final; never in start_workers().  Reads no /sys.
+    void init_orch();
+    /// One phase barrier of the fused gate/up -> quant -> down path: every lane arrives once, the last releases all.
+    struct alignas(64) PhaseArrival {
+        std::atomic<int> arrived{0};
+        void wait(int total) {
+            if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 != total)
+                while (arrived.load(std::memory_order_acquire) != total) strata_cpu_pause();
+        }
+    };
+    /// The P/E-weighted row scheduling state (the old repo's B4 "orch"), folded into the pool as a private member:
+    /// `prefix` is each lane's cumulative weight, `gate`/`down` the two native phases' per-lane row cuts.  Built once
+    /// by init_orch() from the detected capacity; read by the workers in drain() and prefetch_task().  No global
+    /// registry, no OrchScope, no per-call /sys read.
+    struct OrchState {
+        PhaseArrival gu, quant;
+        bool enabled = false;   ///< weighted slices, fuse or join is active
+        bool join = false;      ///< STRATA_POOL_HOST_JOIN: the host thread is lane n_
+        bool fuse = false;      ///< STRATA_POOL_FUSE_PHASES: gate/up -> quant -> down in one phase
+        int lanes = 0;          ///< n_ + (join ? 1 : 0)
+        int nb = 0;             ///< the current batch's expert count (set by prepare)
+        std::vector<double> prefix;   ///< cumulative weights, prefix[0] = 0, size lanes + 1
+        std::vector<int> gate;        ///< gate/up row cuts, size lanes + 1
+        std::vector<int> down;        ///< down row cuts, size lanes + 1
+        /// Per-lane row cuts of a phase of `rows` rows: lane i computes [b[i], b[i+1]), b[i] = rows*prefix[i]/prefix.back().
+        void cuts(std::vector<int>& b, int rows) const {
+            if (!b.empty() && b.back() == rows) return;
+            b.resize((size_t) lanes + 1);
+            for (int i = 0; i < lanes; ++i)
+                b[(size_t) i] = (int) (rows * prefix[(size_t) i] / prefix.back());
+            b[(size_t) lanes] = rows;
+        }
+        /// Prepare the batch: its expert count, the two phases' cuts, and reset the fused path's barriers.
+        void prepare(const NativeFmt& f, int n) {
+            nb = n;
+            cuts(gate, (int) f.n_ff);
+            cuts(down, (int) f.n_embd);
+            gu.arrived.store(0, std::memory_order_relaxed);
+            quant.arrived.store(0, std::memory_order_relaxed);
+        }
+    };
+    OrchState orch_;
+    bool pe_weighted_ = false;   ///< the lanes' weights are not all equal (set by init_orch)
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)

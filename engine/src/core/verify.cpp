@@ -3074,7 +3074,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // q8_tc_decode NEW (release): #1 GDN qkv+z fusion, np2 {C, ZV}, K=n_embd, T=1..8.
                 // Non-0-ULP dense multi-proj; yields to exact_v2 opt-in + STRATA_Q8_TC_DECODE kill-switch inside eligible.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-                if (!gdn_qkvz_fused && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8) {
+                if (!gdn_qkvz_fused && n >= 2 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8) {
                     const void* Wq[2] = { wqkv->native_data, wg->native_data };
                     float* Yq[2] = { qkv + (size_t) tb * C, z_ + (size_t) tb * ZV };
                     const int Nq[2] = { (int) C, (int) ZV };
@@ -3546,7 +3546,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
                     // q8_tc_decode NEW (release): T=1..8 non-0-ULP dense multi-proj (bm16/bm8 TC).
                     // Yields to exact_v2 opt-in (STRATA_Q8_TC_EXACT_V2) + kill-switch STRATA_Q8_TC_DECODE inside eligible.
-                    if (!qsa_qkv_fused && n >= 1 && n <= 8 &&
+                    if (!qsa_qkv_fused && n >= 2 && n <= 8 &&
                         wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
                         const void* Wq[3] = { wq->native_data, wk->native_data, wv->native_data };
                         float* Yq[3] = { qfull_ + (size_t) tb * NH * 2 * HD,
