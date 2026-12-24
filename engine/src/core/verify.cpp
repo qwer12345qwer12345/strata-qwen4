@@ -71,6 +71,7 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/q8_tc_decode.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -3070,6 +3071,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
+                // q8_tc_decode NEW (release): #1 GDN qkv+z fusion, np2 {C, ZV}, K=n_embd, T=1..8.
+                // Non-0-ULP dense multi-proj; yields to exact_v2 opt-in + STRATA_Q8_TC_DECODE kill-switch inside eligible.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                if (!gdn_qkvz_fused && n >= 1 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8) {
+                    const void* Wq[2] = { wqkv->native_data, wg->native_data };
+                    float* Yq[2] = { qkv + (size_t) tb * C, z_ + (size_t) tb * ZV };
+                    const int Nq[2] = { (int) C, (int) ZV };
+                    gdn_qkvz_fused = strata::kernels::q8_tc_decode_multi(Wq, Yq, Nq, 2, xq_, (int) N, n, cs, "q8_tc_dec_multi");
+                }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                 if (n > 16 && n <= 32 && wqkv->native_type == 8 && wg->native_type == 8) {
                     gdn_qkvz_fused = strata::kernels::native_t32_dense_exact_q8_multi(
@@ -3532,6 +3543,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 bool qsa_qkv_fused = false;
                 auto try_fuse_qsa_qkv = [&]() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                    // q8_tc_decode NEW (release): T=1..8 non-0-ULP dense multi-proj (bm16/bm8 TC).
+                    // Yields to exact_v2 opt-in (STRATA_Q8_TC_EXACT_V2) + kill-switch STRATA_Q8_TC_DECODE inside eligible.
+                    if (!qsa_qkv_fused && n >= 1 && n <= 8 &&
+                        wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
+                        const void* Wq[3] = { wq->native_data, wk->native_data, wv->native_data };
+                        float* Yq[3] = { qfull_ + (size_t) tb * NH * 2 * HD,
+                                         kcur_ + (size_t) tb * NKV * HD,
+                                         vcur_ + (size_t) tb * NKV * HD };
+                        const int Nq[3] = { (int) (NH * 2 * HD), (int) (NKV * HD), (int) (NKV * HD) };
+                        qsa_qkv_fused = strata::kernels::q8_tc_decode_multi(
+                            Wq, Yq, Nq, 3, xq_, (int) N, n, cs, "q8_tc_dec_multi");
+                    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
                     if (!qsa_qkv_fused && n > 16 && n <= 32 &&
                         wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {

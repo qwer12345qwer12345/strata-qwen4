@@ -40,6 +40,7 @@
 #include "strata/core/r9700_q4.hpp"
 #include "strata/core/kqp_amd.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
+#include "strata/kernels/q8_tc_decode.hpp"
 #include <atomic>
 
 #include <cuda_fp16.h>
@@ -1908,6 +1909,22 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     }
     if (!w64_tc_ran) {
 #endif
+    bool sh_q8tc_done = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    // q8_tc_decode NEW2-FP16 shared-expert chain (release): fused gate+up+SwiGLU -> FP16 H16 -> down.
+    // gate_logit=nullptr: the scalar gate is applied exactly once later (in the combine when gate_deferred,
+    // else by launch_sigmoid_scale_rows below). This block replaces ONLY gate/up/swiglu/down, never the gate.
+    // H16 aliases the FP32 gate scratch ([n_tok,512] f32 = 16 KiB >= H16 8 KiB): 0 new VRAM.
+    if (nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 && n_tok >= 1 && n_tok <= 8
+#ifdef STRATA_WITH_LOOP
+        && !has_sh_lora
+#endif
+        ) {
+        sh_q8tc_done = strata::kernels::q8_tc_decode_shexp(
+            nw.gate_data, nw.up_data, nw.down_data, x_q8_1, gate, out,
+            n_tok, (int) n_embd, (int) n_ff, cs, nullptr);
+    }
+#endif
     bool gu_w32_done = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && (STRATA_VERIFY_MAX_T > 16)
     if (n_tok > 16 && n_tok <= 32 && nw.gate_type == 8 && nw.up_type == 8) {
@@ -1918,7 +1935,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
             nullptr, nullptr, 0, stream);
     }
 #endif
-    if (!gu_w32_done) {
+    if (!gu_w32_done && !sh_q8tc_done) {
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.

@@ -1,0 +1,120 @@
+// ============================================================================
+// q8_tc_decode.cu - single translation unit that compiles the q8_tc_decode
+// device header and provides the non-inline host wrappers declared in
+// strata/kernels/q8_tc_decode.hpp. The .cuh is included ONLY here (its
+// __global__ kernels must not be duplicated across TUs).
+// ============================================================================
+#include "q8_tc_decode.cuh"
+#include "strata/kernels/q8_tc_decode.hpp"
+#include "strata/core/dispatch_stats.hpp"
+
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+namespace strata {
+namespace kernels {
+
+namespace {
+
+std::once_flag g_q8tc_init_once;
+
+inline bool q8tc_env_on(const char* name) {
+    const char* v = std::getenv(name);
+    if (v == nullptr) return true;                 // default on
+    if (v[0] == '\0') return false;                // empty = off
+    return !(v[0] == '0' && v[1] == '\0');         // "0" = off
+}
+
+inline bool q8tc_exact_v2_optin() {
+    // exact_v2 0-ULP path is opt-in via STRATA_Q8_TC_EXACT_V2=1|2|3.
+    // When opted-in we MUST yield (never override explicit exact mode).
+    const char* v = std::getenv("STRATA_Q8_TC_EXACT_V2");
+    if (v == nullptr) return false;
+    return !(v[0] == '0' && v[1] == '\0');
+}
+
+inline bool q8tc_aligned(const void* p, size_t a) {
+    return (reinterpret_cast<uintptr_t>(p) % a) == 0;
+}
+
+}  // namespace
+
+void q8_tc_decode_init() {
+    std::call_once(g_q8tc_init_once, [] {
+        (void)init_q8_tc_decode();
+    });
+}
+
+bool q8_tc_decode_eligible(int K, int T, const void* X,
+                           const void* const* W, float* const* Y, int num_proj) {
+    if (!q8tc_env_on("STRATA_Q8_TC_DECODE")) return false;   // kill-switch
+    if (q8tc_exact_v2_optin()) return false;                 // yield to exact_v2
+    if (T < 1 || T > 8) return false;
+    if (K <= 0 || (K & 31) != 0) return false;
+    if (num_proj < 1 || num_proj > 3) return false;
+    // SM gate: >= 80 (Ampere+). init caches g_sm_count; query lazily if needed.
+    int sm = q8_tc_decode::g_sm_count;
+    if (sm == 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
+            return false;
+    }
+    if (sm < 80) return false;
+    if (X != nullptr && !q8tc_aligned(X, 4)) return false;
+    for (int i = 0; i < num_proj; ++i) {
+        if (!q8tc_aligned(W[i], 16)) return false;
+        if (!q8tc_aligned(Y[i], 4)) return false;
+    }
+    return true;
+}
+
+bool q8_tc_decode_multi(const void* const* W, float* const* Y, const int* N,
+                        int num_proj, const void* X, int K, int T,
+                        cudaStream_t stream, const char* note) {
+    if (!q8_tc_decode_eligible(K, T, X, W, Y, num_proj)) return false;
+    q8_tc_decode_init();
+    Q8MultiProjDesc d;
+    d.num_proj = num_proj;
+    for (int i = 0; i < num_proj; ++i) { d.W[i] = W[i]; d.Y[i] = Y[i]; d.N[i] = N[i]; }
+    for (int i = num_proj; i < 3; ++i) { d.W[i] = nullptr; d.Y[i] = nullptr; d.N[i] = 0; }
+    if (launch_q8_tc_decode(d, X, K, T, stream) != cudaSuccess) return false;
+    if (note != nullptr) strata::dispatch::Stats::get().note(note);
+    return true;
+}
+
+bool q8_tc_decode_shexp(const void* Wg, const void* Wu, const void* Wd,
+                        const void* Xq81, void* H16, float* Y, int T,
+                        int n_embd, int n_ff, cudaStream_t stream,
+                        const float* gate_logit) {
+    if (!q8tc_env_on("STRATA_Q8_TC_DECODE")) return false;
+    if (T < 1 || T > 8) return false;
+    if (n_ff != 512) return false;                 // gu kernel hardcodes n_ff=512
+    if (n_embd <= 0 || (n_embd & 15) != 0) return false;   // down grid = n_embd/16
+    if (q8tc_exact_v2_optin()) return false;                // yield to exact_v2 0-ULP opt-in
+    int sm = q8_tc_decode::g_sm_count;
+    if (sm == 0) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return false;
+    }
+    if (sm < 80) return false;                              // HMMA m16n8k16 f32 requires sm_80+
+    if (!q8tc_aligned(Wg, 16) || !q8tc_aligned(Wu, 16) || !q8tc_aligned(Wd, 16)) return false;
+    if (!q8tc_aligned(Xq81, 4) || !q8tc_aligned(Y, 4) || !q8tc_aligned(H16, 16)) return false;
+    q8_tc_decode_init();
+    // Kernel A: fused gate+up+SwiGLU -> FP16 H16. grid = n_ff/4, block 256.
+    q8_tc_decode::q8_tc_shexp_gu_swiglu_fp16_kernel<<<n_ff / 4, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(Wg), static_cast<const uint8_t*>(Wu),
+        Xq81, static_cast<__half*>(H16), T);
+    // Kernel B: down HMMA from FP16 H. grid = n_embd/16, block 256.
+    q8_tc_decode::q8_tc_shexp_down_hmma_kernel<<<n_embd / 16, 256, 0, stream>>>(
+        static_cast<const uint8_t*>(Wd), static_cast<const __half*>(H16),
+        Y, n_embd, T, gate_logit);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    strata::dispatch::Stats::get().note("q8_tc_dec_shexp_fp16");
+    return true;
+}
+
+}  // namespace kernels
+}  // namespace strata
