@@ -34,6 +34,15 @@ inline bool q8tc_exact_v2_optin() {
     return !(v[0] == '0' && v[1] == '\0');
 }
 
+// Architecture capability is distinct from the number of SMs used for grids.
+inline bool q8tc_arch_supported() {
+    int dev = 0, major = 0, minor = 0;
+    return cudaGetDevice(&dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+           major * 10 + minor >= 80;
+}
+
 inline bool q8tc_aligned(const void* p, size_t a) {
     return (reinterpret_cast<uintptr_t>(p) % a) == 0;
 }
@@ -53,15 +62,7 @@ bool q8_tc_decode_eligible(int K, int T, const void* X,
     if (T < 1 || T > 8) return false;
     if (K <= 0 || (K & 31) != 0) return false;
     if (num_proj < 1 || num_proj > 3) return false;
-    // SM gate: >= 80 (Ampere+). init caches g_sm_count; query lazily if needed.
-    int sm = q8_tc_decode::g_sm_count;
-    if (sm == 0) {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess)
-            return false;
-    }
-    if (sm < 80) return false;
+    if (!q8tc_arch_supported()) return false;
     if (X != nullptr && !q8tc_aligned(X, 4)) return false;
     for (int i = 0; i < num_proj; ++i) {
         if (!q8tc_aligned(W[i], 16)) return false;
@@ -93,13 +94,7 @@ bool q8_tc_decode_shexp(const void* Wg, const void* Wu, const void* Wd,
     if (n_ff != 512) return false;                 // gu kernel hardcodes n_ff=512
     if (n_embd <= 0 || (n_embd & 15) != 0) return false;   // down grid = n_embd/16
     if (q8tc_exact_v2_optin()) return false;                // yield to exact_v2 0-ULP opt-in
-    int sm = q8_tc_decode::g_sm_count;
-    if (sm == 0) {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) return false;
-    }
-    if (sm < 80) return false;                              // HMMA m16n8k16 f32 requires sm_80+
+    if (!q8tc_arch_supported()) return false;
     if (!q8tc_aligned(Wg, 16) || !q8tc_aligned(Wu, 16) || !q8tc_aligned(Wd, 16)) return false;
     if (!q8tc_aligned(Xq81, 4) || !q8tc_aligned(Y, 4) || !q8tc_aligned(H16, 16)) return false;
     q8_tc_decode_init();

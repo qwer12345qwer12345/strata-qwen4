@@ -1935,7 +1935,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
             nullptr, nullptr, 0, stream);
     }
 #endif
-    if (!gu_w32_done && !sh_q8tc_done) {
+    if (!sh_q8tc_done) {
+    if (!gu_w32_done) {
     // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
     // When interleaved MMVQ covers gate/up (e.g. IQ4_XS / Q4_K / Q5_K / Q6_K) and q8_1_il scratch is provided,
     // use bit-exact native_mmvq_il instead of plain native_mmvq for much higher memory bandwidth.
@@ -2001,6 +2002,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         loop_lora_add(gate, (int) n_ff, out, (int) n_embd, loop_pass, loop_layer, LoopTarget::kShDown, n_tok, stream);
     }
 #endif
+    } // !sh_q8tc_done: original gate/up, SwiGLU and down
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
     }
 #endif

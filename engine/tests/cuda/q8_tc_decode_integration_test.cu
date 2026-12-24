@@ -65,6 +65,7 @@
 namespace {
 
 int g_fail = 0;
+cudaStream_t test_stream = nullptr;
 #define CHECK(cond, msg) do { if(!(cond)){ std::fprintf(stderr,"FAIL: %s\n",msg); ++g_fail; } } while(0)
 
 constexpr float kD = 0.00390625f;          // 2^-8, exactly representable in FP16
@@ -74,7 +75,7 @@ constexpr int   kQMax = 63;                // |qs| bound: keeps FP32 partial sum
 struct DevBuf {
     void*  p = nullptr;
     size_t bytes = 0;
-    void alloc(size_t n){ if(n) { if(cudaMalloc(&p,n)!=cudaSuccess){ p=nullptr; } bytes=n; } }
+    void alloc(size_t n){ if(n) { cudaError_t e=cudaMalloc(&p,n); if(e!=cudaSuccess){ std::fprintf(stderr,"cudaMalloc: %s\n",cudaGetErrorString(e)); std::exit(2); } bytes=n; } }
     void reset(){ if(p){ cudaFree(p); p=nullptr; bytes=0; } }
     DevBuf(){} ~DevBuf(){ reset(); }
     DevBuf(const DevBuf&) = delete; DevBuf& operator=(const DevBuf&) = delete;
@@ -162,14 +163,14 @@ void test_single(int K, int N, const char* tag){
         // q8_tc path (kill-switch default ON)
         setenv("STRATA_Q8_TC_DECODE","1",1);
         const void* W1[1]={d_w80.p}; float* Y1[1]={ (float*)d_ytc.p }; int N1[1]={N};
-        bool h1 = strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x81.p,K,T,nullptr,"q8_tc_dec_k4096");
+        bool h1 = strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x81.p,K,T,test_stream,"q8_tc_dec_k4096");
         CHECK(h1, tag);
         std::vector<float> ytc((size_t)T*N);
         cudaMemcpy(ytc.data(), d_ytc.p, (size_t)T*N*4, cudaMemcpyDeviceToHost);    // [D2H]
 
         // stock native_mmvq reference (kill-switch OFF -> hook yields)
         setenv("STRATA_Q8_TC_DECODE","0",1);
-        strata::kernels::native_mmvq(8, d_w80.p, d_x81.p, (float*)d_ynat.p, K, N, T, nullptr);
+        strata::kernels::native_mmvq(8, d_w80.p, d_x81.p, (float*)d_ynat.p, K, N, T, test_stream);
         unsetenv("STRATA_Q8_TC_DECODE");
         std::vector<float> ynat((size_t)T*N);
         cudaMemcpy(ynat.data(), d_ynat.p, (size_t)T*N*4, cudaMemcpyDeviceToHost);  // [D2H]
@@ -182,15 +183,20 @@ void test_single(int K, int N, const char* tag){
         DevBuf d_ytc2; d_ytc2.alloc((size_t)T*N*4);
         setenv("STRATA_Q8_TC_DECODE","1",1);
         float* Yb[1]={ (float*)d_ytc2.p };
-        strata::kernels::q8_tc_decode_multi(W1,Yb,N1,1,d_x81.p,K,T,nullptr,"q8_tc_dec_k4096");
+        strata::kernels::q8_tc_decode_multi(W1,Yb,N1,1,d_x81.p,K,T,test_stream,"q8_tc_dec_k4096");
         unsetenv("STRATA_Q8_TC_DECODE");
         std::vector<float> ytc2((size_t)T*N);
         cudaMemcpy(ytc2.data(), d_ytc2.p, (size_t)T*N*4, cudaMemcpyDeviceToHost);  // [D2H]
-        CHECK(memcmp(ytc.data(),ytc2.data(),(size_t)T*N*4)==0, tag);
+        size_t nondet=0;
+        const auto* ba=reinterpret_cast<const unsigned char*>(ytc.data());
+        const auto* bb=reinterpret_cast<const unsigned char*>(ytc2.data());
+        if(std::memcmp(ba,bb,(size_t)T*N*4)!=0)
+            for(size_t j=0;j<(size_t)T*N*4;++j) nondet += ba[j]!=bb[j];
+        CHECK(nondet==0, tag);
 
         // dispatch counter incremented
         CHECK(note_count("q8_tc_dec_k4096")>=1, tag);
-        std::fprintf(stderr,"  %s %s parity rel_rms=%g OK\n",tag,tl,rr);
+        std::fprintf(stderr,"  %s %s parity rel_rms=%.17g nondet=%zu %s\n",tag,tl,rr,nondet,(rr<=1e-5 && nondet==0)?"OK":"FAIL");
     }
 }
 
@@ -216,24 +222,45 @@ void test_multi(int K, const std::vector<int>& Ns, const char* tag){
         setenv("STRATA_Q8_TC_DECODE","1",1);
         std::vector<const void*> Wv(np); std::vector<float*> Yv(np); std::vector<int> Nv(np);
         for(int i=0;i<np;++i){ Wv[i]=dw[i].p; Yv[i]=(float*)dytc[i].p; Nv[i]=Ns[i]; }
-        bool h1 = strata::kernels::q8_tc_decode_multi(Wv.data(),Yv.data(),Nv.data(),np,d_x81.p,K,T,nullptr,"q8_tc_dec_multi");
+        uint64_t dispatch_before=note_count("q8_tc_dec_multi");
+        bool h1 = strata::kernels::q8_tc_decode_multi(Wv.data(),Yv.data(),Nv.data(),np,d_x81.p,K,T,test_stream,"q8_tc_dec_multi");
         CHECK(h1, tag);
+        // Save the first result, clear every output, and launch independently again.
+        std::vector<std::vector<float>> h_ytc1(np), h_ytc2(np);
+        for(int i=0;i<np;++i){
+            h_ytc1[i].resize((size_t)T*Ns[i]); h_ytc2[i].resize((size_t)T*Ns[i]);
+            cudaMemcpy(h_ytc1[i].data(),dytc[i].p,(size_t)T*Ns[i]*4,cudaMemcpyDeviceToHost);
+            cudaMemset(dytc[i].p,0,(size_t)T*Ns[i]*4);
+        }
+        bool h2 = strata::kernels::q8_tc_decode_multi(Wv.data(),Yv.data(),Nv.data(),np,d_x81.p,K,T,test_stream,"q8_tc_dec_multi");
+        CHECK(h2, tag);
+        CHECK(note_count("q8_tc_dec_multi")==dispatch_before+2,"multi dispatch increments");
+        size_t nondet=0;
+        for(int i=0;i<np;++i){
+            const size_t bytes=(size_t)T*Ns[i]*4;
+            cudaMemcpy(h_ytc2[i].data(),dytc[i].p,bytes,cudaMemcpyDeviceToHost);
+            if(std::memcmp(h_ytc1[i].data(),h_ytc2[i].data(),bytes)!=0){
+                const auto* a=reinterpret_cast<const unsigned char*>(h_ytc1[i].data());
+                const auto* b=reinterpret_cast<const unsigned char*>(h_ytc2[i].data());
+                for(size_t j=0;j<bytes;++j) nondet += a[j]!=b[j];
+            }
+        }
+        CHECK(nondet==0,"multi nondet==0");
         unsetenv("STRATA_Q8_TC_DECODE");
         // reference: native_mmvq per projection (kill-switch OFF)
         setenv("STRATA_Q8_TC_DECODE","0",1);
-        for(int i=0;i<np;++i) strata::kernels::native_mmvq(8, dw[i].p, d_x81.p, (float*)dynat[i].p, K, Ns[i], T, nullptr);
+        for(int i=0;i<np;++i) strata::kernels::native_mmvq(8, dw[i].p, d_x81.p, (float*)dynat[i].p, K, Ns[i], T, test_stream);
         unsetenv("STRATA_Q8_TC_DECODE");
         double worst=0;
         for(int i=0;i<np;++i){
-            std::vector<float> a((size_t)T*Ns[i]), b((size_t)T*Ns[i]);
-            cudaMemcpy(a.data(), dytc[i].p,  (size_t)T*Ns[i]*4, cudaMemcpyDeviceToHost); // [D2H]
+            std::vector<float> b((size_t)T*Ns[i]);
             cudaMemcpy(b.data(), dynat[i].p, (size_t)T*Ns[i]*4, cudaMemcpyDeviceToHost); // [D2H]
-            worst = std::fmax(worst, rel_rms(a.data(),b.data(),(size_t)T*Ns[i]));
+            worst = std::fmax(worst, rel_rms(h_ytc1[i].data(),b.data(),(size_t)T*Ns[i]));
         }
         CHECK(worst<=1e-5, tag);
         if(worst>1e-5) std::fprintf(stderr,"  %s %s parity rel_rms=%g\n",tag,tl,worst);
         CHECK(note_count("q8_tc_dec_multi")>=1, tag);
-        std::fprintf(stderr,"  %s %s parity rel_rms=%g OK\n",tag,tl,worst);
+        std::fprintf(stderr,"  %s %s parity rel_rms=%.17g nondet=%zu %s\n",tag,tl,worst,nondet,(worst<=1e-5 && nondet==0)?"OK":"FAIL");
     }
 }
 
@@ -263,11 +290,11 @@ void test_new2(){
         cudaMemcpy(d_wu.p,hwu.data(),hwu.size(),cudaMemcpyHostToDevice);  // [H2D]
         cudaMemcpy(d_wd.p,hwd.data(),hwd.size(),cudaMemcpyHostToDevice);  // [H2D]
         setenv("STRATA_Q8_TC_DECODE","1",1);
-        bool h = strata::kernels::q8_tc_decode_shexp(d_wg.p,d_wu.p,d_wd.p,d_x.p,d_h16.p,(float*)d_y.p,T,n_embd,n_ff,nullptr,nullptr);
+        bool h = strata::kernels::q8_tc_decode_shexp(d_wg.p,d_wu.p,d_wd.p,d_x.p,d_h16.p,(float*)d_y.p,T,n_embd,n_ff,test_stream,nullptr);
         CHECK(h,"NEW2 handled");
         // determinism: second run into d_y2 (fresh H16 too)
         DevBuf d_h16b; d_h16b.alloc((size_t)T*n_ff*2);
-        strata::kernels::q8_tc_decode_shexp(d_wg.p,d_wu.p,d_wd.p,d_x.p,d_h16b.p,(float*)d_y2.p,T,n_embd,n_ff,nullptr,nullptr);
+        strata::kernels::q8_tc_decode_shexp(d_wg.p,d_wu.p,d_wd.p,d_x.p,d_h16b.p,(float*)d_y2.p,T,n_embd,n_ff,test_stream,nullptr);
         unsetenv("STRATA_Q8_TC_DECODE");
         std::vector<float> yk((size_t)T*n_embd), yk2((size_t)T*n_embd);
         cudaMemcpy(yk.data(),d_y.p,(size_t)T*n_embd*4,cudaMemcpyDeviceToHost);    // [D2H]
@@ -312,10 +339,10 @@ void test_new2(){
         DevBuf d_gate,d_up,d_q81,d_yq81;
         d_gate.alloc((size_t)T*n_ff*4); d_up.alloc((size_t)T*n_ff*4);
         d_q81.alloc((size_t)(n_ff/32)*36*T); d_yq81.alloc((size_t)T*n_embd*4);
-        strata::kernels::native_mmvq(8,d_wg.p,d_x.p,(float*)d_gate.p,n_embd,n_ff,T,nullptr);
-        strata::kernels::native_mmvq(8,d_wu.p,d_x.p,(float*)d_up.p,n_embd,n_ff,T,nullptr);
-        strata::kernels::native_swiglu_quantize_q8_1((const float*)d_gate.p,(const float*)d_up.p,d_q81.p,n_ff,T,nullptr);
-        strata::kernels::native_mmvq(8,d_wd.p,d_q81.p,(float*)d_yq81.p,n_ff,n_embd,T,nullptr);
+        strata::kernels::native_mmvq(8,d_wg.p,d_x.p,(float*)d_gate.p,n_embd,n_ff,T,test_stream);
+        strata::kernels::native_mmvq(8,d_wu.p,d_x.p,(float*)d_up.p,n_embd,n_ff,T,test_stream);
+        strata::kernels::native_swiglu_quantize_q8_1((const float*)d_gate.p,(const float*)d_up.p,d_q81.p,n_ff,T,test_stream);
+        strata::kernels::native_mmvq(8,d_wd.p,d_q81.p,(float*)d_yq81.p,n_ff,n_embd,T,test_stream);
         std::vector<float> yq81((size_t)T*n_embd);
         cudaMemcpy(yq81.data(),d_yq81.p,(size_t)T*n_embd*4,cudaMemcpyDeviceToHost);  // [D2H]
 
@@ -326,8 +353,8 @@ void test_new2(){
         double r_cross =rel_rms(yk.data(),yq81.data(),(size_t)T*n_embd);       // protective gate J
         CHECK(r_downkh<=1e-5,"NEW2 hard gate (down-of-kernel-H16)");
         CHECK(r_cross<=2e-2,"NEW2 cross-path protective gate");
-        std::fprintf(stderr,"  NEW2 %s: HARD down-of-H16 rel_rms=%.3g | indep-chain=%.3g (fp16 flips=%d/%d)"
-                            " | vs-truth=%.3g | Q81chain-vs-truth=%.3g | NEW2-vs-Q81chain=%.3g\n",
+        std::fprintf(stderr,"  NEW2 %s: HARD down-of-H16 rel_rms=%.17g | indep-chain=%.17g (fp16 flips=%d/%d)"
+                            " | vs-truth=%.17g | Q81chain-vs-truth=%.17g | NEW2-vs-Q81chain=%.17g\n",
                      tl,r_downkh,r_indep,flip,T*n_ff,r_truth,r_q81_t,r_cross);
     }
 }
@@ -335,6 +362,8 @@ void test_new2(){
 } // namespace
 
 int main(){
+    if(cudaStreamCreate(&test_stream)!=cudaSuccess) return 2;
+    struct StreamGuard { ~StreamGuard(){ cudaStreamDestroy(test_stream); } } stream_guard;
     std::fprintf(stderr,"== q8_tc_decode integration test (offline, sm_86) ==\n");
     strata::kernels::q8_tc_decode_init();     // must run OUTSIDE any graph capture
     g_seed = 20251224u;
@@ -352,19 +381,25 @@ int main(){
         cudaMemcpy(d_x.p,hx.data(),hx.size(),cudaMemcpyHostToDevice);   // [H2D]
         setenv("STRATA_Q8_TC_DECODE","1",1);
         uint64_t c0=note_count("q8_tc_dec_k4096");
-        strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,nullptr);       // kqp off -> hook fires
+        strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,test_stream);       // kqp off -> hook fires
         uint64_t c1=note_count("q8_tc_dec_k4096");
         CHECK(c1==c0+1,"kqp off -> #4 hook fires");
-        setenv("STRATA_KQP_CUDA","1",1); setenv("STRATA_KQP_CUDA_EXACT","1",1);
+        setenv("STRATA_KQP_CUDA","1",1); setenv("STRATA_KQP_CUDA_FAST","1",1); setenv("STRATA_KQP_CUDA_EXACT","1",1);
         bool kqp_active = strata::core::kqp_cuda_active();   // STRATA_KQP_CUDA=1 drives mode>0; card_ok gates it
         if(kqp_active){
-            try{ strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,nullptr); }catch(...){}
+            strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,test_stream);
             uint64_t c2=note_count("q8_tc_dec_k4096");
             CHECK(c2==c1,"kqp on -> #4 hook yields (bypass)");
+            std::fprintf(stderr,"  KQP bypass counter before=%llu after=%llu\n",(unsigned long long)c1,(unsigned long long)c2);
         } else {
-            std::fprintf(stderr,"  kqp not active on this card - bypass guard source-verified (native_mmvq.cu !kqp_exact)\n");
+            CHECK(false,"KQP runtime inactive; bypass cannot be verified");
         }
-        unsetenv("STRATA_KQP_CUDA"); unsetenv("STRATA_KQP_CUDA_EXACT"); unsetenv("STRATA_Q8_TC_DECODE");
+        setenv("STRATA_KQP_CUDA_EXACT","0",1);
+        CHECK(strata::core::kqp_cuda_fast(),"KQP fast active");
+        uint64_t cf=note_count("q8_tc_dec_k4096");
+        strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,test_stream);
+        CHECK(note_count("q8_tc_dec_k4096")==cf+1,"KQP fast -> #4 hook fires");
+        unsetenv("STRATA_KQP_CUDA"); unsetenv("STRATA_KQP_CUDA_FAST"); unsetenv("STRATA_KQP_CUDA_EXACT"); unsetenv("STRATA_Q8_TC_DECODE");
     }
 
     // CUDA Graph capture + replay (#4)
@@ -377,11 +412,11 @@ int main(){
         cudaMemcpy(d_x.p,hx.data(),hx.size(),cudaMemcpyHostToDevice);   // [H2D]
         setenv("STRATA_Q8_TC_DECODE","1",1);
         const void* W1[1]={d_w.p}; float* Y1[1]={ (float*)d_y.p }; int N1[1]={N};
-        strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,nullptr,"q8_tc_dec_k4096");
+        strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_k4096");
         std::vector<float> eager((size_t)T*N);
         cudaMemcpy(eager.data(),d_y.p,(size_t)T*N*4,cudaMemcpyDeviceToHost);   // [D2H]
         cudaStream_t cs; cudaStreamCreate(&cs);
-        cudaGraph_t g; cudaGraphExec_t ge=nullptr;
+        cudaGraph_t g=nullptr; cudaGraphExec_t ge=nullptr;
         cudaStreamBeginCapture(cs, cudaStreamCaptureModeGlobal);
         strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,cs,"q8_tc_dec_k4096");
         cudaError_t eend = cudaStreamEndCapture(cs,&g);
@@ -394,7 +429,9 @@ int main(){
         CHECK(elaunch==cudaSuccess && esync==cudaSuccess,"graph replay 0 error");
         std::vector<float> rep((size_t)T*N);
         cudaMemcpy(rep.data(),d_y.p,(size_t)T*N*4,cudaMemcpyDeviceToHost);   // [D2H]
-        CHECK(memcmp(eager.data(),rep.data(),(size_t)T*N*4)==0,"graph replay == eager bitwise");
+        bool graph_equal=memcmp(eager.data(),rep.data(),(size_t)T*N*4)==0;
+        CHECK(graph_equal,"graph replay == eager bitwise");
+        std::fprintf(stderr,"  graph capture=%d instantiate=%d launch=%d sync=%d replay_equal=%d\n",(int)eend,(int)einst,(int)elaunch,(int)esync,(int)graph_equal);
         if(ge) cudaGraphExecDestroy(ge); if(g) cudaGraphDestroy(g); cudaStreamDestroy(cs);
         unsetenv("STRATA_Q8_TC_DECODE");
     }
@@ -413,10 +450,13 @@ int main(){
         cudaMemcpy(d_w.p,hw.data(),hw.size(),cudaMemcpyHostToDevice);   // [H2D]
         const void* W1[1]={d_w.p}; float* Y1[1]={ (float*)d_y.p }; int N1[1]={8192};
         setenv("STRATA_Q8_TC_DECODE","0",1);
-        CHECK(!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,nullptr,"q8_tc_dec_multi"),"kill-switch OFF yields");
+        bool kill_yields=!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi");
+        CHECK(kill_yields,"kill-switch OFF yields");
         unsetenv("STRATA_Q8_TC_DECODE");
         setenv("STRATA_Q8_TC_EXACT_V2","1",1);
-        CHECK(!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,nullptr,"q8_tc_dec_multi"),"exact_v2 opt-in yields");
+        bool exact_yields=!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi");
+        CHECK(exact_yields,"exact_v2 opt-in yields");
+        std::fprintf(stderr,"  bypass kill=%d exact_v2=%d\n",(int)kill_yields,(int)exact_yields);
         unsetenv("STRATA_Q8_TC_EXACT_V2");
     }
 

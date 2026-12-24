@@ -6237,7 +6237,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     const bool kqp_exact = strata::core::kqp_cuda_active() || strata::core::kqp_parallel_exact();
     // q8_tc_decode NEW (release): #4 K=4096 Q8_0 dense (30-layer ssm_out + 10-layer QSA attn_output),
     // T=1..8, non-kqp_exact. Routes to q8_tc_k4096_bm16_kernel. Kill-switch + alignment inside eligible.
-    if (!kqp_exact && ggml_type == 8 && n_in == 4096 && (n_out % 16) == 0 && ncols >= 1 && ncols <= 8) {
+    const bool q8tc_strict_exact = strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact();
+    if (!q8tc_strict_exact && ggml_type == 8 && n_in == 4096 && (n_out % 16) == 0 && ncols >= 1 && ncols <= 8) {
         const void* W4[1] = { weights };
         float* Y4[1] = { y };
         int N4[1] = { n_out };
