@@ -31,9 +31,18 @@ bool q8_tc_decode_multi(const void* const* W, float* const* Y, const int* N,
                         int num_proj, const void* X, int K, int T,
                         cudaStream_t stream, const char* note);
 
-// Shared-expert NEW2-FP16 chain: fused gate+up+SwiGLU -> FP16 H16 [T, n_ff],
+// Shape/guard eligibility for the shared-expert FP16 chain. Covers the
+// pointer-independent preconditions of q8_tc_decode_shexp: the kill-switch
+// STRATA_Q8_TC_DECODE, T in [1,8], n_ff == 512, n_embd > 0 and a multiple of
+// 16, the exact-mode yield, and architecture support. Buffer alignment is
+// still validated inside q8_tc_decode_shexp (it needs the pointers). Returns
+// true iff every shape guard passes, so a caller can decide whether the chain
+// will run before committing to a fused scalar-gate precompute.
+bool q8_tc_decode_shexp_eligible(int T, int n_embd, int n_ff);
+
+// Shared-expert FP16 chain: fused gate+up+SwiGLU -> FP16 H16 [T, n_ff],
 // then down-proj H16 -> Y [T, n_embd]. H16 must be an FP16 scratch of at least
-// T*n_ff*2 bytes (may alias the FP32 sh_gate_ buffer; the NEW2-FP16 stream does
+// T*n_ff*2 bytes (may alias the FP32 sh_gate_ buffer; the FP16 stream does
 // not write gate/up FP32). gate_logit optional (nullptr = no inline sigmoid
 // scaling; the scalar gate is applied once later in combine). Records dispatch
 // note "q8_tc_dec_shexp_fp16" on success.

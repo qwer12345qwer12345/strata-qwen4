@@ -1910,19 +1910,41 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (!w64_tc_ran) {
 #endif
     bool sh_q8tc_done = false;
+    bool sh_gate_computed = false;
+    bool sh_gate_applied = false;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-    // q8_tc_decode NEW2-FP16 shared-expert chain (release): fused gate+up+SwiGLU -> FP16 H16 -> down.
-    // gate_logit=nullptr: the scalar gate is applied exactly once later (in the combine when gate_deferred,
-    // else by launch_sigmoid_scale_rows below). This block replaces ONLY gate/up/swiglu/down, never the gate.
-    // H16 aliases the FP32 gate scratch ([n_tok,512] f32 = 16 KiB >= H16 8 KiB): 0 new VRAM.
+    // Shared-expert FP16 chain: fused gate+up+SwiGLU -> FP16 H16 -> down. The
+    // down kernel applies the scalar shared-expert gate inline when one is
+    // supplied, so the raw gate logit is computed into g first and handed over,
+    // skipping the separate sigmoid-scale launch; otherwise the scalar gate is
+    // applied exactly once later (in the combine when gate_deferred, else by
+    // launch_sigmoid_scale_rows below). H16 aliases the FP32 gate scratch: 0 new VRAM.
     if (nw.gate_type == 8 && nw.up_type == 8 && nw.down_type == 8 && n_tok >= 1 && n_tok <= 8
 #ifdef STRATA_WITH_LOOP
         && !has_sh_lora
 #endif
-        ) {
+        && strata::kernels::q8_tc_decode_shexp_eligible(n_tok, (int) n_embd, (int) n_ff)) {
+        // Never fuse under a non-native gate: scalar_gate_kernel output must not
+        // be sigmoided twice, and the deferred case is scaled in the combine.
+        const bool fuse_scalar_gate = !gate_deferred && native_bf16;
+        if (fuse_scalar_gate) {
+            if (batch && n_tok > 1) {
+                bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
+            } else if (n_tok == 1) {
+                bf16_gemv_fp32_mmvf(x, gate_inp_bf16, g, n_embd, 1, stream);
+            } else {
+                for (int t = 0; t < n_tok; ++t) {
+                    bf16_gemv_fp32_mmvf(x + (size_t) t * n_embd, gate_inp_bf16, g + t, n_embd, 1, stream);
+                }
+            }
+            sh_gate_computed = true;
+        }
         sh_q8tc_done = strata::kernels::q8_tc_decode_shexp(
             nw.gate_data, nw.up_data, nw.down_data, x_q8_1, gate, out,
-            n_tok, (int) n_embd, (int) n_ff, cs, nullptr);
+            n_tok, (int) n_embd, (int) n_ff, cs, fuse_scalar_gate ? g : nullptr);
+        if (sh_q8tc_done && fuse_scalar_gate) {
+            sh_gate_applied = true;
+        }
     }
 #endif
     bool gu_w32_done = false;
@@ -2009,7 +2031,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     }
 #endif
-    if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
+    if (gate_deferred || sh_gate_applied) {   // caller scales `out` in the combine, or the down kernel already applied the gate
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
+        return;
+    }
+    if (sh_gate_computed) {   // the chain declined after the gate was computed: scale once here, never recompute the gemv
+        launch_sigmoid_scale_rows(out, g, (int) n_embd, n_tok, cs);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
         return;

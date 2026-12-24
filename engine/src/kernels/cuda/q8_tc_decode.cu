@@ -91,16 +91,21 @@ bool q8_tc_decode_multi(const void* const* W, float* const* Y, const int* N,
     return true;
 }
 
-bool q8_tc_decode_shexp(const void* Wg, const void* Wu, const void* Wd,
-                        const void* Xq81, void* H16, float* Y, int T,
-                        int n_embd, int n_ff, cudaStream_t stream,
-                        const float* gate_logit) {
-    if (!q8tc_env_on("STRATA_Q8_TC_DECODE")) return false;
+bool q8_tc_decode_shexp_eligible(int T, int n_embd, int n_ff) {
+    if (!q8tc_env_on("STRATA_Q8_TC_DECODE")) return false;   // kill-switch
     if (T < 1 || T > 8) return false;
     if (n_ff != 512) return false;                 // gu kernel hardcodes n_ff=512
     if (n_embd <= 0 || (n_embd & 15) != 0) return false;   // down grid = n_embd/16
     if (q8tc_strict_exact() || q8tc_exact_v2_optin()) return false;                // yield to exact_v2 0-ULP opt-in
     if (!q8tc_arch_supported()) return false;
+    return true;
+}
+
+bool q8_tc_decode_shexp(const void* Wg, const void* Wu, const void* Wd,
+                        const void* Xq81, void* H16, float* Y, int T,
+                        int n_embd, int n_ff, cudaStream_t stream,
+                        const float* gate_logit) {
+    if (!q8_tc_decode_shexp_eligible(T, n_embd, n_ff)) return false;
     if (!q8tc_aligned(Wg, 16) || !q8tc_aligned(Wu, 16) || !q8tc_aligned(Wd, 16)) return false;
     if (!q8tc_aligned(Xq81, 4) || !q8tc_aligned(Y, 4) || !q8tc_aligned(H16, 16)) return false;
     q8_tc_decode_init();
