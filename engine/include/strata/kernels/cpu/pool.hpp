@@ -105,7 +105,7 @@ struct CpuTopology {
     double cpu_quota = 0;
     /// Per-worker hardware capacity and P/E flag, PARALLEL to `worker_cores` (worker_caps[i] <= 0: unknown;
     /// worker_is_e[i]: 1 an efficiency core, 0 a performance core).  Read once, in detect_cpu_topology_impl, from the
-    /// same `cpu_capacity` / hybrid-PMU pass that places the workers; the pool's P/E-weighted row slices (`orch_`)
+    /// same `cpu_capacity` / hybrid-PMU pass that places the workers; the pool's P/E-weighted row slices (`slice_plan_`)
     /// consume them, so nothing re-reads /sys.  Empty when the placement was overridden (--pool-cores) or the
     /// platform does not report capacity.
     std::vector<long> worker_caps;
@@ -289,7 +289,7 @@ public:
     /// True when the pool's static row slices are P/E-weighted (the hybrid capacity weighting is on and the lanes'
     /// weights are not all equal).  The L3 prefetch auto-default treats a weighted pool as no longer "hybrid mixed"
     /// (the weighting removes the E-core stall that made equal slices pathological), so it may be unlocked there.
-    bool pe_weighted() const noexcept { return orch_.enabled && pe_weighted_; }
+    bool pe_weighted() const noexcept { return slice_plan_.enabled && pe_weighted_; }
     /// The next layer's prefetch: its router (n_expert x n_embd BF16), the expert layout, how many experts the window's
     /// tokens route to (k) and how many non-resident ones to read (top), and the RAM blob of an expert (null: skip it).
     struct L3Prefetch {
@@ -350,9 +350,9 @@ private:
     /// `force_down`: run the DOWN rows even while `mode_ == 5` (the fused path's down sub-phase).  Every `mode_ == 5`
     /// test below it is guarded by `!force_down`, so the fused down stage takes the down kernel for every format.
     void native_rows(int e, int r0, int r1, bool force_down = false);
-    /// Build the P/E-weighted scheduling state (`orch_`) once, from the detected per-core capacity.  Called in the
+    /// Build the P/E-weighted scheduling state (`slice_plan_`) once, from the detected per-core capacity.  Called in the
     /// constructor, after `topo_`/`n_`/`pinned_` are final; never in start_workers().  Reads no /sys.
-    void init_orch();
+    void init_slice_plan();
     /// One phase barrier of the fused gate/up -> quant -> down path: every lane arrives once, the last releases all.
     struct alignas(64) PhaseArrival {
         std::atomic<int> arrived{0};
@@ -361,11 +361,10 @@ private:
                 while (arrived.load(std::memory_order_acquire) != total) strata_cpu_pause();
         }
     };
-    /// The P/E-weighted row scheduling state (the old repo's B4 "orch"), folded into the pool as a private member:
+    /// Hybrid P/E-core weighted row slicing with fused phases, folded into the pool as a private member:
     /// `prefix` is each lane's cumulative weight, `gate`/`down` the two native phases' per-lane row cuts.  Built once
-    /// by init_orch() from the detected capacity; read by the workers in drain() and prefetch_task().  No global
-    /// registry, no OrchScope, no per-call /sys read.
-    struct OrchState {
+    /// by init_slice_plan() from the detected capacity; read by the workers in drain() and prefetch_task().
+    struct HybridSlicePlan {
         PhaseArrival gu, quant;
         bool enabled = false;   ///< weighted slices, fuse or join is active
         bool join = false;      ///< STRATA_POOL_HOST_JOIN: the host thread is lane n_
@@ -392,8 +391,8 @@ private:
             quant.arrived.store(0, std::memory_order_relaxed);
         }
     };
-    OrchState orch_;
-    bool pe_weighted_ = false;   ///< the lanes' weights are not all equal (set by init_orch)
+    HybridSlicePlan slice_plan_;
+    bool pe_weighted_ = false;   ///< the lanes' weights are not all equal (set by init_slice_plan)
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)

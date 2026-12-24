@@ -78319,13 +78319,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/q8_tc_decode.cu",
-     "line": 66,
-     "backend": "cuda-hip",
-     "fn": "q8tc_env_on"
-    },
-    {
-     "file": "engine/src/kernels/cuda/q8_tc_decode.cu",
-     "line": 98,
+     "line": 35,
      "backend": "cuda-hip",
      "fn": "q8tc_env_on"
     }

@@ -772,15 +772,15 @@ bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapsho
     static const bool on = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
-// STRATA_ADAPT_GLOBAL (read once; on for this branch): the adaptive tier balances VRAM slots across every layer
+// STRATA_ADAPT_GLOBAL (read once; on by default): the adaptive tier balances VRAM slots across every layer
 // instead of per layer, so a hot layer can borrow a cold layer's slot.  0 falls back to the per-layer match.
 bool adapt_global_on_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_ADAPT_GLOBAL"); return v == nullptr || v[0] == '\0' || v[0] != '0'; }();
     return on;
 }
 // STRATA_ADAPT_GLOBAL_MIN_SLOTS (read once): a layer keeps at least this many resident slots; the global balance
-// only evicts from a layer above its floor.  (The earlier campaign validated 16; 1 lets the balance act on a small
-// cache - raise it through the env when the working set is larger.)
+// only evicts from a layer above its floor.  (The default 1 lets the balance act on a small cache - raise it
+// through the env when the working set is larger.)
 int adapt_global_min_slots_env() {
     static const int v = [] { const char* e = std::getenv("STRATA_ADAPT_GLOBAL_MIN_SLOTS"); return std::max(1, (e && *e) ? std::atoi(e) : 1); }();
     return v;
@@ -801,7 +801,7 @@ float adapt_min_gain_env() {
     }();
     return v;
 }
-// STRATA_ADAPT_EARLY (read once; on for this branch): the adaptive tier starts a window's swaps from the doorbell
+// STRATA_ADAPT_EARLY (read once; on by default): the adaptive tier starts a window's swaps from the doorbell
 // loop (the final layer's MoE completion) instead of after the window.  0 falls back to the post-run adapt.
 bool adapt_early_on_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_ADAPT_EARLY"); return v == nullptr || v[0] == '\0' || v[0] != '0'; }();

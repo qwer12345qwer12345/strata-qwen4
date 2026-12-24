@@ -3094,8 +3094,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
-                // q8_tc_decode NEW (release): #1 GDN qkv+z fusion, np2 {C, ZV}, K=n_embd, T=1..8.
-                // Non-0-ULP dense multi-proj; yields to exact_v2 opt-in + STRATA_Q8_TC_DECODE kill-switch inside eligible.
+                // GDN qkv+z fused projection via the Q8 TC decode path: np2 {C, ZV},
+                // K=n_embd, T=1..8.  Non-0-ULP dense multi-proj; yields to the exact_v2
+                // opt-in and the STRATA_Q8_TC_DECODE kill-switch inside eligible.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
                 if (!gdn_qkvz_fused && n >= 2 && n <= 8 && wqkv->native_type == 8 && wg->native_type == 8) {
                     const void* Wq[2] = { wqkv->native_data, wg->native_data };
@@ -3567,8 +3568,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bool qsa_qkv_fused = false;
                 auto try_fuse_qsa_qkv = [&]() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
-                    // q8_tc_decode NEW (release): T=1..8 non-0-ULP dense multi-proj (bm16/bm8 TC).
-                    // Yields to exact_v2 opt-in (STRATA_Q8_TC_EXACT_V2) + kill-switch STRATA_Q8_TC_DECODE inside eligible.
+                    // QSA qkv fused projection via the Q8 TC decode path: T=1..8 non-0-ULP
+                    // dense multi-proj (bm16/bm8 TC).  Yields to the exact_v2 opt-in
+                    // (STRATA_Q8_TC_EXACT_V2) and the STRATA_Q8_TC_DECODE kill-switch inside eligible.
                     if (!qsa_qkv_fused && n >= 2 && n <= 8 &&
                         wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8) {
                         const void* Wq[3] = { wq->native_data, wk->native_data, wv->native_data };

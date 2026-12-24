@@ -2,7 +2,7 @@
 // q8_tc_decode_integration_test.cu - offline lightweight engine integration test
 // for the q8_tc_decode release path (RTX 3080 / sm_86). Links strata_kernels.
 //
-// POINTER DISCIPLINE (Phase-0 static-audit contract):
+// POINTER DISCIPLINE (static-audit contract):
 //   * Every device allocation is a DevBuf named d_* (RAII, freed in dtor).
 //   * No host pointer (std::vector::data(), stack, literal) is ever passed to a
 //     kernel or an engine CUDA entry point. Host quantized bytes live in
@@ -10,26 +10,26 @@
 //   * Every cudaMemcpy direction is annotated [H2D] / [D2H].
 //
 // COVERAGE (matches the release hook set), each at T = 1 / 4 / 8:
-//   #4  K=4096 np1 {2048}         (ssm_out / QSA attn_output) -> q8_tc_dec_k4096
-//   #1  K=2048 np2 {8192,4096}    (GDN qkv+z)                 -> q8_tc_dec_multi
-//   #2  K=2048 np3 {8192,512,512} (QSA qkv)                   -> q8_tc_dec_multi
-//   NEW2 q8_tc_decode_shexp       (shared-expert FP16 chain)  -> q8_tc_dec_shexp_fp16
+//   K=4096 np1 {2048}         (ssm_out / QSA attn_output) -> q8_tc_dec_k4096
+//   K=2048 np2 {8192,4096}    (GDN qkv+z)                 -> q8_tc_dec_multi
+//   K=2048 np3 {8192,512,512} (QSA qkv)                   -> q8_tc_dec_multi
+//   q8_tc_decode_shexp        (shared-expert FP16 chain)  -> q8_tc_dec_shexp_fp16
 //
 // GATES:
 //   A opt-in       STRATA_Q8_TC_DECODE unset or 0 => wrapper returns false (yield)
 //   B exact_v2     STRATA_Q8_TC_EXACT_V2=1 => wrapper returns false (yield)
-//   C kqp bypass   STRATA_KQP_CUDA=1      => native_mmvq #4 hook yields (dispatch
+//   C kqp bypass   STRATA_KQP_CUDA=1      => native_mmvq K=4096 hook yields (dispatch
 //                                            counter q8_tc_dec_k4096 unchanged)
 //   D determinism  two launches memcmp == 0 (nondet == 0)
 //   E CUDA Graph   stream capture + replay, 0 errors, replay == eager bitwise
 //   F dispatch     note counter increments (Stats::json() parsed)
 //   G parity       q8_tc vs stock native_mmvq (kill-switch=0), rel_rms <= 1e-5
-//   H NEW2 main    Y vs FP64 down-projection of the kernel's own H16 (read back),
+//   H shexp main   Y vs FP64 down-projection of the kernel's own H16 (read back),
 //                  rel_rms <= 1e-5  (isolates the down kernel; robust ~1e-6)
-//   I NEW2 indep   full FP64 chain (gate/up -> SwiGLU -> FP16 clamp/round -> down)
+//   I shexp indep  full FP64 chain (gate/up -> SwiGLU -> FP16 clamp/round -> down)
 //                  reported; its residual is the FP16 tie-flip floor (~1e-5) from
 //                  __expf-vs-exp in the SwiGLU, NOT a kernel defect (see below)
-//   J NEW2 cross   vs the stock Q8_1 chain + pure-FP64 truth, protective <= 2e-2
+//   J shexp cross  vs the stock Q8_1 chain + pure-FP64 truth, protective <= 2e-2
 //
 // Why H uses the kernel's observable H16 for the hard gate: the gu kernel's
 // SwiGLU uses __expf/__fdividef (fast-math). An independent FP64 SwiGLU therefore
@@ -38,7 +38,7 @@
 // 1e-5 gate on the *output*. Gating the down kernel against the kernel's actual
 // H16 (which the caller owns and can read back) verifies the real math at ~1e-6,
 // while gate I/J still print the independent-chain and cross-path numbers as
-// evidence. This is the "prevent false negatives" contract from the review.
+// evidence. This is the "prevent false negatives" contract.
 //
 // DATA (exact quantization, airtight reference): d = 2^-8 (FP16-exact), weights
 // qs in [-63,63]; activation blocks are anti-symmetric pairs so sum(qs)=0 and the
@@ -61,6 +61,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -145,7 +147,7 @@ uint64_t note_count(const char* key){
 inline double swiglu(double g, double u){ double s=1.0/(1.0+std::exp(-g)); return g*s*u; }
 
 // ============================================================================
-// #4 single-projection hook: K=4096 N=2048. parity + determinism + graph +
+// Single-projection hook: K=4096 N=2048. parity + determinism + graph +
 // dispatch + kqp bypass.  (native_mmvq reference called with kill-switch=0.)
 // ============================================================================
 void test_single(int K, int N, const char* tag){
@@ -201,7 +203,7 @@ void test_single(int K, int N, const char* tag){
 }
 
 // ============================================================================
-// multi-projection hook (#1 np2, #2 np3): parity per-projection vs native_mmvq.
+// Multi-projection hook (np2 / np3): parity per-projection vs native_mmvq.
 // ============================================================================
 void test_multi(int K, const std::vector<int>& Ns, const char* tag){
     const int np = (int)Ns.size();
@@ -266,14 +268,14 @@ void test_multi(int K, const std::vector<int>& Ns, const char* tag){
 
 
 // ============================================================================
-// NEW2-FP16 shared-expert chain: n_embd=2048, n_ff=512.
+// Shared-expert FP16 chain: n_embd=2048, n_ff=512.
 //   gate/up : [n_ff][n_embd] Q8_0 ; down : [n_embd][n_ff] Q8_0 ; X : [T][n_embd] Q8_1
 //   H16     : [T][n_ff] FP16 (kernel writes it; caller owns the buffer -> readable)
 // Gates: H (hard, down-of-kernel-H16 <=1e-5) + nondet + dispatch;
 //        I (independent FP64 chain, reported + FP16 tie-flip count);
 //        J (cross-path vs stock Q8_1 chain + pure-FP64 truth, protective <=2e-2).
 // ============================================================================
-void test_new2(){
+void test_shexp_fp16(){
     const int n_embd=2048, n_ff=512;
     for(int T : {1,4,8}){
         const char* tl = (T==1?"T1":T==4?"T4":"T8");
@@ -291,7 +293,7 @@ void test_new2(){
         cudaMemcpy(d_wd.p,hwd.data(),hwd.size(),cudaMemcpyHostToDevice);  // [H2D]
         setenv("STRATA_Q8_TC_DECODE","1",1);
         bool h = strata::kernels::q8_tc_decode_shexp(d_wg.p,d_wu.p,d_wd.p,d_x.p,d_h16.p,(float*)d_y.p,T,n_embd,n_ff,test_stream,nullptr);
-        CHECK(h,"NEW2 handled");
+        CHECK(h,"shexp handled");
         // determinism: second run into d_y2 (fresh H16 too)
         DevBuf d_h16b; d_h16b.alloc((size_t)T*n_ff*2);
         strata::kernels::q8_tc_decode_shexp(d_wg.p,d_wu.p,d_wd.p,d_x.p,d_h16b.p,(float*)d_y2.p,T,n_embd,n_ff,test_stream,nullptr);
@@ -299,8 +301,8 @@ void test_new2(){
         std::vector<float> yk((size_t)T*n_embd), yk2((size_t)T*n_embd);
         cudaMemcpy(yk.data(),d_y.p,(size_t)T*n_embd*4,cudaMemcpyDeviceToHost);    // [D2H]
         cudaMemcpy(yk2.data(),d_y2.p,(size_t)T*n_embd*4,cudaMemcpyDeviceToHost);   // [D2H]
-        CHECK(memcmp(yk.data(),yk2.data(),(size_t)T*n_embd*4)==0,"NEW2 nondet==0");
-        CHECK(note_count("q8_tc_dec_shexp_fp16")>=1,"NEW2 dispatch");
+        CHECK(memcmp(yk.data(),yk2.data(),(size_t)T*n_embd*4)==0,"shexp nondet==0");
+        CHECK(note_count("q8_tc_dec_shexp_fp16")>=1,"shexp dispatch");
         // read the kernel's own FP16 H (caller-owned buffer)
         std::vector<uint16_t> hk((size_t)T*n_ff);
         cudaMemcpy(hk.data(),d_h16.p,(size_t)T*n_ff*2,cudaMemcpyDeviceToHost);    // [D2H]
@@ -351,25 +353,69 @@ void test_new2(){
         double r_truth =rel_rms(yk.data(),y_truth.data(),(size_t)T*n_embd);    // diagnostic I
         double r_q81_t =rel_rms(yq81.data(),y_truth.data(),(size_t)T*n_embd);  // diagnostic J
         double r_cross =rel_rms(yk.data(),yq81.data(),(size_t)T*n_embd);       // protective gate J
-        CHECK(r_downkh<=1e-5,"NEW2 hard gate (down-of-kernel-H16)");
-        CHECK(r_cross<=2e-2,"NEW2 cross-path protective gate");
-        std::fprintf(stderr,"  NEW2 %s: HARD down-of-H16 rel_rms=%.17g | indep-chain=%.17g (fp16 flips=%d/%d)"
-                            " | vs-truth=%.17g | Q81chain-vs-truth=%.17g | NEW2-vs-Q81chain=%.17g\n",
+        CHECK(r_downkh<=1e-5,"shexp hard gate (down-of-kernel-H16)");
+        CHECK(r_cross<=2e-2,"shexp cross-path protective gate");
+        std::fprintf(stderr,"  shexp %s: HARD down-of-H16 rel_rms=%.17g | indep-chain=%.17g (fp16 flips=%d/%d)"
+                            " | vs-truth=%.17g | Q81chain-vs-truth=%.17g | shexp-vs-Q81chain=%.17g\n",
                      tl,r_downkh,r_indep,flip,T*n_ff,r_truth,r_q81_t,r_cross);
     }
 }
 
+// The q8_tc wrappers cache their env reads once per process (the serving
+// contract: the environment is fixed before the first projection), so the
+// kill-switch / exact_v2 yield gates run in child processes that start with
+// the required environment preset.  Each child only needs the wrapper's
+// return value, so it re-builds its own small buffers and exits 0/1.
+int yield_gate_child(const char* mode) {
+    const int K=2048, N=8192, T=4;
+    auto xqs=gen_x_qs(K,T); std::vector<uint8_t> hx; build_q81(xqs,K,T,hx);
+    auto wqs=gen_w_qs(K,N); std::vector<uint8_t> hw; build_q80(wqs,K,N,hw);
+    DevBuf d_x,d_w,d_y; d_x.alloc(hx.size()); d_w.alloc(hw.size()); d_y.alloc((size_t)T*N*4);
+    cudaMemcpy(d_x.p,hx.data(),hx.size(),cudaMemcpyHostToDevice);   // [H2D]
+    cudaMemcpy(d_w.p,hw.data(),hw.size(),cudaMemcpyHostToDevice);   // [H2D]
+    const void* W1[1]={d_w.p}; float* Y1[1]={ (float*)d_y.p }; int N1[1]={N};
+    bool handled = strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi");
+    const char* what;
+    if (std::strcmp(mode,"--yield-exact-v2")==0) what = "exact_v2 opt-in";
+    else if (std::strcmp(mode,"--yield-off")==0) what = "kill-switch (=0)";
+    else                                         what = "kill-switch (unset)";
+    std::fprintf(stderr,"  %s yields=%d\n", what, (int)!handled);
+    CHECK(!handled, what);
+    return g_fail==0?0:1;
+}
+
+// Run one yield gate in a child process.  env_set is a null-terminated pair
+// list applied to the inherited environment for the child only.  Returns 0
+// when the child reported success.
+int run_yield_gate(const char* mode, const char* const* env_set) {
+    for (const char* const* e = env_set; e && *e != nullptr; e += 2) setenv(e[0], e[1], 1);
+    pid_t pid = fork();
+    if (pid < 0) { std::fprintf(stderr,"FAIL: fork for %s\n", mode); ++g_fail; return 1; }
+    if (pid == 0) {
+        char* child_argv[] = { const_cast<char*>("q8_tc_decode_integration_test"), const_cast<char*>(mode), nullptr };
+        execv("/proc/self/exe", child_argv);   // fresh image: no CUDA state crosses the fork
+        std::fprintf(stderr,"FAIL: execv for %s\n", mode);
+        _exit(2);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    for (const char* const* e = env_set; e && *e != nullptr; e += 2) unsetenv(e[0]);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) { ++g_fail; return 1; }
+    return 0;
+}
+
 } // namespace
 
-int main(){
+int main(int argc, char** argv){
     if(cudaStreamCreate(&test_stream)!=cudaSuccess) return 2;
     struct StreamGuard { ~StreamGuard(){ cudaStreamDestroy(test_stream); } } stream_guard;
     std::fprintf(stderr,"== q8_tc_decode integration test (offline, sm_86) ==\n");
     strata::kernels::q8_tc_decode_init();     // must run OUTSIDE any graph capture
     g_seed = 20251224u;
+    if (argc > 1) return yield_gate_child(argv[1]);   // child mode: env-yield gates only
 
-    // G/F #4 + kqp bypass (C) + graph (E)
-    test_single(4096, 2048, "#4-k4096");
+    // G/F single-projection + kqp bypass (C) + graph (E)
+    test_single(4096, 2048, "k4096-single");
 
     // kqp bypass: hook fires with kqp off, yields with kqp on (dispatch counter)
     {
@@ -383,13 +429,13 @@ int main(){
         uint64_t c0=note_count("q8_tc_dec_k4096");
         strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,test_stream);       // kqp off -> hook fires
         uint64_t c1=note_count("q8_tc_dec_k4096");
-        CHECK(c1==c0+1,"kqp off -> #4 hook fires");
+        CHECK(c1==c0+1,"kqp off -> k4096 hook fires");
         setenv("STRATA_KQP_CUDA","1",1); setenv("STRATA_KQP_CUDA_FAST","1",1); setenv("STRATA_KQP_CUDA_EXACT","1",1);
         bool kqp_active = strata::core::kqp_cuda_active();   // STRATA_KQP_CUDA=1 drives mode>0; card_ok gates it
         if(kqp_active){
             strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,test_stream);
             uint64_t c2=note_count("q8_tc_dec_k4096");
-            CHECK(c2==c1,"kqp on -> #4 hook yields (bypass)");
+            CHECK(c2==c1,"kqp on -> k4096 hook yields (bypass)");
             std::fprintf(stderr,"  KQP bypass counter before=%llu after=%llu\n",(unsigned long long)c1,(unsigned long long)c2);
         } else {
             CHECK(false,"KQP runtime inactive; bypass cannot be verified");
@@ -398,11 +444,11 @@ int main(){
         CHECK(strata::core::kqp_cuda_fast(),"KQP fast active");
         uint64_t cf=note_count("q8_tc_dec_k4096");
         strata::kernels::native_mmvq(8,d_w.p,d_x.p,(float*)d_y.p,K,N,T,test_stream);
-        CHECK(note_count("q8_tc_dec_k4096")==cf+1,"KQP fast -> #4 hook fires");
+        CHECK(note_count("q8_tc_dec_k4096")==cf+1,"KQP fast -> k4096 hook fires");
         unsetenv("STRATA_KQP_CUDA"); unsetenv("STRATA_KQP_CUDA_FAST"); unsetenv("STRATA_KQP_CUDA_EXACT"); unsetenv("STRATA_Q8_TC_DECODE");
     }
 
-    // CUDA Graph capture + replay (#4)
+    // CUDA Graph capture + replay
     {
         const int K=4096,N=2048,T=4;
         auto wqs=gen_w_qs(K,N), xqs=gen_x_qs(K,T);
@@ -436,33 +482,21 @@ int main(){
         unsetenv("STRATA_Q8_TC_DECODE");
     }
 
-    // #1 GDN np2 {8192,4096} K=2048 ; #2 QSA np3 {8192,512,512} K=2048
-    test_multi(2048, {8192,4096}, "#1-gdn");
-    test_multi(2048, {8192,512,512}, "#2-qsa");
+    // GDN qkv+z np2 {8192,4096} ; QSA qkv np3 {8192,512,512} (K=2048)
+    test_multi(2048, {8192,4096}, "gdn-np2");
+    test_multi(2048, {8192,512,512}, "qsa-np3");
 
-    // A kill-switch ; B exact_v2 bypass
-    {
-        const int K=2048,T=4;
-        auto xqs=gen_x_qs(K,T); std::vector<uint8_t> hx; build_q81(xqs,K,T,hx);
-        auto wqs=gen_w_qs(K,8192); std::vector<uint8_t> hw; build_q80(wqs,K,8192,hw);
-        DevBuf d_x,d_w,d_y; d_x.alloc(hx.size()); d_w.alloc(hw.size()); d_y.alloc((size_t)T*8192*4);
-        cudaMemcpy(d_x.p,hx.data(),hx.size(),cudaMemcpyHostToDevice);   // [H2D]
-        cudaMemcpy(d_w.p,hw.data(),hw.size(),cudaMemcpyHostToDevice);   // [H2D]
-        const void* W1[1]={d_w.p}; float* Y1[1]={ (float*)d_y.p }; int N1[1]={8192};
-        unsetenv("STRATA_Q8_TC_DECODE");
-        CHECK(!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi"),"default yields");
-        setenv("STRATA_Q8_TC_DECODE","0",1);
-        bool kill_yields=!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi");
-        CHECK(kill_yields,"kill-switch OFF yields");
-        unsetenv("STRATA_Q8_TC_DECODE");
-        setenv("STRATA_Q8_TC_EXACT_V2","1",1);
-        bool exact_yields=!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi");
-        CHECK(exact_yields,"exact_v2 opt-in yields");
-        std::fprintf(stderr,"  bypass kill=%d exact_v2=%d\n",(int)kill_yields,(int)exact_yields);
-        unsetenv("STRATA_Q8_TC_EXACT_V2");
-    }
+    // A kill-switch ; B exact_v2 bypass.  The wrappers cache their env reads
+    // once per process, so each gate runs in a child process started with the
+    // required environment preset.
+    unsetenv("STRATA_Q8_TC_DECODE"); unsetenv("STRATA_Q8_TC_EXACT_V2");
+    run_yield_gate("--yield-default", nullptr);
+    const char* off_env[]   = { "STRATA_Q8_TC_DECODE", "0", nullptr };
+    const char* exact_env[] = { "STRATA_Q8_TC_DECODE", "1", "STRATA_Q8_TC_EXACT_V2", "1", nullptr };
+    run_yield_gate("--yield-off", off_env);
+    run_yield_gate("--yield-exact-v2", exact_env);
 
-    test_new2();
+    test_shexp_fp16();
 
     if(g_fail==0) std::printf("q8_tc_decode_integration_test PASS (0 failures)\n");
     else { std::printf("q8_tc_decode_integration_test FAIL (%d)\n", g_fail); return 1; }

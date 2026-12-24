@@ -28,6 +28,14 @@ inline bool q8tc_env_on(const char* name) {
     return !(v[0] == '0' && v[1] == '\0');         // "0" = off
 }
 
+// The two opt-in env reads below are cached once per process (the environment
+// is fixed before serving); every projection dispatch then reads a static bool
+// instead of calling std::getenv again.
+inline bool q8tc_decode_optin() {
+    static const bool on = q8tc_env_on("STRATA_Q8_TC_DECODE");
+    return on;
+}
+
 inline bool q8tc_strict_exact() {
     return strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact();
 }
@@ -35,9 +43,13 @@ inline bool q8tc_strict_exact() {
 inline bool q8tc_exact_v2_optin() {
     // exact_v2 0-ULP path is opt-in via STRATA_Q8_TC_EXACT_V2=1|2|3.
     // When opted-in we MUST yield (never override explicit exact mode).
-    const char* v = std::getenv("STRATA_Q8_TC_EXACT_V2");
-    if (v == nullptr) return false;
-    return !(v[0] == '0' && v[1] == '\0');
+    // NB: unlike q8tc_env_on, an empty value counts as opted-in here.
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q8_TC_EXACT_V2");
+        if (v == nullptr) return false;
+        return !(v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
 }
 
 // Architecture capability is distinct from the number of SMs used for grids.
@@ -63,7 +75,7 @@ void q8_tc_decode_init() {
 
 bool q8_tc_decode_eligible(int K, int T, const void* X,
                            const void* const* W, float* const* Y, int num_proj) {
-    if (!q8tc_env_on("STRATA_Q8_TC_DECODE")) return false;   // kill-switch
+    if (!q8tc_decode_optin()) return false;   // kill-switch
     if (q8tc_strict_exact() || q8tc_exact_v2_optin()) return false;                 // yield to exact_v2
     if (T < 1 || T > 8) return false;
     if (K <= 0 || (K & 31) != 0) return false;
@@ -92,7 +104,7 @@ bool q8_tc_decode_multi(const void* const* W, float* const* Y, const int* N,
 }
 
 bool q8_tc_decode_shexp_eligible(int T, int n_embd, int n_ff) {
-    if (!q8tc_env_on("STRATA_Q8_TC_DECODE")) return false;   // kill-switch
+    if (!q8tc_decode_optin()) return false;   // kill-switch
     if (T < 1 || T > 8) return false;
     if (n_ff != 512) return false;                 // gu kernel hardcodes n_ff=512
     if (n_embd <= 0 || (n_embd & 15) != 0) return false;   // down grid = n_embd/16

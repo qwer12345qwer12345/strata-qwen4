@@ -61,7 +61,7 @@ static constexpr int X_ROW_BYTES_K4096 = 128 * 36; // 4608
 static constexpr uint32_t MAGIC_U = 0x4B400000u;   // 1.5 * 2^23
 
 // ---------------------------------------------------------------------------
-// Low-level helpers (v2 skeleton, unchanged)
+// Low-level helpers.
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ void cp_async_cg16_l2_128(uint32_t smem_addr, const void* gmem_ptr) {
@@ -105,8 +105,8 @@ __device__ __forceinline__ uint32_t lds_u32(uint32_t smem_addr) {
     return v;
 }
 
-// X reads with the L1::evict_last hint (v2 small-kernel pattern): keeps the
-// shared X working set L1-resident against streaming traffic.
+// X reads with the L1::evict_last hint: keeps the shared X working set
+// L1-resident against streaming traffic.
 __device__ __forceinline__ uint32_t ldg_u32_evict_last(const uint32_t* ptr) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     uint32_t v;
@@ -136,10 +136,10 @@ __device__ __forceinline__ float magic_i2f(int biased) {
     return r;
 }
 
-// Upgrade 1 core: two m8n8k16 pieces of the SAME q8_0 block. The first MMA
+// Core MMA pair: two m8n8k16 pieces of the SAME q8_0 block. The first MMA
 // folds the magic bias straight into its C operand (=&r prevents aliasing
 // with the input); the second accumulates onto {d0, d1}. Result = exact
-// int32 dot32 + 0x4B400000, bit-identical to the v2 m16n8k32 c0/c1 outputs
+// int32 dot32 + 0x4B400000, bit-identical to the m16n8k32 c0/c1 outputs
 // (integer sums are exact and order-independent), minus two dead registers.
 __device__ __forceinline__ void mma8x2_s8_magic(
     uint32_t a_lo, uint32_t a_hi, uint32_t b_lo, uint32_t b_hi,
@@ -162,7 +162,7 @@ __device__ __forceinline__ void mma8x2_s8_magic(
 #endif
 }
 
-// v2 control (A/B): single m16n8k32 with duplicated A rows 8..15; c2/c3 dead.
+// Single m16n8k32 form with duplicated A rows 8..15; c2/c3 dead.
 __device__ __forceinline__ void mma_m16n8k32_s8_magic(
     int& c0, int& c1, int& c2, int& c3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -186,7 +186,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8_magic(
 // BM=8 pair compute: one SMEM-resident W row pair (two 34 B blocks) against
 // two X blocks held in registers. d0/d1 (token cols 2t / 2t+1) accumulate
 // into acc0/acc1 scaled by the W/X half scales. M8=1 -> 2x m8n8k16,
-// M8=0 -> v2 m16n8k32 control.
+// M8=0 -> the single m16n8k32 form.
 template <int M8>
 __device__ __forceinline__ void compute_pair_bm8(
     uint32_t p_addr, int t, int lane_base,
@@ -293,8 +293,8 @@ __device__ __forceinline__ void issue_slice_k2048_full(
     cp_async_commit_group();
 }
 
-// Guarded slice issue with RUNTIME tile count (upgrade 1: no <2>/<4> template
-// split). pf_rows = valid rows of the referenced tile (8 unless last tile).
+// Guarded slice issue with a runtime tile count (no <2>/<4> template split).
+// pf_rows = valid rows of the referenced tile (8 unless last tile).
 // cp0 offsets are recomputed from tid inside (constant division, few ALU) so
 // they do not occupy registers across the whole pipeline loop.
 __device__ __forceinline__ void issue_slice_k2048_rt(
@@ -319,7 +319,7 @@ __device__ __forceinline__ void issue_slice_k2048_rt(
 }
 
 // K=4096 slice issue: single tile, 8 rows, row_cnt in {7, 8} guard, no
-// 84-thread tail branch (upgrade 2). cp0 offsets recomputed from tid.
+// 84-thread tail branch. cp0 offsets recomputed from tid.
 __device__ __forceinline__ void issue_slice_k4096_rt(
     uint32_t s_dst, const uint8_t* g_w_base, int s, int row_cnt, int tid)
 {
@@ -339,7 +339,7 @@ __device__ __forceinline__ void issue_slice_k4096_rt(
 }
 
 // ---------------------------------------------------------------------------
-// Upgrade 1: fused K=2048 kernel.
+// BM=8 fused K=2048 multi-projection kernel.
 // grid = 280 CTAs; CTA p-range [c_start[p], c_start[p]+cp[p]) belongs wholly
 // to projection p. Local bijection: row_begin = floor(lc*Np/cp),
 // row_end = floor((lc+1)*Np/cp); n_tiles = ceil(row_cnt/8) >= 2.
@@ -409,7 +409,7 @@ void q8_tc_k2048_bm8_multi_kernel(
     issue_slice_k2048_full(s_cur, g_w_base, 0, tid);
     issue_slice_k2048_full(s_nxt, g_w_base, 1, tid);
 
-    // REG_X: preload the whole X row pair set for this warp (v2 skeleton).
+    // REG_X: preload the whole X row pair set for this warp.
     const int g_safe = (g < T) ? g : 0;
     const uint8_t* x_row = static_cast<const uint8_t*>(X)
                          + static_cast<size_t>(g_safe) * X_ROW_BYTES_K2048;
@@ -443,7 +443,7 @@ void q8_tc_k2048_bm8_multi_kernel(
     };
 
     // Tiles 0 .. n_tiles-2 with continuous cross-tile prefetch (single
-    // barrier section at each tile boundary, v2 skeleton).
+    // barrier section at each tile boundary).
     #pragma unroll 1
     for (int tile = 0; tile < n_tiles - 1; ++tile) {
         const int g_base_s = tile * 4;
@@ -515,14 +515,14 @@ void q8_tc_k2048_bm8_multi_kernel(
     }
 }
 
-// Force both MMA flavors to codegen so ptxas -v documents both (A/B evidence).
+// Force both MMA flavors to codegen so ptxas -v reports register use for both.
 template __global__ void q8_tc_k2048_bm8_multi_kernel<0>(
     const Q8MultiProjDesc, const FusedPlan, const void*, int);
 template __global__ void q8_tc_k2048_bm8_multi_kernel<1>(
     const Q8MultiProjDesc, const FusedPlan, const void*, int);
 
 // ---------------------------------------------------------------------------
-// Upgrade 2: (N=2048, K=4096). BM=8, grid=280, single tile of 8 slices,
+// (N=2048, K=4096). BM=8, grid=280, single tile of 8 slices,
 // X read straight from L1 (no REG_X), 2x m8n8k16, SMEM 15232 B.
 // ---------------------------------------------------------------------------
 
@@ -534,7 +534,7 @@ void q8_tc_k4096_bm8_kernel(
     int T)
 {
     constexpr int N = 2048;
-    const int grid_n = static_cast<int>(gridDim.x);   // 动态 grid (路由 = max(4*sm, ceil(N/8)))
+    const int grid_n = static_cast<int>(gridDim.x);   // dynamic grid (routing = max(4*sm, ceil(N/8)))
 
     __align__(16) __shared__ uint8_t s_mem[SMEM_TOTAL_BM8];
     const uint32_t s_base = static_cast<uint32_t>(__cvta_generic_to_shared(s_mem));
@@ -544,7 +544,7 @@ void q8_tc_k4096_bm8_kernel(
     // int32 exact: cta <= 279, N = 2048.
     const int row_begin = (cta * N) / grid_n;
     const int row_end   = ((cta + 1) * N) / grid_n;
-    const int row_cnt   = row_end - row_begin;   // <= 8 (grid 护栏保证)
+    const int row_cnt   = row_end - row_begin;   // <= 8 (guaranteed by the grid guard)
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int warp_id   = tid >> 5;
@@ -625,16 +625,14 @@ void q8_tc_k4096_bm8_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// v2.7 Attack 2: (N=2048, K=4096) BM=16 / grid=140 symmetric 3W+3X kernel.
+// (N=2048, K=4096) BM=16 / grid=140 symmetric 3W+3X kernel.
 //
-// Motivation (user correction): (4096,2048) and (2048,4096) carry byte-equal
-// weights (8,912,896 B) yet (4096,2048) already runs ~12.6/13.3 us in v2, so
-// the 8.9 MB weight floor is well below v2.6's BM=8 ceiling. The untested
-// physical point is BM=16 / grid=140: 2048/140 = 14..15 rows/CTA fills the
-// m16n8k32 to 91.4% useful rows, halves X L2 traffic, and grid=140 = 2 CTAs/SM
-// (+0.83% ideal imbalance, the 70-SM optimum). X is switched from the 8-way
-// divergent __ldg to cp.async.ca into SMEM, merged with W's cp.async.cg into a
-// single commit_group: zero LDG, zero STS, zero transpose ALU, 9 barriers.
+// Rationale: BM=16 / grid=140 runs 2048/140 = 14..15 rows/CTA, which fills the
+// m16n8k32 to 91.4% useful rows, halves the X L2 traffic vs BM=8, and grid=140
+// = 2 CTAs/SM (+0.83% ideal imbalance, the 70-SM optimum). X is switched from
+// the 8-way divergent __ldg to cp.async.ca into SMEM, merged with W's
+// cp.async.cg into a single commit_group: zero LDG, zero STS, zero transpose
+// ALU, 9 barriers.
 //
 // SMEM 39,408 B = 3W(3*8400) + 3X(3*4736); s_red (3584 B) reuses s_w[0] once
 // slice 6 is consumed. carveout=100, launch_bounds(256,2) -> 2 CTAs/SM.
@@ -770,7 +768,7 @@ void q8_tc_k4096_bm16_kernel(
     int T)
 {
     constexpr int N = 2048;
-    const int grid_n = static_cast<int>(gridDim.x);   // 动态 grid (路由 = max(2*sm, ceil(N/15)))
+    const int grid_n = static_cast<int>(gridDim.x);   // dynamic grid (routing = max(2*sm, ceil(N/15)))
 
     __align__(16) __shared__ uint8_t s_mem[SMEM_TOTAL_BM16];
     const uint32_t s_base    = static_cast<uint32_t>(__cvta_generic_to_shared(s_mem));
@@ -780,7 +778,7 @@ void q8_tc_k4096_bm16_kernel(
     const int cta = static_cast<int>(blockIdx.x);
     const int row_begin = (cta * N) / grid_n;
     const int row_end   = ((cta + 1) * N) / grid_n;
-    const int row_cnt   = row_end - row_begin;   // <= 15 (grid 护栏保证)
+    const int row_cnt   = row_end - row_begin;   // <= 15 (guaranteed by the grid guard)
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int warp_id   = tid >> 5;
@@ -870,12 +868,12 @@ void q8_tc_k4096_bm16_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// v2.7 Attack 1 Step 1B: (K=2048) BM=16 / grid=140 full-resident-X kernel for
-// #1 {8192,4096} and #2 {8192,512,512} (and single {8192}/{4096}).
+// (K=2048) BM=16 / grid=140 full-resident-X kernel for the np2 {8192,4096} and
+// np3 {8192,512,512} shapes (and single {8192}/{4096}).
 //
-// FORCE_G0 probe proved the +~1.7us T=1->T=8 gap is the prologue's 24 8-way
-// divergent REG_X __ldg (T=1 coalesced on token 0, T=8 spans eight 2304B-apart
-// token rows). This kernel loads the WHOLE X (8 tokens x 64 blocks x 36B) into
+// The +~1.7us T=1->T=8 gap traces to the prologue's 24 8-way divergent REG_X
+// __ldg (T=1 coalesced on token 0, T=8 spans eight 2304B-apart token rows).
+// This kernel loads the WHOLE X (8 tokens x 64 blocks x 36B) into
 // SMEM ONCE in the prologue via merged cp.async.ca (5 per warp, src_size=(w<T)
 // ?16:0 hardware zero-fill), solidifies it behind one wait+__syncthreads, then
 // the whole 4-6 tile lifetime reads X from SMEM only (zero global X reads).
@@ -936,8 +934,9 @@ __device__ __forceinline__ void issue_x_full_bm16x(
     }
 }
 
-// v2.7 Attack 5: bm16x 尾 tile 消除 · 变体 A (整 tile Bresenham, Np%16==0).
-// 复用 bm16x 全部 helper, 只改 tile 划分: Tp=Np>>4 整 tile, 0 尾 tile/0 r_hi 折叠/0 epilogue 守护.
+// Whole-tile bm16x variant (Np % 16 == 0): reuses every bm16x helper, only the
+// tile split changes: Tp = Np >> 4 whole tiles, no tail tile / r_hi fold /
+// epilogue guard.
 __global__ __launch_bounds__(BLOCK_THREADS, 2)
 void q8_tc_k2048_bm16_multi_kernel(const Q8MultiProjDesc d, const FusedPlan plan, const void* __restrict__ X, int T){
     __align__(16) __shared__ uint8_t s_mem[SMEM_TOTAL_BM16X];
@@ -1002,7 +1001,7 @@ void q8_tc_k2048_bm16_multi_kernel(const Q8MultiProjDesc d, const FusedPlan plan
 }
 
 // ---------------------------------------------------------------------------
-// v2.7 Attack 3 (Task B): #5 (N=2048, K=512) 256-thr / 8-warp single-shot.
+// (N=2048, K=512) 256-thr / 8-warp single-shot.
 // grid=128 -> exactly 16 rows/CTA (0 dead compute, 0 row guard). 8 warps each
 // own one even/odd block pair (warp_id*2, +1) = 16 blocks (K=512) in one shot.
 // W cp.async.cg.L2::128B + X cp.async.ca (src_size zero-fill) share ONE
@@ -1119,7 +1118,7 @@ void q8_tc_k512_w8_kernel(
 // ===========================================================================
 // Kernel A -- Shared Expert gate/up + SwiGLU fusion (T<=8).
 //   W_gate(512,2048) . x  +  W_up(512,2048) . x  --SwiGLU-->  fp32 H[T,512].
-//   Replaces the #3 axbw_nosk_k2048 + native_swiglu(_quantize) front chain.
+//   Replaces the axbw_nosk_k2048 + native_swiglu(_quantize) front chain.
 //   grid=128 (4 out rows/CTA, r0 = cta*4), block=256 (8 warps).
 //   3-stage W (s_w[3][8][SMEM_STRIDE]) + 3-stage X (s_x[3][8][X_TOK_STRIDE_B],
 //   per-slice, warp_id==tok cp.async.ca with src_size=0 zero-fill for tok>=T).
@@ -1177,9 +1176,9 @@ __device__ __forceinline__ void issue_x_shexp_gu(
 }
 
 // ---------------------------------------------------------------------------
-// Upgrade 3a/3b + single (512,2048): v2 axbw_nosk_k2048 essence, wrapped in a
-// guarded 8-row tile loop with per-projection CTA partition (and optional
-// reversed local index for plan 3B). 0 workspace, 0-SMEM-X, evict_last X.
+// (512,2048) small-N kernels: the axbw_nosk_k2048 essence, wrapped in a
+// guarded 8-row tile loop with per-projection CTA partition (and an optional
+// reversed local index). 0 workspace, 0-SMEM-X, evict_last X.
 // ---------------------------------------------------------------------------
 
 struct SmallPlan {           // 44 B, passed by value
@@ -1189,7 +1188,7 @@ struct SmallPlan {           // 44 B, passed by value
     unsigned reverse_mask;   // bit p: lc = cp[p]-1 - (cta - cta_start[p])
 };
 
-// v2 small-kernel helpers (verbatim semantics from the v2 small-kernel reference).
+// Small-kernel helpers (shared by the nosk kernels).
 __device__ __forceinline__ float unpack_half_lo(uint32_t v) {
     return __half2float(__ushort_as_half(static_cast<uint16_t>(v & 0xFFFFu)));
 }
@@ -1430,8 +1429,8 @@ void q8_tc_axbw_nosk_k2048_kernel(
     }
 }
 
-// Upgrade 3 (#5): (2048, 512). v2 awbx_nosk<512> with grid 128 -> 140,
-// r < row_cnt guards on cp.async and on the output store.
+// (2048, 512): awbx_nosk<512> with grid 140, r < row_cnt guards on cp.async
+// and on the output store.
 __global__ __launch_bounds__(128, 2)
 void q8_tc_awbx_nosk_k512_kernel(
     const uint8_t* __restrict__ W,
@@ -1567,7 +1566,7 @@ void q8_tc_awbx_nosk_k512_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Upgrade 4: generic deterministic per-row map_row DP4A fallback.
+// Generic deterministic per-row map_row DP4A fallback.
 // Handles any descriptor: cross-projection boundaries, odd N, K%256!=0, T>8.
 // ---------------------------------------------------------------------------
 
@@ -1594,7 +1593,7 @@ __device__ __forceinline__ int fb_block_dot(const u8* wblk, const u8* xblk, cons
             if (i < 7) {
                 hi = p[i + 1];
             } else {
-                const u8* hp = wblk + 32;   // 4-aligned in this branch
+                const u8* hp = wblk + 32;   // q+30: 4-aligned on this branch (q itself is misaligned here)
                 if (wblk + 36 <= w_end) {
                     hi = *reinterpret_cast<const u32*>(hp);
                 } else {
@@ -1664,9 +1663,11 @@ __global__ void q8_tc_fallback_kernel(
 }
 
 
-// ==================== NEW2-FP16: Shared Expert 最终封箱 (2 核链) ====================
-// 核A fp16 (q8_tc_shexp_gu_swiglu_fp16_kernel) + q8_tc_shexp_down_hmma_kernel (HMMA down, fp16 H 直读).
-// 替代 NEW3 3 核链 (kernelA fp32 + native_quant + k512_w8+gl), 省 native_quant.
+// ==================== Shared-expert FP16 chain (2 kernels) ====================
+// q8_tc_shexp_gu_swiglu_fp16_kernel (fused gate+up+SwiGLU -> FP16 H) followed by
+// q8_tc_shexp_down_hmma_kernel (HMMA down, reading the FP16 H directly): the
+// FP16 H folds the quantization step into kernel A, dropping the separate
+// quant kernel of the earlier 3-kernel chain.
 __device__ __forceinline__ __half2 nh2_lo(uint32_t u4){uint32_t lo;asm("prmt.b32 %0,%1,%2,%3;":"=r"(lo):"r"(u4),"n"(0x64006400u),"n"(0x5150));uint32_t c=0xE480E480u,r;asm("add.f16x2 %0,%1,%2;":"=r"(r):"r"(lo),"r"(c));return *reinterpret_cast<__half2*>(&r);}
 __device__ __forceinline__ __half2 nh2_hi(uint32_t u4){uint32_t hi;asm("prmt.b32 %0,%1,%2,%3;":"=r"(hi):"r"(u4),"n"(0x64006400u),"n"(0x5352));uint32_t c=0xE480E480u,r;asm("add.f16x2 %0,%1,%2;":"=r"(r):"r"(hi),"r"(c));return *reinterpret_cast<__half2*>(&r);}
 __device__ __forceinline__ void hmma16(float&c0,float&c1,float&c2,float&c3,uint32_t a0,uint32_t a1,uint32_t a2,uint32_t a3,uint32_t b0,uint32_t b1){
@@ -1675,7 +1676,7 @@ __device__ __forceinline__ void hmma16(float&c0,float&c1,float&c2,float&c3,uint3
         :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
 }
 
-// 核 A fp16 (同前, 略)
+// Kernel A: fused gate+up+SwiGLU -> FP16 H (grid = n_ff/4, block 256).
 __global__ __launch_bounds__(BLOCK_THREADS, 2)
 void q8_tc_shexp_gu_swiglu_fp16_kernel(const uint8_t* __restrict__ Wg, const uint8_t* __restrict__ Wu,
                           const void* __restrict__ X, __half* __restrict__ H, int T){
@@ -1710,7 +1711,7 @@ void q8_tc_shexp_gu_swiglu_fp16_kernel(const uint8_t* __restrict__ Wg, const uin
         if(tok<T){const float h=__fmul_rn(__fdividef(gate,__fadd_rn(1.0f,__expf(-gate))),up);
             H[static_cast<size_t>(tok)*512+r0+r_local]=__float2half_rn(fminf(fmaxf(h,-65504.0f),65504.0f));}}}
 
-// q8_tc_shexp_down_hmma_kernel v2: 镜像 compute_pair_bm16_smemx W 解包
+// q8_tc_shexp_down_hmma_kernel: mirrors the W unpacking of compute_pair_bm16_smemx.
 constexpr int S_H_U32=264, S_H_BYTES=8*S_H_U32*4, SMEM_TOTAL_H=W_RES_K512+S_H_BYTES+SRED_K512;
 __global__ __launch_bounds__(BLOCK_THREADS, 2)
 void q8_tc_shexp_down_hmma_kernel(const uint8_t* __restrict__ W, const __half* __restrict__ H,
@@ -1731,37 +1732,37 @@ void q8_tc_shexp_down_hmma_kernel(const uint8_t* __restrict__ W, const __half* _
      asm volatile("cp.async.ca.shared.global [%0],[%1],16,%2;\n"::"r"(dst+lane*16u),"l"(src+lane*16),"r"(sz));
      asm volatile("cp.async.ca.shared.global [%0],[%1],16,%2;\n"::"r"(dst+512u+lane*16u),"l"(src+512+lane*16),"r"(sz));}
     cp_async_commit_group();cp_async_wait_group<0>();__syncthreads();
-    // 镜像 compute_pair_bm16_smemx: p_lo (行g) / p_hi (行g+8), 块对 warp_id*68
+    // Mirrors compute_pair_bm16_smemx: p_lo (row g) / p_hi (row g+8), block pair warp_id*68
     const int r_hi=(g+8<16)?(g+8):g;
     const uint32_t p_lo=s_base+g*SMEM_STRIDE+warp_id*68+t*4;
     const uint32_t p_hi=s_base+r_hi*SMEM_STRIDE+warp_id*68+t*4;
     const uint32_t h_row_g=s_h_base+static_cast<uint32_t>(g)*S_H_U32*4;
-    // 块起始 (无 t*4): 偶块 d/qs 基址, 奇块 +34
+    // Block start (no t*4): even block's d/qs base, odd block +34
     const uint32_t bs_g=s_base+g*SMEM_STRIDE+warp_id*68;
     const uint32_t bs_h=s_base+r_hi*SMEM_STRIDE+warp_id*68;
 
     float tot0=0,tot1=0,tot2=0,tot3=0;
     #pragma unroll
     for(int blk=0;blk<2;++blk){
-        // d_w: 偶块 d 在 bs+0 (u32 低16); 奇块 d 在 bs+34 -> 读对齐 u32[bs+32] 取高16
+        // d_w: even block's d at bs+0 (u32 low 16 bits); odd block's d at bs+34 -> read the aligned u32[bs+32] and take its high 16 bits
         const uint32_t dwg_bits = blk ? (lds_u32(bs_g+32u)>>16) : (lds_u32(bs_g)&0xFFFFu);
         const uint32_t dwh_bits = blk ? (lds_u32(bs_h+32u)>>16) : (lds_u32(bs_h)&0xFFFFu);
         const float dwg=__half2float(__ushort_as_half((uint16_t)dwg_bits));
         const float dwh=__half2float(__ushort_as_half((uint16_t)dwh_bits));
-        // 行g / 行g+8 的 W 解包 (镜像 compute_pair_bm16_smemx)
-        uint32_t q_g0,q_g1,q_h0,q_h1;  // 行g 半块0/1, 行g+8 半块0/1 (本 blk 的 32 块)
+        // W unpacking for row g / row g+8 (mirrors compute_pair_bm16_smemx)
+        uint32_t q_g0,q_g1,q_h0,q_h1;  // row g half-blocks 0/1, row g+8 half-blocks 0/1 (this block's 32 qs bytes)
         if(blk==0){
-            // 偶块: qs 在 bs+2 (非对齐) -> funnelshift; 半块0=qs[4t..4t+3], 半块1=qs[16+4t..19+4t]
+            // Even block: qs at bs+2 (unaligned) -> funnelshift; half-block 0 = qs[4t..4t+3], half-block 1 = qs[16+4t..19+4t]
             uint32_t lo0=lds_u32(p_lo+0u),lo1=lds_u32(p_lo+4u),hi0=lds_u32(p_lo+16u),hi1=lds_u32(p_lo+20u);
             q_g0=__funnelshift_r(lo0,lo1,16); q_g1=__funnelshift_r(hi0,hi1,16);
             uint32_t l0=lds_u32(p_hi+0u),l1=lds_u32(p_hi+4u),h0=lds_u32(p_hi+16u),h1=lds_u32(p_hi+20u);
             q_h0=__funnelshift_r(l0,l1,16); q_h1=__funnelshift_r(h0,h1,16);
         } else {
-            // 奇块: qs 在 bs+36 (对齐) -> 直读; 半块0=qs[4t..4t+3]@bs+36+4t, 半块1=qs[16+4t..]@bs+52+4t
+            // Odd block: qs at bs+36 (aligned) -> direct load; half-block 0 = qs[4t..4t+3] @ bs+36+4t, half-block 1 = qs[16+4t..] @ bs+52+4t
             q_g0=lds_u32(bs_g+36u+t*4u); q_g1=lds_u32(bs_g+52u+t*4u);
             q_h0=lds_u32(bs_h+36u+t*4u); q_h1=lds_u32(bs_h+52u+t*4u);
         }
-        // 2 半块各 1 HMMA, C_local 累加后 *dw? 用户: 每块 2 mma 后统一 *dw. 这里逐半块 *dw 等价 (dw 同块)
+        // Each half-block feeds one HMMA; scaling per half-block is equivalent to scaling once after the block's two MMAs, since dw is shared by both half-blocks.
         #pragma unroll
         for(int hk=0;hk<2;++hk){
             uint32_t qg=hk?q_g1:q_g0, qh=hk?q_h1:q_h0;
@@ -1793,14 +1794,15 @@ void q8_tc_shexp_down_hmma_kernel(const uint8_t* __restrict__ W, const __half* _
 }
 
 // ===========================================================================
-// 生产泛化: sm_count 动态适配 + Bresenham 多投影 CTA 分配.
-// g_sm_count: init 缓存的 MultiProcessorCount (0 = 未 init, 路由回退封板固定值).
+// Runtime generalization: dynamic sm_count adaptation + Bresenham multi-projection CTA allocation.
+// g_sm_count: the MultiProcessorCount cached by init (0 = not initialized; routing falls back to the fixed reference grids).
 // ===========================================================================
 inline int g_sm_count = 0;
 
-// 按比例 W[] 把 grid 个 CTA Bresenham 分配到 num_proj 个投影.
-// c_start[p]=投影 p 首 CTA, cp[p]=投影 p 的 CTA 数. 每投影 >=1, 末投影吃余数, sum(cp)==grid.
-// 权重 W[]: bm16-multi 用整 tile 数 T_p=N_p>>4; old_bm8 用行数 N_p.
+// Bresenham-allocate the grid's CTAs to the num_proj projections in proportion to W[].
+// c_start[p] = projection p's first CTA, cp[p] = its CTA count. Each projection gets >= 1,
+// the last absorbs the remainder, sum(cp) == grid.
+// Weights W[]: bm16-multi uses whole-tile counts T_p = N_p >> 4; the bm8 kernels use row counts N_p.
 inline void q8_tc_alloc_proj(int grid, const int* W, int num_proj, int* c_start, int* cp) {
     int64_t total = 0;
     for (int i = 0; i < num_proj; ++i) total += W[i];
@@ -1811,24 +1813,24 @@ inline void q8_tc_alloc_proj(int grid, const int* W, int num_proj, int* c_start,
         for (int i = 0; i <= p; ++i) cum += W[i];
         int b = static_cast<int>((static_cast<int64_t>(grid) * cum) / total);
         int c = b - used;
-        if (c < 1) c = 1;                 // 每投影 >= 1
+        if (c < 1) c = 1;                 // each projection >= 1
         cp[p] = c;
         used += c;
         c_start[p + 1] = used;
     }
-    cp[num_proj - 1] = grid - used;       // 末投影吃余数
+    cp[num_proj - 1] = grid - used;       // the last projection absorbs the remainder
     if (cp[num_proj - 1] < 1) cp[num_proj - 1] = 1;
 }
 
-// 动态 grid (sm_count>0 用 2/4*sm_count, 否则回退封板固定值).
-// bm16/bm8(k4096) 带 s_w 行数护栏: grid >= ceil(N/行上限) 防小 SM 越界.
+// Dynamic grid (sm_count > 0 -> 2/4 * sm_count, else the fixed reference grid).
+// bm16 / bm8(k4096) carry an s_w row-count guard: grid >= ceil(N / row cap) prevents small-SM overflow.
 inline int q8_tc_grid_bm16_multi()          { return g_sm_count > 0 ? 2 * g_sm_count : 140; }
 inline int q8_tc_grid_bm8()            { return g_sm_count > 0 ? 4 * g_sm_count : 280; }
 inline int q8_tc_grid_bm16(int N)      { int base = g_sm_count > 0 ? 2*g_sm_count : 140; int guard = (N + 14) / 15; return base > guard ? base : guard; }
 inline int q8_tc_grid_bm8_k4096(int N) { int base = g_sm_count > 0 ? 4*g_sm_count : 280; int guard = (N + 7)  / 8;  return base > guard ? base : guard; }
 
-// 构造 FusedPlan: grid 个 CTA 按权重 Bresenham 分配到 num_proj 投影.
-// by_tile=true -> 权重 T_p=N_p>>4 (bm16-multi); false -> 权重 N_p (old_bm8).
+// Build a FusedPlan: Bresenham-allocate the grid's CTAs to the num_proj projections by weight.
+// by_tile = true -> weight T_p = N_p >> 4 (bm16-multi); false -> weight N_p (bm8).
 inline FusedPlan q8_tc_make_plan(int grid, const int* Np, int num_proj, bool by_tile) {
     FusedPlan pl{};
     pl.num_proj = num_proj;
@@ -1847,7 +1849,7 @@ inline FusedPlan q8_tc_make_plan(int grid, const int* Np, int num_proj, bool by_
 inline cudaError_t init_q8_tc_decode() {
     using namespace q8_tc_decode;
     cudaError_t e;
-    // sm_count 缓存 (生产泛化): 路由按 2/4 * sm_count 动态算 grid, 严防小 SM 越界.
+    // Cache sm_count: routing computes the grid dynamically as 2/4 * sm_count, strictly preventing small-SM overflow.
     int dev = 0;
     e = cudaGetDevice(&dev);
     if (e != cudaSuccess) return e;
@@ -1873,7 +1875,7 @@ inline cudaError_t init_q8_tc_decode() {
     e = cudaFuncSetAttribute(q8_tc_axbw_nosk_k2048_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout, 50);
     if (e != cudaSuccess) return e;
-    constexpr int kS5Carveout = 25;   // S5_GRID=140 (封板)
+    constexpr int kS5Carveout = 25;   // the k512 fallback launches grid 140
     e = cudaFuncSetAttribute(q8_tc_awbx_nosk_k512_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout, kS5Carveout);
     if (e != cudaSuccess) return e;
@@ -1924,7 +1926,7 @@ inline cudaError_t launch_q8_tc_decode(
                 }
             } else if (desc.num_proj == 2) {
                 if (desc.N[0] == 8192 && desc.N[1] == 4096) {
-                    // bm16-multi 全 T 胜; grid=2*sm, 权重 T_p=N_p>>4 (整 tile Bresenham).
+                    // bm16-multi wins for all T; grid = 2*sm, weights T_p = N_p >> 4 (whole-tile Bresenham).
                     if ((reinterpret_cast<uintptr_t>(X) & 15) == 0) {
                         const int gt = q8_tc_grid_bm16_multi();
                         int Np2[2] = {desc.N[0], desc.N[1]};
@@ -1939,7 +1941,7 @@ inline cudaError_t launch_q8_tc_decode(
                     return cudaGetLastError();
                 }
                 if (desc.N[0] == 512 && desc.N[1] == 512) {
-                    // Plan 3B (winner): grid 140, reversed local index on W[1].
+                    // grid 140, reversed local index on W[1].
                     SmallPlan plan{{0, 70, 0}, {70, 70, 0}, 2, 2u};
                     q8_tc_axbw_nosk_k2048_kernel<<<140, 256, 0, stream>>>(desc, plan,
                         static_cast<const Q8_1*>(X), T);
@@ -1947,7 +1949,7 @@ inline cudaError_t launch_q8_tc_decode(
                 }
             } else {  // num_proj == 3
                 if (desc.N[0] == 8192 && desc.N[1] == 512 && desc.N[2] == 512) {
-                    // bm16-multi 消灭饥饿尾 tile; 交叉点 T>=3 (T1/2 fused bm8 胜).
+                    // bm16-multi eliminates the starving tail tile; crossover at T >= 3 (T=1/2 favor the fused bm8).
                     if (T >= 3 && (reinterpret_cast<uintptr_t>(X) & 15) == 0) {
                         const int gt = q8_tc_grid_bm16_multi();
                         int Np3[3] = {desc.N[0], desc.N[1], desc.N[2]};
@@ -1963,8 +1965,8 @@ inline cudaError_t launch_q8_tc_decode(
                 }
             }
         } else if (K == 4096 && desc.num_proj == 1 && desc.N[0] == 2048) {
-            // bm16 护栏 grid=max(2*sm, ceil(N/15)): s_w 每 CTA <=15 行, 防小 SM 越界
-            // (68SM 上 2*68=136 -> 2048/136=15.06 -> 16 行越界! 护栏 ceil(2048/15)=137).
+            // bm16 guard grid = max(2*sm, ceil(N/15)): s_w is <= 15 rows per CTA, preventing small-SM overflow
+            // (on a 68-SM card 2*68 = 136 -> 2048/136 = 15.06 -> 16 rows would overflow! The guard ceil(2048/15) = 137).
             if ((reinterpret_cast<uintptr_t>(X) & 15) == 0) {
                 const int g16 = q8_tc_grid_bm16(desc.N[0]);
                 q8_tc_k4096_bm16_kernel<<<g16, BLOCK_THREADS, 0, stream>>>(
@@ -1976,7 +1978,7 @@ inline cudaError_t launch_q8_tc_decode(
                 desc.W[0], X, desc.Y[0], T);
             return cudaGetLastError();
         } else if (K == 512 && desc.num_proj == 1 && desc.N[0] == 2048) {
-            // k512_w8: grid=N/16 (入口校验 N%16==0 + 16B 对齐, 否则安全回退 awbx_nosk_k512).
+            // k512_w8: grid = N/16 (the entry validates N % 16 == 0 + 16B alignment, otherwise it safely falls back to awbx_nosk_k512).
             if ((desc.N[0] % 16) == 0 && (reinterpret_cast<uintptr_t>(X) & 15) == 0) {
                 const int g = desc.N[0] / 16;
                 q8_tc_k512_w8_kernel<<<g, BLOCK_THREADS, 0, stream>>>(
@@ -1991,7 +1993,7 @@ inline cudaError_t launch_q8_tc_decode(
         }
     }
 
-    // Upgrade 4: deterministic generic fallback (any shape, T>8, K%256!=0).
+    // Deterministic generic fallback (any shape, T>8, K%256!=0).
     {
         const int rows = static_cast<int>(total);
         int grid = (rows + 255) / 256;

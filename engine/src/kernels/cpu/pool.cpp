@@ -1039,7 +1039,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     plan_cores_ = wplan.cores;
     plan_logical_ = plan_in.logical;
     if (n_ < 1) n_ = 1;
-    init_orch();   // P/E-weighted slices + fuse + host-join, from the now-final topo_/n_/pinned_ (reads no /sys here)
+    init_slice_plan();   // P/E-weighted slices + fuse + host-join, from the now-final topo_/n_/pinned_ (reads no /sys here)
     dg_w_.reset(new DiagW[(size_t) n_ + 1]);
     wstate_.reset(new std::atomic<int32_t>[(size_t) n_]);
     for (int i = 0; i < n_; ++i) wstate_[(size_t) i].store(kParked);
@@ -1157,15 +1157,15 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     if (!lazy) start_workers();
 }
 
-void ExpertPool::init_orch() {
-    // orch_ is a freshly default-constructed member here (init_orch runs once, in the constructor); the fields are
-    // set below.  (No `orch_ = OrchState{}`: OrchState holds std::atomic barriers, which are not assignable.)
+void ExpertPool::init_slice_plan() {
+    // slice_plan_ is a freshly default-constructed member here (init_slice_plan runs once, in the constructor); the fields are
+    // set below.  (No `slice_plan_ = HybridSlicePlan{}`: HybridSlicePlan holds std::atomic barriers, which are not assignable.)
     pe_weighted_ = false;
     const char* pw = std::getenv("STRATA_POOL_PE_WEIGHT");
     const char* fenv = std::getenv("STRATA_POOL_FUSE_PHASES");
     const char* jenv = std::getenv("STRATA_POOL_HOST_JOIN");
-    orch_.fuse = fenv != nullptr && fenv[0] == '1';
-    orch_.join = jenv != nullptr && jenv[0] == '1';
+    slice_plan_.fuse = fenv != nullptr && fenv[0] == '1';
+    slice_plan_.join = jenv != nullptr && jenv[0] == '1';
 
     // The weighting mode.  STRATA_POOL_PE_WEIGHT unset: on a pinned hybrid CPU it means "auto" (weight = capacity /
     // the smallest capacity, so an E-core gets 1 and a P-core its capacity ratio).  "0" turns the weighting off.
@@ -1185,40 +1185,40 @@ void ExpertPool::init_orch() {
         if (end != nullptr && *end == '\0' && std::isfinite(r) && r > 0.0) ratio = r;
     }
 
-    orch_.lanes = n_ + (orch_.join ? 1 : 0);
-    std::vector<double> weights((size_t) orch_.lanes, 1.0);
+    slice_plan_.lanes = n_ + (slice_plan_.join ? 1 : 0);
+    std::vector<double> weights((size_t) slice_plan_.lanes, 1.0);
     // per-lane capacity and P/E flag (worker i -> worker i; the host lane, when it joins, -> host_cap/host_is_e)
-    std::vector<long> caps((size_t) orch_.lanes, -1);
-    std::vector<uint8_t> ise((size_t) orch_.lanes, 0);
+    std::vector<long> caps((size_t) slice_plan_.lanes, -1);
+    std::vector<uint8_t> ise((size_t) slice_plan_.lanes, 0);
     bool have_cap = false;
     for (int i = 0; i < n_ && i < (int) topo_.worker_caps.size(); ++i) {
         caps[(size_t) i] = topo_.worker_caps[(size_t) i];
         ise[(size_t) i] = topo_.worker_is_e.empty() ? 0 : topo_.worker_is_e[(size_t) i];
         if (caps[(size_t) i] > 0) have_cap = true;
     }
-    if (orch_.join) {
+    if (slice_plan_.join) {
         caps[(size_t) n_] = topo_.host_cap;
         ise[(size_t) n_] = topo_.host_is_e;
         if (topo_.host_cap > 0) have_cap = true;
     }
     if (automatic && have_cap) {
         long lo = -1;
-        for (int i = 0; i < orch_.lanes; ++i)
+        for (int i = 0; i < slice_plan_.lanes; ++i)
             if (caps[(size_t) i] > 0 && (lo < 0 || caps[(size_t) i] < lo)) lo = caps[(size_t) i];
         if (lo > 0)
-            for (int i = 0; i < orch_.lanes; ++i)
+            for (int i = 0; i < slice_plan_.lanes; ++i)
                 if (caps[(size_t) i] > 0) weights[(size_t) i] = (double) caps[(size_t) i] / (double) lo;
     } else if (ratio > 0.0) {
-        for (int i = 0; i < orch_.lanes; ++i)
+        for (int i = 0; i < slice_plan_.lanes; ++i)
             if (ise[(size_t) i] == 0) weights[(size_t) i] = ratio;   // a performance core (and the host, if it is one)
     }
-    for (int i = 1; i < orch_.lanes; ++i)
+    for (int i = 1; i < slice_plan_.lanes; ++i)
         if (weights[(size_t) i] != weights[0]) { pe_weighted_ = true; break; }
-    orch_.enabled = pe_weighted_ || orch_.fuse || orch_.join;
-    if (!orch_.enabled) return;
-    orch_.prefix.assign((size_t) orch_.lanes + 1, 0.0);
-    for (int i = 0; i < orch_.lanes; ++i)
-        orch_.prefix[(size_t) i + 1] = orch_.prefix[(size_t) i] + weights[(size_t) i];
+    slice_plan_.enabled = pe_weighted_ || slice_plan_.fuse || slice_plan_.join;
+    if (!slice_plan_.enabled) return;
+    slice_plan_.prefix.assign((size_t) slice_plan_.lanes + 1, 0.0);
+    for (int i = 0; i < slice_plan_.lanes; ++i)
+        slice_plan_.prefix[(size_t) i + 1] = slice_plan_.prefix[(size_t) i] + weights[(size_t) i];
 }
 
 void ExpertPool::ensure_started() {
@@ -1687,32 +1687,32 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
     if (per_worker_) {
         // The host joins as lane n_ when HOST_JOIN is on (a static-slices batch, never a prefetch): it computes a
         // slice too, but is not counted in `done` - the workers' n_ claims are what wait_done waits for.
-        const bool host = id == n_ && mode_ != 9 && orch_.enabled && static_slices_ && orch_.join;
+        const bool host = id == n_ && mode_ != 9 && slice_plan_.enabled && static_slices_ && slice_plan_.join;
         if (id < 0 || (id >= n_ && !host)) return;
         if (!host) wstate_[(size_t) id].store(id, std::memory_order_relaxed);
         if (mode_ == 9) {
             prefetch_task(id);
-        } else if (orch_.enabled && static_slices_) {
+        } else if (slice_plan_.enabled && static_slices_) {
             // P/E-weighted row slices: lane `id` computes [cuts[id], cuts[id+1]) of the phase, for every expert of
             // the batch.  `force_down` runs the down kernel while mode_ is still 5 (the fused path's down stage).
             const auto rows = [&](const std::vector<int>& cuts, bool force_down) {
                 const int lo = cuts[(size_t) id], hi = cuts[(size_t) id + 1];
                 if (lo < hi)
-                    for (int e = 0; e < orch_.nb; ++e)
+                    for (int e = 0; e < slice_plan_.nb; ++e)
                         if (mjobs_[e].nt > 0) native_rows(e, lo, hi, force_down);
             };
             if (mode_ == 6) {
-                rows(orch_.down, false);
+                rows(slice_plan_.down, false);
             } else {
-                rows(orch_.gate, false);
-                if (orch_.fuse) {
-                    orch_.gu.wait(orch_.lanes);
+                rows(slice_plan_.gate, false);
+                if (slice_plan_.fuse) {
+                    slice_plan_.gu.wait(slice_plan_.lanes);
                     // Round-robin over the concatenated (expert, token) sequences: lane `id` quantizes tasks
                     // id, id+lanes, id+2*lanes, ... so no lane is stuck with the quantization tail.
                     int task = id;
-                    for (int e = 0; e < orch_.nb; ++e) {
+                    for (int e = 0; e < slice_plan_.nb; ++e) {
                         SplitBufMulti& sb = split_multi_[(size_t) e];
-                        for (; task < mjobs_[e].nt; task += orch_.lanes) {
+                        for (; task < mjobs_[e].nt; task += slice_plan_.lanes) {
                             if (q2_native_kernels(nfmt_->d_type))
                                 act_quant_any(sb.ff[task], FF, sb.a2[task]);
                             else
@@ -1720,8 +1720,8 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                         }
                         task -= mjobs_[e].nt;
                     }
-                    orch_.quant.wait(orch_.lanes);
-                    rows(orch_.down, true);   // mode_ is still 5: force the down kernel
+                    slice_plan_.quant.wait(slice_plan_.lanes);
+                    rows(slice_plan_.down, true);   // mode_ is still 5: force the down kernel
                 }
             }
         } else {
@@ -1935,7 +1935,7 @@ void ExpertPool::run_phase(int mode, int n_tasks, bool per_worker) {
     per_worker_ = per_worker;
     if (dg) dg_pub_ns_.store(now_ns(), std::memory_order_relaxed);   // before the publish: the workers' wake starts here
     const uint32_t e = begin_batch(n_tasks);
-    if (per_worker && orch_.enabled && static_slices_ && orch_.join && mode != 9)
+    if (per_worker && slice_plan_.enabled && static_slices_ && slice_plan_.join && mode != 9)
         drain(n_, host_scratch_, e);   // HOST_JOIN: the host thread is lane n_ of a static-slices batch
     if (host_works_ && !per_worker) drain(-1, host_scratch_, e);
     wait_done(n_tasks);
@@ -2053,16 +2053,16 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         }
         mrows_ = (int64_t) nb * f.n_ff;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_ff, nb) : phase_tasks(mrows_);
-        if (orch_.enabled && static_slices_) {
-            // prepare() writes orch_.gate/down, which an inflight prefetch_task reads at its row-slice step: retire
+        if (slice_plan_.enabled && static_slices_) {
+            // prepare() writes slice_plan_.gate/down, which an inflight prefetch_task reads at its row-slice step: retire
             // the prefetch first.  wait_parked also waits for every worker to park, so no worker is mid-drain on the
             // previous cuts when the new ones land.  (The entry of this function does not park; run_phase's own
             // wait_parked comes too late - it is after prepare.)
-            wait_parked("before orch prepare");
-            orch_.prepare(f, nb);
+            wait_parked("before slice plan prepare");
+            slice_plan_.prepare(f, nb);
         }
         const auto a = std::chrono::steady_clock::now();
-        if (orch_.enabled && static_slices_ && orch_.fuse) {
+        if (slice_plan_.enabled && static_slices_ && slice_plan_.fuse) {
             // one phase does it all: gate/up -> gu barrier -> round-robin quant -> quant barrier -> down (drain)
             run_phase(5, mtasks_, true);
             ms_multi_gu += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
@@ -2137,10 +2137,10 @@ void ExpertPool::prefetch_task(int j) {
     //    fraction prefix[j]/prefix[W] of the experts and the last lane the remainder, so the W lanes cover
     //    [0, n_expert) exactly once each; without the weighting (or with no prefix yet) the equal split is used.
     int e0, e1;
-    if (orch_.enabled && (int) orch_.prefix.size() > W && orch_.prefix[(size_t) W] > 0.0) {
-        e0 = (int) (q.n_expert * orch_.prefix[(size_t) j] / orch_.prefix[(size_t) W]);
+    if (slice_plan_.enabled && (int) slice_plan_.prefix.size() > W && slice_plan_.prefix[(size_t) W] > 0.0) {
+        e0 = (int) (q.n_expert * slice_plan_.prefix[(size_t) j] / slice_plan_.prefix[(size_t) W]);
         e1 = (j + 1 == W) ? q.n_expert
-                          : (int) (q.n_expert * orch_.prefix[(size_t) (j + 1)] / orch_.prefix[(size_t) W]);
+                          : (int) (q.n_expert * slice_plan_.prefix[(size_t) (j + 1)] / slice_plan_.prefix[(size_t) W]);
     } else {
         e0 = q.n_expert * j / W;
         e1 = q.n_expert * (j + 1) / W;
@@ -2228,22 +2228,22 @@ void ExpertPool::prefetch_task(int j) {
         votes[(size_t) best] = 0;
     }
     // 4. read this worker's slices of the picked blobs: the gate and up rows and the down rows this worker computes
-    //    in the static phases - exactly those rows.  P/E-weighted: orch_.gate/orch_.down once the batch is prepared,
-    //    else the very boundaries prepare() would cut (from orch_.prefix), so the first layer is weighted too; the
+    //    in the static phases - exactly those rows.  P/E-weighted: slice_plan_.gate/slice_plan_.down once the batch is prepared,
+    //    else the very boundaries prepare() would cut (from slice_plan_.prefix), so the first layer is weighted too; the
     //    equal split only when the weighting is off.
     const NativeFmt& f = q.fmt;
     int64_t g0, g1, d0, d1;
-    if (orch_.enabled && (size_t) (j + 1) < orch_.gate.size() && (size_t) (j + 1) < orch_.down.size() &&
-        orch_.gate.back() == (int) f.n_ff && orch_.down.back() == (int) f.n_embd) {
-        g0 = orch_.gate[(size_t) j];
-        g1 = orch_.gate[(size_t) (j + 1)];
-        d0 = orch_.down[(size_t) j];
-        d1 = orch_.down[(size_t) (j + 1)];
-    } else if (orch_.enabled && orch_.prefix.size() > (size_t) (j + 1) && orch_.prefix.back() > 0.0) {
-        g0 = (int64_t) (f.n_ff * orch_.prefix[(size_t) j] / orch_.prefix.back());
-        g1 = (int64_t) (f.n_ff * orch_.prefix[(size_t) (j + 1)] / orch_.prefix.back());
-        d0 = (int64_t) (f.n_embd * orch_.prefix[(size_t) j] / orch_.prefix.back());
-        d1 = (int64_t) (f.n_embd * orch_.prefix[(size_t) (j + 1)] / orch_.prefix.back());
+    if (slice_plan_.enabled && (size_t) (j + 1) < slice_plan_.gate.size() && (size_t) (j + 1) < slice_plan_.down.size() &&
+        slice_plan_.gate.back() == (int) f.n_ff && slice_plan_.down.back() == (int) f.n_embd) {
+        g0 = slice_plan_.gate[(size_t) j];
+        g1 = slice_plan_.gate[(size_t) (j + 1)];
+        d0 = slice_plan_.down[(size_t) j];
+        d1 = slice_plan_.down[(size_t) (j + 1)];
+    } else if (slice_plan_.enabled && slice_plan_.prefix.size() > (size_t) (j + 1) && slice_plan_.prefix.back() > 0.0) {
+        g0 = (int64_t) (f.n_ff * slice_plan_.prefix[(size_t) j] / slice_plan_.prefix.back());
+        g1 = (int64_t) (f.n_ff * slice_plan_.prefix[(size_t) (j + 1)] / slice_plan_.prefix.back());
+        d0 = (int64_t) (f.n_embd * slice_plan_.prefix[(size_t) j] / slice_plan_.prefix.back());
+        d1 = (int64_t) (f.n_embd * slice_plan_.prefix[(size_t) (j + 1)] / slice_plan_.prefix.back());
     } else {
         g0 = f.n_ff * j / W;
         g1 = f.n_ff * (j + 1) / W;
