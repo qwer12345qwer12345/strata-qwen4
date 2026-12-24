@@ -16,7 +16,7 @@
 //   NEW2 q8_tc_decode_shexp       (shared-expert FP16 chain)  -> q8_tc_dec_shexp_fp16
 //
 // GATES:
-//   A kill-switch  STRATA_Q8_TC_DECODE=0  => wrapper returns false (yield)
+//   A opt-in       STRATA_Q8_TC_DECODE unset or 0 => wrapper returns false (yield)
 //   B exact_v2     STRATA_Q8_TC_EXACT_V2=1 => wrapper returns false (yield)
 //   C kqp bypass   STRATA_KQP_CUDA=1      => native_mmvq #4 hook yields (dispatch
 //                                            counter q8_tc_dec_k4096 unchanged)
@@ -160,7 +160,7 @@ void test_single(int K, int N, const char* tag){
         cudaMemcpy(d_w80.p, h_w80.data(), h_w80.size(), cudaMemcpyHostToDevice);   // [H2D]
         cudaMemcpy(d_x81.p, h_x81.data(), h_x81.size(), cudaMemcpyHostToDevice);   // [H2D]
 
-        // q8_tc path (kill-switch default ON)
+        // q8_tc path (explicit opt-in)
         setenv("STRATA_Q8_TC_DECODE","1",1);
         const void* W1[1]={d_w80.p}; float* Y1[1]={ (float*)d_ytc.p }; int N1[1]={N};
         bool h1 = strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x81.p,K,T,test_stream,"q8_tc_dec_k4096");
@@ -449,6 +449,8 @@ int main(){
         cudaMemcpy(d_x.p,hx.data(),hx.size(),cudaMemcpyHostToDevice);   // [H2D]
         cudaMemcpy(d_w.p,hw.data(),hw.size(),cudaMemcpyHostToDevice);   // [H2D]
         const void* W1[1]={d_w.p}; float* Y1[1]={ (float*)d_y.p }; int N1[1]={8192};
+        unsetenv("STRATA_Q8_TC_DECODE");
+        CHECK(!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi"),"default yields");
         setenv("STRATA_Q8_TC_DECODE","0",1);
         bool kill_yields=!strata::kernels::q8_tc_decode_multi(W1,Y1,N1,1,d_x.p,K,T,test_stream,"q8_tc_dec_multi");
         CHECK(kill_yields,"kill-switch OFF yields");

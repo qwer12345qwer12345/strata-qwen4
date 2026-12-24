@@ -7,6 +7,8 @@
 #include "q8_tc_decode.cuh"
 #include "strata/kernels/q8_tc_decode.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include "strata/core/kqp_cuda.hpp"
+#include "strata/core/kqp_parallel.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -21,9 +23,13 @@ std::once_flag g_q8tc_init_once;
 
 inline bool q8tc_env_on(const char* name) {
     const char* v = std::getenv(name);
-    if (v == nullptr) return true;                 // default on
+    if (v == nullptr) return false;                // opt-in
     if (v[0] == '\0') return false;                // empty = off
     return !(v[0] == '0' && v[1] == '\0');         // "0" = off
+}
+
+inline bool q8tc_strict_exact() {
+    return strata::core::kqp_cuda_exact() || strata::core::kqp_parallel_exact();
 }
 
 inline bool q8tc_exact_v2_optin() {
@@ -58,7 +64,7 @@ void q8_tc_decode_init() {
 bool q8_tc_decode_eligible(int K, int T, const void* X,
                            const void* const* W, float* const* Y, int num_proj) {
     if (!q8tc_env_on("STRATA_Q8_TC_DECODE")) return false;   // kill-switch
-    if (q8tc_exact_v2_optin()) return false;                 // yield to exact_v2
+    if (q8tc_strict_exact() || q8tc_exact_v2_optin()) return false;                 // yield to exact_v2
     if (T < 1 || T > 8) return false;
     if (K <= 0 || (K & 31) != 0) return false;
     if (num_proj < 1 || num_proj > 3) return false;
@@ -93,7 +99,7 @@ bool q8_tc_decode_shexp(const void* Wg, const void* Wu, const void* Wd,
     if (T < 1 || T > 8) return false;
     if (n_ff != 512) return false;                 // gu kernel hardcodes n_ff=512
     if (n_embd <= 0 || (n_embd & 15) != 0) return false;   // down grid = n_embd/16
-    if (q8tc_exact_v2_optin()) return false;                // yield to exact_v2 0-ULP opt-in
+    if (q8tc_strict_exact() || q8tc_exact_v2_optin()) return false;                // yield to exact_v2 0-ULP opt-in
     if (!q8tc_arch_supported()) return false;
     if (!q8tc_aligned(Wg, 16) || !q8tc_aligned(Wu, 16) || !q8tc_aligned(Wd, 16)) return false;
     if (!q8tc_aligned(Xq81, 4) || !q8tc_aligned(Y, 4) || !q8tc_aligned(H16, 16)) return false;
