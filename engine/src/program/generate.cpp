@@ -772,6 +772,66 @@ bool park_async_env() {   // STRATA_PARK_ASYNC (strata/core/conversation_snapsho
     static const bool on = [] { const char* v = ::strata::program::RuntimeConfig::value("STRATA_PARK_ASYNC"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// STRATA_ADAPT_GLOBAL (read once; on for this branch): the adaptive tier balances VRAM slots across every layer
+// instead of per layer, so a hot layer can borrow a cold layer's slot.  0 falls back to the per-layer match.
+bool adapt_global_on_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ADAPT_GLOBAL"); return v == nullptr || v[0] == '\0' || v[0] != '0'; }();
+    return on;
+}
+// STRATA_ADAPT_GLOBAL_MIN_SLOTS (read once): a layer keeps at least this many resident slots; the global balance
+// only evicts from a layer above its floor.  (The earlier campaign validated 16; 1 lets the balance act on a small
+// cache - raise it through the env when the working set is larger.)
+int adapt_global_min_slots_env() {
+    static const int v = [] { const char* e = std::getenv("STRATA_ADAPT_GLOBAL_MIN_SLOTS"); return std::max(1, (e && *e) ? std::atoi(e) : 1); }();
+    return v;
+}
+// STRATA_ADAPT_MIN_U (read once): a non-resident expert's admission threshold; unset keeps the engine's 2.0.
+float adapt_min_u_env() {
+    static const float v = [] { const char* e = std::getenv("STRATA_ADAPT_MIN_U"); return (e && *e) ? (float) std::atof(e) : 2.0f; }();
+    return v;
+}
+// STRATA_ADAPT_MIN_GAIN (read once): the swap's minimum usage gain; negative means unset (the caller's default).
+float adapt_min_gain_env() {
+    static const float v = [] {
+        const char* e = std::getenv("STRATA_ADAPT_MIN_GAIN");
+        if (e == nullptr || *e == '\0') return -1.0f;
+        char* end = nullptr;
+        const double x = std::strtod(e, &end);
+        return (end != nullptr && *end == '\0' && x >= 0.0) ? (float) x : -1.0f;
+    }();
+    return v;
+}
+// STRATA_ADAPT_EARLY (read once; on for this branch): the adaptive tier starts a window's swaps from the doorbell
+// loop (the final layer's MoE completion) instead of after the window.  0 falls back to the post-run adapt.
+bool adapt_early_on_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_ADAPT_EARLY"); return v == nullptr || v[0] == '\0' || v[0] != '0'; }();
+    return on;
+}
+// Early-adapt run state, shared by the serve and the generate decode loop.  The verifier's one-shot callback
+// (early_adapt_fire) marks `fired`, snapshots the usage and spawns the tier thread; AdaptJoinGuard joins it on any
+// exit, so a window's swaps never outlive the loop iteration that started them.
+struct EarlyAdaptRun {
+    bool fired = false;
+    bool ok = true;
+    std::thread thr;
+    cudaEvent_t ev = nullptr;
+    std::function<bool(const std::vector<float>&, cudaEvent_t)> adapt_fn;
+    std::function<std::vector<float>()> snapshot_fn;
+};
+void early_adapt_fire(void* raw) {
+    EarlyAdaptRun* r = static_cast<EarlyAdaptRun*>(raw);
+    r->fired = true;
+    std::vector<float> usnap = r->snapshot_fn();
+    r->thr = std::thread([r, u = std::move(usnap)] {
+        strata::platform::name_this_thread("strata-adapt");
+        strata::aux_cpus::pin_current_thread();
+        r->ok = r->adapt_fn(u, r->ev);
+    });
+}
+struct AdaptJoinGuard {
+    EarlyAdaptRun* run;
+    ~AdaptJoinGuard() { if (run != nullptr && run->thr.joinable()) run->thr.join(); }
+};
 // STRATA_CKPT_POOL: unset = the engine's default (on in a single-stage serve with a conversation cache: park_pool_plan), 0 = off, any
 // other value = on.  -1 unset, 0 off, 1 on (read once)
 int ckpt_pool_env_state() {
@@ -18006,6 +18066,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        if (adapt_early_on_env() && o.adapt_every > 0 && o.adapt_swaps > 0) {
+            std::string eerr;
+            if (!ver.enable_early_adapt(eerr)) std::fprintf(stderr, "strata serve: %s (early adapt off)\n", eerr.c_str());
+        }
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -20581,7 +20645,7 @@ int main(int argc, char** argv) {
             return snap;
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
-        auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+        auto adapt = [&](const std::vector<float>& usage_snap, cudaEvent_t wait_moe_ev = nullptr) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             const bool zs_on = adapt_zero_stall;
@@ -20607,6 +20671,64 @@ int main(int argc, char** argv) {
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             if (!elay.sk) {
+                // STRATA_ADAPT_GLOBAL: balance the VRAM slots across every layer instead of per layer, so a hot
+                // layer can borrow a cold layer's slot.  Only for the single-card, full-arena, fixed-size case.
+                const bool use_global = adapt_global_on_env() && !multi_gpu && !remote_opt && !peer.valid() &&
+                                        !aov && !src.complement_ready() && !pin_blobs_on() && drive.d.fetch_admit == 0;
+                if (use_global) {
+                    if (!drive.d.fetch_avail.empty())
+                        std::fill(drive.d.fetch_avail.begin(), drive.d.fetch_avail.end(), (uint8_t) 0);
+                    const float min_u = adapt_min_u_env();
+                    const float min_gain = adapt_min_gain_env() >= 0.0f ? adapt_min_gain_env() : o.adapt_min_gain;
+                    const int min_slots = adapt_global_min_slots_env();
+                    struct Entry { float u; int32_t l, e; };
+                    std::vector<Entry> gcand, gvict;
+                    std::vector<int32_t> lcnt((size_t) g.n_layers, 0);
+                    const bool has_pin = !pinned_pair.empty();
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const float* u = usage_snap.data() + l * g.n_expert;
+                        const int32_t* r = host_res.data() + l * g.n_expert;
+                        const uint8_t* pp = has_pin ? (pinned_pair.data() + l * g.n_expert) : nullptr;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                            if (r[e] < 0) {
+                                if (u[e] >= min_u && !helper_holds(l, e) && !srcp->swap_skipped(l, e))
+                                    gcand.push_back({u[e], (int32_t) l, e});
+                            } else {
+                                ++lcnt[(size_t) l];
+                                if ((!pp || pp[e] == 0) && !srcp->evict_skipped(l, e) &&
+                                    !(zs_on && promo_cd.protected_slot(r[e], cd_rounds)))
+                                    gvict.push_back({u[e], (int32_t) l, e});
+                            }
+                        }
+                    }
+                    const size_t lim = (size_t) std::max(1, swap_cap);
+                    const size_t nc = std::min(gcand.size(), lim);
+                    const size_t nv = std::min(gvict.size(), lim);
+                    if (nc > 0)
+                        std::partial_sort(gcand.begin(), gcand.begin() + (ptrdiff_t) nc, gcand.end(),
+                                          [](const Entry& a, const Entry& b) { return a.u > b.u; });
+                    if (nv > 0)
+                        std::partial_sort(gvict.begin(), gvict.begin() + (ptrdiff_t) nv, gvict.end(),
+                                          [](const Entry& a, const Entry& b) { return a.u < b.u; });
+                    size_t ci = 0, vi = 0;
+                    while (ci < nc && vi < gvict.size() && swaps.size() < lim) {
+                        const Entry& c = gcand[ci];
+                        while (vi < gvict.size() && lcnt[(size_t) gvict[vi].l] <= min_slots) ++vi;   // keep each layer's floor
+                        if (vi >= gvict.size()) break;
+                        const Entry& v = gvict[vi];
+                        const bool ok_swap = zs_on
+                            ? strata::core::async_promo::beats_victim(c.u, 1u, v.u, 1u, min_gain, admit_margin)
+                            : (c.u >= v.u + min_gain);
+                        if (!ok_swap) break;
+                        const int32_t slot = host_res[(size_t) v.l * (size_t) g.n_expert + (size_t) v.e];
+                        if (slot < 0 || xcache.slot_room(slot) < elay.blob_bytes(c.l)) { ++vi; continue; }
+                        swaps.push_back({c.u - v.u, c.l, c.e, v.l, v.e});
+                        --lcnt[(size_t) v.l];
+                        ++lcnt[(size_t) c.l];
+                        ++ci;
+                        ++vi;
+                    }
+                } else
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                     // the admission's; the tier keeps the rest (no share there, or not pinned)
@@ -20722,6 +20844,13 @@ int main(int argc, char** argv) {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > swap_cap) swaps.resize((size_t) swap_cap);
+            if (wait_moe_ev != nullptr && !swaps.empty()) {   // early-adapt: the copies wait for the window's last MoE before overwriting a slot
+                const cudaError_t we = cudaStreamWaitEvent(adapt_stream, wait_moe_ev, 0);
+                if (we != cudaSuccess) {
+                    std::fprintf(stderr, "strata serve: the early-adapt copy stream cannot wait for the MoE completion: %s\n", cudaGetErrorString(we));
+                    return false;
+                }
+            }
             if (zs_on && !swaps.empty() && ev_adapt_fence != nullptr) {
                 // Fence adapt_stream behind ver.stream() so no active compute kernel can ever race with victim slot overwrites.
                 (void) cudaEventRecord(ev_adapt_fence, ver.stream());
@@ -34929,12 +35058,26 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
                     return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
                 };
+                // Early-adapt (STRATA_ADAPT_EARLY): arm the one-shot callback for the plain verify path so the
+                // adaptive tier can start this window's swaps from the doorbell loop instead of after it.
+                EarlyAdaptRun early_run;
+                AdaptJoinGuard early_guard{&early_run};
+                if (adapt_early_on_env() && ver.early_adapt_event() != nullptr && !indexed && !srv_round_tree &&
+                    !first_window && !merged && !gated_proposal && !drive.d.usage.empty() && !tier_rests() &&
+                    !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                    early_run.ev = ver.early_adapt_event();
+                    early_run.adapt_fn = adapt;
+                    early_run.snapshot_fn = snapshot_usage;
+                    ver.arm_early_adapt(&early_adapt_fire, &early_run);
+                }
                 if (indexed) {
                     run_ok = verify_direct();
                 } else {
                     run_ok = srv_round_tree ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
                                             : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }
+                ver.disarm_early_adapt();
+                if (!run_ok && early_run.thr.joinable()) early_run.thr.join();   // wait_adapt before the OOM retry
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
                     --T;
@@ -35068,7 +35211,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!drive.d.usage.empty() && !tier_rests() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0 && !early_run.fired) {
                     adapt_active_slots = 1;
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
@@ -37108,6 +37251,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
+        if (adapt_early_on_env() && o.adapt_every > 0 && o.adapt_swaps > 0) {
+            std::string eerr;
+            if (!ver.enable_early_adapt(eerr)) std::fprintf(stderr, "strata generate: %s (early adapt off)\n", eerr.c_str());
+        }
         const bool use_mtp = !o.mtp.empty();
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
@@ -37481,7 +37628,7 @@ int main(int argc, char** argv) {
         // Plan v0.3 P6: the VRAM tier follows the conversation.  Candidates are missing experts routed at least
         // twice (decayed); each is paired with its layer's least-routed resident expert and swapped when it was
         // routed clearly more often.  Copies run between rounds, when the GPU is idle.
-        auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+        auto adapt = [&](const std::vector<float>& usage_snap, cudaEvent_t wait_moe_ev = nullptr) -> bool {
             const Clock::time_point ta = Clock::now();
             ++adapt_rounds;
             const bool zs_on = cli_zero_stall;
@@ -37511,6 +37658,58 @@ int main(int argc, char** argv) {
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             if (!elay.sk) {
+                // STRATA_ADAPT_GLOBAL: balance the VRAM slots across every layer instead of per layer, so a hot
+                // layer can borrow a cold layer's slot.  Only for the single-card, full-arena, fixed-size case.
+                const bool use_global = adapt_global_on_env() && !multi_gpu && !peer.valid() &&
+                                        !src.complement_ready() && !pin_blobs_on() && drive.d.fetch_admit == 0;
+                if (use_global) {
+                    if (!drive.d.fetch_avail.empty())
+                        std::fill(drive.d.fetch_avail.begin(), drive.d.fetch_avail.end(), (uint8_t) 0);
+                    const float min_u = adapt_min_u_env();
+                    const float min_gain = adapt_min_gain_env() >= 0.0f ? adapt_min_gain_env() : o.adapt_min_gain;
+                    const int min_slots = adapt_global_min_slots_env();
+                    struct Entry { float u; int32_t l, e; };
+                    std::vector<Entry> gcand, gvict;
+                    std::vector<int32_t> lcnt((size_t) g.n_layers, 0);
+                    for (int64_t l = 0; l < g.n_layers; ++l) {
+                        const float* u = usage_snap.data() + l * g.n_expert;
+                        const int32_t* r = host_res.data() + l * g.n_expert;
+                        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                            if (r[e] < 0) {
+                                if (u[e] >= min_u && !helper_holds(l, e) && !srcp->swap_skipped(l, e))
+                                    gcand.push_back({u[e], (int32_t) l, e});
+                            } else {
+                                ++lcnt[(size_t) l];
+                                if (!srcp->evict_skipped(l, e))
+                                    gvict.push_back({u[e], (int32_t) l, e});
+                            }
+                        }
+                    }
+                    const size_t lim = (size_t) std::max(1, cli_swap_cap);
+                    const size_t nc = std::min(gcand.size(), lim);
+                    const size_t nv = std::min(gvict.size(), lim);
+                    if (nc > 0)
+                        std::partial_sort(gcand.begin(), gcand.begin() + (ptrdiff_t) nc, gcand.end(),
+                                          [](const Entry& a, const Entry& b) { return a.u > b.u; });
+                    if (nv > 0)
+                        std::partial_sort(gvict.begin(), gvict.begin() + (ptrdiff_t) nv, gvict.end(),
+                                          [](const Entry& a, const Entry& b) { return a.u < b.u; });
+                    size_t ci = 0, vi = 0;
+                    while (ci < nc && vi < gvict.size() && swaps.size() < lim) {
+                        const Entry& c = gcand[ci];
+                        while (vi < gvict.size() && lcnt[(size_t) gvict[vi].l] <= min_slots) ++vi;   // keep each layer's floor
+                        if (vi >= gvict.size()) break;
+                        const Entry& v = gvict[vi];
+                        if (c.u < v.u + min_gain) break;
+                        const int32_t slot = host_res[(size_t) v.l * (size_t) g.n_expert + (size_t) v.e];
+                        if (slot < 0 || xcache.slot_room(slot) < elay.blob_bytes(c.l)) { ++vi; continue; }
+                        swaps.push_back({c.u - v.u, c.l, c.e, v.l, v.e});
+                        --lcnt[(size_t) v.l];
+                        ++lcnt[(size_t) c.l];
+                        ++ci;
+                        ++vi;
+                    }
+                } else
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                     // the admission's; the tier keeps the rest (no share there, or not pinned)
@@ -37605,6 +37804,13 @@ int main(int argc, char** argv) {
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
             if ((int) swaps.size() > cli_swap_cap) swaps.resize((size_t) cli_swap_cap);
+            if (wait_moe_ev != nullptr && !swaps.empty()) {   // early-adapt: the copies wait for the window's last MoE before overwriting a slot
+                const cudaError_t we = cudaStreamWaitEvent(adapt_stream, wait_moe_ev, 0);
+                if (we != cudaSuccess) {
+                    std::fprintf(stderr, "strata generate: the early-adapt copy stream cannot wait for the MoE completion: %s\n", cudaGetErrorString(we));
+                    return false;
+                }
+            }
             if (zs_on && !swaps.empty() && ev_adapt_fence != nullptr) {
                 (void) cudaEventRecord(ev_adapt_fence, ver.stream());
                 (void) cudaStreamWaitEvent(adapt_stream, ev_adapt_fence, 0);
@@ -38144,6 +38350,8 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
+            EarlyAdaptRun early_run;
+            AdaptJoinGuard early_guard{&early_run};
         retry_round:
             strata::core::progress_at("spec loop: choosing the window", (int64_t) produced.size());
             int T = S_mtp;
@@ -38329,10 +38537,27 @@ int main(int argc, char** argv) {
                     DraftControl::source(from_sfx,sfx_cached_src,!first_window && use_mtp,!first_window && spec_uses_df2),window.data(),T,0,chain_n);
                 if(!cli_ticket.id){std::fprintf(stderr,"invalid standalone draft reservation\n");return 1;}
             }
+            // Early-adapt (STRATA_ADAPT_EARLY): arm the one-shot callback for the plain verify path so the
+            // adaptive tier can start this window's swaps from the doorbell loop instead of after it.
+            early_run.fired = false;
+            early_run.ok = true;
+            if (adapt_early_on_env() && ver.early_adapt_event() != nullptr && !round_is_tree && !first_window &&
+                !gated_proposal && !drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                early_run.ev = ver.early_adapt_event();
+                early_run.adapt_fn = adapt;
+                early_run.snapshot_fn = [&] {
+                    std::vector<float> usnap = drive.d.usage;
+                    for (float& v : drive.d.usage) v *= o.adapt_decay;
+                    return usnap;
+                };
+                ver.arm_early_adapt(&early_adapt_fire, &early_run);
+            }
             const bool run_ok = round_is_tree
                 ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)
                 : ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
+            ver.disarm_early_adapt();
             if (!run_ok) {
+                if (early_run.thr.joinable()) early_run.thr.join();   // wait_adapt before the OOM retry / error exit
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
@@ -38403,7 +38628,7 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
             bool adapt_ok = true;
-            if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+            if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0 && !early_run.fired) {
                 std::vector<float> usnap = drive.d.usage;
                 for (float& v : drive.d.usage) v *= o.adapt_decay;
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });

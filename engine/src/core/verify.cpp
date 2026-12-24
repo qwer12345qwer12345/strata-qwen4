@@ -1079,6 +1079,7 @@ Verifier::~Verifier() {
     if (commit_done_) cudaEventDestroy(commit_done_);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     if (taps_ready_ev_) cudaEventDestroy(taps_ready_ev_);
+    if (early_adapt_.moe_done_ev) cudaEventDestroy(early_adapt_.moe_done_ev);
 #endif
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
@@ -1311,6 +1312,28 @@ bool Verifier::enable_taps_ready_event(std::string& err) {
         return false;
     }
     return true;
+}
+bool Verifier::enable_early_adapt(std::string& err) {
+    if (early_adapt_.moe_done_ev != nullptr) { early_adapt_.enabled = true; return true; }
+    const OnDevice on_device(device_);
+    if (cudaEventCreateWithFlags(&early_adapt_.moe_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+        err = std::string("verify: early_adapt moe_done_ev create: ") + cudaGetErrorString(cudaGetLastError());
+        early_adapt_.moe_done_ev = nullptr;
+        return false;
+    }
+    early_adapt_.enabled = true;
+    return true;
+}
+cudaEvent_t Verifier::early_adapt_event() const noexcept { return early_adapt_.moe_done_ev; }
+void Verifier::arm_early_adapt(void (*cb)(void*), void* user) noexcept {
+    early_adapt_.armed = true;
+    early_adapt_.cb = cb;
+    early_adapt_.user = user;
+}
+void Verifier::disarm_early_adapt() noexcept {
+    early_adapt_.armed = false;
+    early_adapt_.cb = nullptr;
+    early_adapt_.user = nullptr;
 }
 #endif
 
@@ -5260,6 +5283,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             stamp(l, 19, grp);
             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
             stamp(l, 20, grp);
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+            // The final layer's last group is the window's last expert read: record the completion event there so an
+            // early-adapt copy stream can wait for it before overwriting an evicted slot.
+            if (early_adapt_.capturing && early_adapt_.moe_done_ev != nullptr && l + 1 == le_ && grp + 1 == G) {
+                (void) cudaEventRecordWithFlags(early_adapt_.moe_done_ev, cs, cudaEventRecordExternal);
+                early_adapt_.recorded_in_capture = true;
+            }
+#endif
             if (!l2pf.empty() && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
                 note_prio_fork(cs);
@@ -6047,10 +6078,17 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     tree_rec_ = is_tree;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    early_adapt_.capturing = true;
+    early_adapt_.recorded_in_capture = false;
+#endif
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     const bool ok = record_window(T, cs_, rerr, moe_plan);
 #else
     const bool ok = record_window(T, cs_, rerr);
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    early_adapt_.capturing = false;
 #endif
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
@@ -6202,6 +6240,9 @@ bool Verifier::capture(int T, std::string& err) {
         return capture(T, err);
     }
     if (!made) return false;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    early_adapt_.recorded[ar_off_ ? 1 : 0][sel_long_][T] = early_adapt_.recorded_in_capture;
+#endif
     if (last_rec_bitplane_ >= 0)
         bp_state_.record_solo(is_tree, ar_off_, sel_long_, T, last_rec_bitplane_ != 0);
     solo_layer_ar_captured_ = true;
@@ -7162,6 +7203,22 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!(test_stall && k + 1 == steps)) {
             if (!sink_.peer_signals_flag) *flag = want;
         }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        // The window's last layer is served: fire the early-adapt callback once (it clears the arm), so the adaptive
+        // tier can snapshot usage and start its swaps while the GPU still runs the head.
+        if (k + 1 == steps && !chain && !test_stall && sink_.device_hits_only &&
+            active_tree_ == nullptr && !ar_on() && !peer_autonomous_ &&
+            T >= 1 && T <= strata::kernels::kVerifyLongT &&
+            early_adapt_.armed && early_adapt_.cb != nullptr && early_adapt_.moe_done_ev != nullptr &&
+            early_adapt_.recorded[ar_off_ ? 1 : 0][sel_long_][T]) {
+            void (*early_cb)(void*) = early_adapt_.cb;
+            void* early_user = early_adapt_.user;
+            early_adapt_.armed = false;
+            early_adapt_.cb = nullptr;
+            early_adapt_.user = nullptr;
+            early_cb(early_user);
+        }
+#endif
         if (h_bal_ != nullptr) bal_p_[(size_t) ((k / G) * 2 + grp)] = ms_since(b);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);

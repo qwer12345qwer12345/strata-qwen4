@@ -554,6 +554,18 @@ public:
     cudaEvent_t taps_ready_event() const { return taps_ready_ev_; }
     void set_taps_launch_cb(std::function<void(int T, int64_t pos0)> cb) { taps_launch_cb_ = std::move(cb); }
 #endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    /// STRATA_ADAPT_EARLY: let the adaptive tier start a window's swaps from the doorbell loop instead of after the
+    /// window.  `enable_early_adapt` creates the MoE-completion event (idempotent); call it before graph capture so
+    /// every plain verify graph records it at the final layer's last group.  `arm_early_adapt` sets the one-shot
+    /// callback for the next plain `run`; the doorbell loop clears it the moment it fires (or `disarm_early_adapt`
+    /// does), and it only fires for a served single-stage device-hits window.  `early_adapt_event` is the event the
+    /// caller makes its copy stream wait on before overwriting an evicted slot.
+    bool enable_early_adapt(std::string& err);
+    cudaEvent_t early_adapt_event() const noexcept;
+    void arm_early_adapt(void (*cb)(void*), void* user) noexcept;
+    void disarm_early_adapt() noexcept;
+#endif
     /// Batch windows tap too (default off: the graphs of --batch windows carry no tap kernels): the slot drafters of DFlash2 read rows of tap_dev().  Before init.
     void set_batch_taps(bool on) { tap_batch_ = on; }
     /// Layer split (DFlash2): every stage of this chain keeps the requested layers inside its own range (set_taps on each stage before init).
@@ -1021,6 +1033,21 @@ private:
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     cudaEvent_t taps_ready_ev_ = nullptr;         ///< STRATA_DF2_OVERLAP_CTX=1: external event recorded after taps, before lm_head
     std::function<void(int T, int64_t pos0)> taps_launch_cb_;
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    /// STRATA_ADAPT_EARLY state.  `recorded[ar_off][sel_long][T]` marks the instantiated graph of that window shape
+    /// as carrying the MoE-completion event, so the doorbell loop only arms a window whose graph actually records it.
+    struct EarlyAdaptHook {
+        cudaEvent_t moe_done_ev = nullptr;
+        bool enabled = false;
+        bool armed = false;
+        void (*cb)(void*) = nullptr;
+        void* user = nullptr;
+        bool capturing = false;              ///< record_window is building a graph right now
+        bool recorded_in_capture = false;    ///< the graph being captured recorded moe_done_ev
+        bool recorded[2][2][strata::kernels::kVerifyLongT + 1] = {};
+    };
+    EarlyAdaptHook early_adapt_;
 #endif
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
     std::FILE* tap_file_ = nullptr;
