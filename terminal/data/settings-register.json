@@ -78312,6 +78312,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q8_TC_DECODE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/q8_tc_decode.cu",
+     "line": 66,
+     "backend": "cuda-hip",
+     "fn": "q8tc_env_on"
+    },
+    {
+     "file": "engine/src/kernels/cuda/q8_tc_decode.cu",
+     "line": 98,
+     "backend": "cuda-hip",
+     "fn": "q8tc_env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Opt-in (=1, off by default): Q8_0 Tensor Core decode for T=1..8; strict exact modes yield.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q8_TC_EXACT",
    "backends": [
     "cuda"
