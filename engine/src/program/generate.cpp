@@ -1114,6 +1114,66 @@ bool resident_stage_swaps(strata::core::FileExpertSource& src, const std::vector
     return true;
 }
 
+// The adaptive tier's cross-layer match: a candidate expert may borrow any resident slot whose region fits its
+// blob, so hot layers are not limited to their own layer's cold experts.  Victims are bucketed by slot size and
+// each bucket ordered by rising usage; every candidate takes the coldest compatible victim - the smallest slot
+// on equal usage - which keeps large slots for the large-blob experts that need them and lets a candidate with
+// no compatible victim pass over the cold victims the small-blob layers still need.  A round ends only when no
+// candidate can beat the coldest victim still available.  `accept` decides whether a usage pair is worth the
+// swap (the zero-stall admission rule or the plain minimum-gain rule); `lcnt` carries each layer's resident
+// count and is kept at or above `min_slots`.
+struct GlobalSlotCand { float u; int32_t l, e; uint64_t need_bytes; };
+struct GlobalSlotVict { float u; int32_t l, e; uint64_t room_bytes; };
+struct GlobalSlotSwap { float gain; int32_t layer, in, out_layer, out; };
+
+template <typename Accept>
+static std::vector<GlobalSlotSwap> select_global_slot_swaps(const std::vector<GlobalSlotCand>& gcand,
+                                                            const std::vector<GlobalSlotVict>& gvict,
+                                                            std::vector<int32_t>& lcnt,
+                                                            size_t lim, int min_slots, Accept accept) {
+    std::vector<GlobalSlotSwap> swaps;
+    if (gcand.empty() || gvict.empty() || lim == 0) return swaps;
+    std::vector<GlobalSlotCand> cand = gcand;
+    std::sort(cand.begin(), cand.end(),
+              [](const GlobalSlotCand& a, const GlobalSlotCand& b) { return a.u > b.u; });
+    std::vector<uint64_t> sizes;
+    sizes.reserve(gvict.size());
+    for (const auto& v : gvict) sizes.push_back(v.room_bytes);
+    std::sort(sizes.begin(), sizes.end());
+    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+    std::vector<std::vector<GlobalSlotVict>> buckets(sizes.size());
+    for (const auto& v : gvict)
+        buckets[(size_t) (std::lower_bound(sizes.begin(), sizes.end(), v.room_bytes) - sizes.begin())].push_back(v);
+    for (auto& bucket : buckets)
+        std::sort(bucket.begin(), bucket.end(),
+                  [](const GlobalSlotVict& a, const GlobalSlotVict& b) { return a.u < b.u; });
+    std::vector<size_t> vpos(buckets.size(), 0);
+    for (const auto& c : cand) {
+        if (swaps.size() >= lim) break;
+        const size_t b_start = (size_t) (std::lower_bound(sizes.begin(), sizes.end(), c.need_bytes) - sizes.begin());
+        float global_min_u = std::numeric_limits<float>::infinity();
+        float best_u = std::numeric_limits<float>::infinity();
+        size_t best_b = buckets.size();
+        bool have_any = false;
+        for (size_t b = 0; b < buckets.size(); ++b) {
+            std::vector<GlobalSlotVict>& bucket = buckets[b];
+            while (vpos[b] < bucket.size() && lcnt[(size_t) bucket[vpos[b]].l] <= min_slots) ++vpos[b];
+            if (vpos[b] >= bucket.size()) continue;
+            const float vu = bucket[vpos[b]].u;
+            have_any = true;
+            if (vu < global_min_u) global_min_u = vu;
+            if (b >= b_start && vu < best_u) { best_u = vu; best_b = b; }
+        }
+        if (!have_any || !accept(c.u, global_min_u)) break;
+        if (best_b == buckets.size() || !accept(c.u, best_u)) continue;
+        const GlobalSlotVict v = buckets[best_b][vpos[best_b]++];
+        swaps.push_back({c.u - v.u, c.l, c.e, v.l, v.e});
+        --lcnt[(size_t) v.l];
+        ++lcnt[(size_t) c.l];
+    }
+    return swaps;
+}
+
 struct Options {
     strata::spec::DraftAdapter draft_adapter{};
     std::string pack = "pack/full";
@@ -20681,8 +20741,8 @@ int main(int argc, char** argv) {
                     const float min_u = adapt_min_u_env();
                     const float min_gain = adapt_min_gain_env() >= 0.0f ? adapt_min_gain_env() : o.adapt_min_gain;
                     const int min_slots = adapt_global_min_slots_env();
-                    struct Entry { float u; int32_t l, e; };
-                    std::vector<Entry> gcand, gvict;
+                    std::vector<GlobalSlotCand> gcand;
+                    std::vector<GlobalSlotVict> gvict;
                     std::vector<int32_t> lcnt((size_t) g.n_layers, 0);
                     const bool has_pin = !pinned_pair.empty();
                     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -20692,42 +20752,23 @@ int main(int argc, char** argv) {
                         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                             if (r[e] < 0) {
                                 if (u[e] >= min_u && !helper_holds(l, e) && !srcp->swap_skipped(l, e))
-                                    gcand.push_back({u[e], (int32_t) l, e});
+                                    gcand.push_back({u[e], (int32_t) l, e, elay.blob_bytes(l)});
                             } else {
                                 ++lcnt[(size_t) l];
                                 if ((!pp || pp[e] == 0) && !srcp->evict_skipped(l, e) &&
                                     !(zs_on && promo_cd.protected_slot(r[e], cd_rounds)))
-                                    gvict.push_back({u[e], (int32_t) l, e});
+                                    gvict.push_back({u[e], (int32_t) l, e, xcache.slot_room(r[e])});
                             }
                         }
                     }
-                    const size_t lim = (size_t) std::max(1, swap_cap);
-                    const size_t nc = std::min(gcand.size(), lim);
-                    const size_t nv = std::min(gvict.size(), lim);
-                    if (nc > 0)
-                        std::partial_sort(gcand.begin(), gcand.begin() + (ptrdiff_t) nc, gcand.end(),
-                                          [](const Entry& a, const Entry& b) { return a.u > b.u; });
-                    if (nv > 0)
-                        std::partial_sort(gvict.begin(), gvict.begin() + (ptrdiff_t) nv, gvict.end(),
-                                          [](const Entry& a, const Entry& b) { return a.u < b.u; });
-                    size_t ci = 0, vi = 0;
-                    while (ci < nc && vi < gvict.size() && swaps.size() < lim) {
-                        const Entry& c = gcand[ci];
-                        while (vi < gvict.size() && lcnt[(size_t) gvict[vi].l] <= min_slots) ++vi;   // keep each layer's floor
-                        if (vi >= gvict.size()) break;
-                        const Entry& v = gvict[vi];
-                        const bool ok_swap = zs_on
-                            ? strata::core::async_promo::beats_victim(c.u, 1u, v.u, 1u, min_gain, admit_margin)
-                            : (c.u >= v.u + min_gain);
-                        if (!ok_swap) break;
-                        const int32_t slot = host_res[(size_t) v.l * (size_t) g.n_expert + (size_t) v.e];
-                        if (slot < 0 || xcache.slot_room(slot) < elay.blob_bytes(c.l)) { ++vi; continue; }
-                        swaps.push_back({c.u - v.u, c.l, c.e, v.l, v.e});
-                        --lcnt[(size_t) v.l];
-                        ++lcnt[(size_t) c.l];
-                        ++ci;
-                        ++vi;
-                    }
+                    for (const auto& s : select_global_slot_swaps(
+                             gcand, gvict, lcnt, (size_t) std::max(1, swap_cap), min_slots,
+                             [&](float cu, float vu) {
+                                 return zs_on
+                                     ? strata::core::async_promo::beats_victim(cu, 1u, vu, 1u, min_gain, admit_margin)
+                                     : (cu >= vu + min_gain);
+                             }))
+                        swaps.push_back({s.gain, s.layer, s.in, s.out_layer, s.out});
                 } else
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
@@ -37668,8 +37709,8 @@ int main(int argc, char** argv) {
                     const float min_u = adapt_min_u_env();
                     const float min_gain = adapt_min_gain_env() >= 0.0f ? adapt_min_gain_env() : o.adapt_min_gain;
                     const int min_slots = adapt_global_min_slots_env();
-                    struct Entry { float u; int32_t l, e; };
-                    std::vector<Entry> gcand, gvict;
+                    std::vector<GlobalSlotCand> gcand;
+                    std::vector<GlobalSlotVict> gvict;
                     std::vector<int32_t> lcnt((size_t) g.n_layers, 0);
                     for (int64_t l = 0; l < g.n_layers; ++l) {
                         const float* u = usage_snap.data() + l * g.n_expert;
@@ -37677,38 +37718,18 @@ int main(int argc, char** argv) {
                         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                             if (r[e] < 0) {
                                 if (u[e] >= min_u && !helper_holds(l, e) && !srcp->swap_skipped(l, e))
-                                    gcand.push_back({u[e], (int32_t) l, e});
+                                    gcand.push_back({u[e], (int32_t) l, e, elay.blob_bytes(l)});
                             } else {
                                 ++lcnt[(size_t) l];
                                 if (!srcp->evict_skipped(l, e))
-                                    gvict.push_back({u[e], (int32_t) l, e});
+                                    gvict.push_back({u[e], (int32_t) l, e, xcache.slot_room(r[e])});
                             }
                         }
                     }
-                    const size_t lim = (size_t) std::max(1, cli_swap_cap);
-                    const size_t nc = std::min(gcand.size(), lim);
-                    const size_t nv = std::min(gvict.size(), lim);
-                    if (nc > 0)
-                        std::partial_sort(gcand.begin(), gcand.begin() + (ptrdiff_t) nc, gcand.end(),
-                                          [](const Entry& a, const Entry& b) { return a.u > b.u; });
-                    if (nv > 0)
-                        std::partial_sort(gvict.begin(), gvict.begin() + (ptrdiff_t) nv, gvict.end(),
-                                          [](const Entry& a, const Entry& b) { return a.u < b.u; });
-                    size_t ci = 0, vi = 0;
-                    while (ci < nc && vi < gvict.size() && swaps.size() < lim) {
-                        const Entry& c = gcand[ci];
-                        while (vi < gvict.size() && lcnt[(size_t) gvict[vi].l] <= min_slots) ++vi;   // keep each layer's floor
-                        if (vi >= gvict.size()) break;
-                        const Entry& v = gvict[vi];
-                        if (c.u < v.u + min_gain) break;
-                        const int32_t slot = host_res[(size_t) v.l * (size_t) g.n_expert + (size_t) v.e];
-                        if (slot < 0 || xcache.slot_room(slot) < elay.blob_bytes(c.l)) { ++vi; continue; }
-                        swaps.push_back({c.u - v.u, c.l, c.e, v.l, v.e});
-                        --lcnt[(size_t) v.l];
-                        ++lcnt[(size_t) c.l];
-                        ++ci;
-                        ++vi;
-                    }
+                    for (const auto& s : select_global_slot_swaps(
+                             gcand, gvict, lcnt, (size_t) std::max(1, cli_swap_cap), min_slots,
+                             [&](float cu, float vu) { return cu >= vu + min_gain; }))
+                        swaps.push_back({s.gain, s.layer, s.in, s.out_layer, s.out});
                 } else
                 for (int64_t l = 0; l < g.n_layers; ++l) {
                     // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
