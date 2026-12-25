@@ -10,6 +10,7 @@
 #include "strata/core/kqp_cuda.hpp"
 #include "strata/core/kqp_parallel.hpp"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -31,9 +32,39 @@ inline bool q8tc_env_on(const char* name) {
 // The two opt-in env reads below are cached once per process (the environment
 // is fixed before serving); every projection dispatch then reads a static bool
 // instead of calling std::getenv again.
+inline bool q8tc_sm86_default_on() {
+    int dev = 0, maj = 0, mnr = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> cache[64]{};
+    int v = cache[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            v = (maj == 8 && mnr == 6) ? 2 : 1;
+        } else {
+            (void) cudaGetLastError();
+            v = 1;
+        }
+        cache[dev].store(v, std::memory_order_release);
+    }
+    return v == 2;
+}
+
 inline bool q8tc_decode_optin() {
-    static const bool on = q8tc_env_on("STRATA_Q8_TC_DECODE");
-    return on;
+    // #18: Default ON on sm_86 (T=2..8 multi-proj + FP16 shared expert: GPU-r -0.255 ms/w,
+    // tps +22.2/+8.97%, VRAM -8 MiB, rel_rms ~1e-5). Kill-switch STRATA_Q8_TC_DECODE=0 reverts
+    // cleanly to 0-ULP STRATA_Q8_TC_EXACT_V2=1; explicit STRATA_Q8_TC_EXACT_V2=1|2|3 or strict
+    // exact modes always take precedence.
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_Q8_TC_DECODE");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return (v[0] == '0' && v[1] == '\0') ? 0 : 1;
+    }();
+    if (env_mode >= 0) return env_mode == 1;
+    return q8tc_sm86_default_on();
 }
 
 inline bool q8tc_strict_exact() {
