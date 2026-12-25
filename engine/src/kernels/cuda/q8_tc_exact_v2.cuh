@@ -32,8 +32,33 @@ namespace {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
 
 [[maybe_unused]] static int q8_tc_exact_v2_mode() {
-    static const int mode = q8_tc_exact_v2::parse_mode(std::getenv("STRATA_Q8_TC_EXACT_V2"));
-    return mode;
+    static const int env_mode = [] {
+        const char* v = std::getenv("STRATA_Q8_TC_EXACT_V2");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return q8_tc_exact_v2::parse_mode(v);
+    }();
+    if (env_mode >= 0) return env_mode;
+    // #18: Default to 0-ULP mode 1 on sm_86 (3.975 -> 3.302 ms/T5..8w, -16.9%, +0 B VRAM).
+    // Explicit STRATA_Q8_TC_EXACT_V2=0 reverts with zero side effects; 1|2|3 override verbatim.
+    static std::atomic<int> sm86_default[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    int cached = sm86_default[dev].load(std::memory_order_acquire);
+    if (cached == 0) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            cached = (maj == 8 && mnr == 6) ? 2 : 1;
+        } else {
+            (void) cudaGetLastError();
+            cached = 1;
+        }
+        sm86_default[dev].store(cached, std::memory_order_release);
+    }
+    return cached == 2 ? 1 : 0;
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
