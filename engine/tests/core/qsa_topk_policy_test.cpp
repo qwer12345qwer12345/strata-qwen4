@@ -14,8 +14,8 @@ void check(bool value, const char* description) {
 
 int main() {
     check(qsa_split_device(8, 9, 0) && qsa_split_device(8, 9, 128), "Ada does not need an SM count");
-    check(qsa_split_device(8, 6, 68), "68-SM Ampere");
-    check(!qsa_split_device(8, 6, 0) && !qsa_split_device(8, 6, 67) && !qsa_split_device(8, 6, 69),
+    check(qsa_split_device(8, 6, 68) && qsa_split_device(8, 6, 70), "68-SM and 70-SM Ampere");
+    check(!qsa_split_device(8, 6, 0) && !qsa_split_device(8, 6, 67) && !qsa_split_device(8, 6, 69) && !qsa_split_device(8, 6, 71),
           "other or unknown Ampere SM counts");
     check(!qsa_split_device(8, 0, 68) && !qsa_split_device(7, 6, 68) && !qsa_split_device(9, 0, 68),
           "the SM count alone does not qualify a device");

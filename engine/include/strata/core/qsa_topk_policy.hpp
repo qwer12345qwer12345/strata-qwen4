@@ -9,9 +9,10 @@
 
 namespace strata::core {
 
-// Ada is eligible regardless of SM count. Limit Ampere to the measured 68-SM configuration.
+// Ada is eligible regardless of SM count. Limit Ampere to the measured 68-SM (RTX 3080 10GB)
+// and 70-SM (RTX 3080 12GB) configurations (#40).
 inline constexpr bool qsa_split_device(int major, int minor, int sm_count) {
-    return major == 8 && (minor == 9 || (minor == 6 && sm_count == 68));
+    return major == 8 && (minor == 9 || (minor == 6 && (sm_count == 68 || sm_count == 70)));
 }
 
 // Both values of an explicit STRATA_TOPK_SPLIT pin the existing dispatch.
