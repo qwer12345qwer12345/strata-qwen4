@@ -3519,6 +3519,25 @@ static int df2_q4_auto(int rows, int n_in) {
             // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
             return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
         }
+        // Measured RTX 3080 12GB (sm_86, #25) bitwise-identical Q4_0 winner:
+        // v41 (1w x 4r, unroll 1) cuts serial DFlash2 draft 1.015 -> 0.930 ms/w (-8.4%).
+        // Kill-switch: STRATA_DF2_SM86_GEMM4=0 reverts to generic v17.
+        static const bool sm86_g4_on = [] {
+            const char* e = std::getenv("STRATA_DF2_SM86_GEMM4");
+            return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+        }();
+        if (sm86_g4_on) {
+            static int sm86_cache[64] = {};
+            const int idx = (dev >= 0 && dev < 64) ? dev : 0;
+            if (sm86_cache[idx] == 0) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+                    sm86_cache[idx] = (prop.major == 8 && prop.minor == 6) ? 1 : -1;
+                else
+                    (void) cudaGetLastError();
+            }
+            if (sm86_cache[idx] == 1) return 41;
+        }
     }
 #endif
     (void) rows;
