@@ -25,6 +25,7 @@
 #include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q6_k_tc_head.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -810,6 +811,15 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     head_w_ = head_w;
     head_type_ = head_type;
     n_dvocab_ = head_rows;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    {
+        static const bool df2_q6_tc_init = [] {
+            const char* e = std::getenv("STRATA_DF2_Q6_TC_HEAD");
+            return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+        }();
+        if (df2_q6_tc_init && head_type_ == 14) (void) strata::kernels::init_q6_k_tc_head(device_);
+    }
+#endif
     if (!vocab.empty()) {
         n_dvocab_ = (int64_t) vocab.size();
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
@@ -1262,7 +1272,23 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
 #endif
             if (!fused_short_done) {
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
+                static const bool df2_q6_tc_on = [] {
+                    const char* e = std::getenv("STRATA_DF2_Q6_TC_HEAD");
+                    return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+                }();
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                if (df2_q6_tc_on && ndraft_ <= 8 &&
+                    strata::kernels::try_launch_q6_k_tc_head(head_type_, head_w_, xq_, logits_,
+                                                             (int) n_dvocab_, N_, ndraft_, cs)) {
+                    static std::once_flag df2_q6_log_once;
+                    std::call_once(df2_q6_log_once, [&]() {
+                        std::fprintf(stderr, "[df2_q6_tc_head] active (draft_vocab=%lld, N=%d, ndraft=%d)\n",
+                                     (long long) n_dvocab_, N_, ndraft_);
+                        std::fflush(stderr);
+                    });
+                } else
+#endif
                 if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
                     native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
                     native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
@@ -2986,7 +3012,23 @@ bool Dflash2Drafter::record_block_eagle(cudaStream_t cs, int n_prefix, std::stri
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, n_out_rows, cs2_, xqp_, xdp_);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
+        static const bool df2_q6_tc_on = [] {
+            const char* e = std::getenv("STRATA_DF2_Q6_TC_HEAD");
+            return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+        }();
         static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+        if (df2_q6_tc_on && n_out_rows <= 8 &&
+            strata::kernels::try_launch_q6_k_tc_head(head_type_, head_w_, xq_, logits_,
+                                                     (int) n_dvocab_, N_, n_out_rows, cs)) {
+            static std::once_flag df2_q6_log_once2;
+            std::call_once(df2_q6_log_once2, [&]() {
+                std::fprintf(stderr, "[df2_q6_tc_head] active tree/mask (draft_vocab=%lld, N=%d, rows=%d)\n",
+                             (long long) n_dvocab_, N_, n_out_rows);
+                std::fflush(stderr);
+            });
+        } else
+#endif
         if (il_on && native_mmvq_il_supported(head_type_, n_out_rows, (int) n_dvocab_)) {
             native_q8_1_interleave(xq_, xil_, N_, n_out_rows, cs);
             native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, n_out_rows, cs);
