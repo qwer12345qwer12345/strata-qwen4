@@ -6,6 +6,7 @@
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/iq4_xs_tc_moe.hpp"
+#include "strata/kernels/q4_k_tc_moe.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -9881,7 +9882,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 8:  STRATA_GU_FUSED_PDL(8); break;
             case 10: STRATA_GU_FUSED_PDL(10); break;
             case 11: STRATA_GU_FUSED_PDL(11); break;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+            case 12:
+                if (!(grid_groups <= 0 || grid_groups >= cap_groups) ||
+                    !strata::kernels::try_launch_q4_k_gu_sm86(
+                        L.gu_type, L.n_embd, L.n_ff, L.had_block, nib_layout(L), L.tail_off, L.up_off,
+                        grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries, max_group_m,
+                        X, hq, s)) {
+                    STRATA_GU_FUSED_PDL(12);
+                }
+                break;
+#else
             case 12: STRATA_GU_FUSED_PDL(12); break;
+#endif
             case 13: STRATA_GU_FUSED_PDL(13); break;
 #ifdef STRATA_Q6K_EXPERTS
             case 14: STRATA_GU_FUSED_PDL(14); break;
@@ -10175,7 +10188,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
             case 10: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
             case 11: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(11); else STRATA_DOWN_LDS_PDL(11); break;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+            case 12:
+                if (em0d != 8 || !(grid_groups <= 0 || grid_groups >= cap_groups) ||
+                    !strata::kernels::try_launch_q4_k_down_sm86(
+                        L.d_type, L.n_embd, L.n_ff, L.had_block, nib_layout(L), L.tail_off, L.down_off,
+                        grp_ptr, grp_start, n_groups, ent_dst, cap_groups, cap_entries, max_group_m,
+                        hq, out, s)) {
+                    if (halo_sub512) STRATA_DOWN_LDS_PDL_H(12); else STRATA_DOWN_LDS_PDL(12);
+                }
+                break;
+#else
             case 12: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(12); else STRATA_DOWN_LDS_PDL(12); break;
+#endif
             case 13: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(13); else STRATA_DOWN_LDS_PDL(13); break;
 #ifdef STRATA_Q6K_EXPERTS
             case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
