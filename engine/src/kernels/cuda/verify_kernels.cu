@@ -2583,11 +2583,15 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 return (m == 1 || m == 2 || m == 4 || m == 8 || m == 9 || m == 10 || m == 12 || m == 14) ? m : 1;
             }();
             if (env_mode == 0) return 0;
+            static const bool sm86_pipe_env = [] {
+                const char* v = std::getenv("STRATA_GDN_SM86_PIPE");
+                return v == nullptr || !(v[0] == '0' && v[1] == '\0');
+            }();
             if constexpr (kVerifyMaxT < 16) {
 #ifdef STRATA_RTX30_CUDA
-                if (env_mode < 0 && strata::core::rtx30_q4_request().mode == 0) return 0;
+                if (env_mode < 0 && strata::core::rtx30_q4_request().mode == 0 && !sm86_pipe_env) return 0;
 #else  // not STRATA_RTX30_CUDA: the base text
-                if (env_mode < 0) return 0;
+                if (env_mode < 0 && !sm86_pipe_env) return 0;
 #endif  // STRATA_RTX30_CUDA
             }
             static std::atomic<int> cache[64]{};   // 0 = uncached, otherwise (mode + 1)
@@ -2613,6 +2617,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                            strata::core::rtx30_q4_env_sub("STRATA_RTX30_Q4_GDN_PIPE", true)) {
                     resolved = 14;
 #endif  // STRATA_RTX30_CUDA
+                } else if (sm86_pipe_env) {
+                    // #17: 0-ULP bit-exact 2-warp double-buffered cp.async.cg GDN recurrence on sm_86
+                    // (mode 14: 11.04 -> 8.26 us/call, 0.308 -> 0.234 ms/w, -24.0%).
+                    // Kill-switch: STRATA_GDN_SM86_PIPE=0 reverts to gdn_step_norm_multi.
+                    int maj = 0, mnr = 0;
+                    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+                        if (maj == 8 && mnr == 6) resolved = 14;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
                 } else if constexpr (kVerifyMaxT >= 16) {
                     if (!strata::qwen_defaults_026() && strata::sm120_series() &&
                         fa.binaryVersion >= 90 && fa.ptxVersion >= 90) {
