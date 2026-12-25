@@ -1153,7 +1153,20 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
         stamp("df2_rope_table");
         df2_quant_rows(taps, tap_n, n, xqc_, xdc_, cs);
         stamp("df2_quant_rows");
-        gemm({"fc.weight"}, {fcy_}, n, cs, xqc_, xdc_, /*prefer_tc=*/true);
+        static const bool df2_fc_rows4_on = [this] {
+            const char* e = std::getenv("STRATA_DF2_FC_ROWS4");
+            if (e != nullptr && e[0] != '\0') return !(e[0] == '0' && e[1] == '\0');
+            int maj = 0, mnr = 0;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess &&
+                cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, device_) == cudaSuccess) {
+                return maj == 8 && mnr == 6;
+            }
+            (void) cudaGetLastError();
+            return false;
+        }();
+        // #25 Wave2-A: On sm_86, fc.weight (2048x10240 Q4_0, 11.8 MB) runs faster via gemm4_rows<1,4,1>
+        // than gemm_tc<true> when overlapping gdn_step_commit_layers (106.44 -> 79.27 / 24.87 us).
+        gemm({"fc.weight"}, {fcy_}, n, cs, xqc_, xdc_, /*prefer_tc=*/!(df2_fc_rows4_on && n <= 8));
         stamp("gemm:fc");
         df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, n, N_, eps_, xqc_, xdc_, cs);
         stamp("df2_rms_quant");
