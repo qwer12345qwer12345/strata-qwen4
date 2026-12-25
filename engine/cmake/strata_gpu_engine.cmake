@@ -76,6 +76,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/native_mmvq.cu
                           src/kernels/cuda/q8_tc_decode.cu
                           src/kernels/cuda/q6_k_tc_head.cu
+                          $<$<AND:$<BOOL:${STRATA_ENABLE_CUDA}>,$<NOT:$<BOOL:${STRATA_USE_HIP}>>>:src/kernels/cuda/iq4_xs_tc_moe.cu>
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu

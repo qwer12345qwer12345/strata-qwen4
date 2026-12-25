@@ -73,6 +73,7 @@
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/q8_tc_decode.hpp"
 #include "strata/kernels/q6_k_tc_head.hpp"
+#include "strata/kernels/iq4_xs_tc_moe.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -2130,6 +2131,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // outside any CUDA Graph capture.  A no-op (returns false, kernels stay disabled) when
     // STRATA_Q6_TC_HEAD=0 or the device is ineligible; the head then runs its original path.
     (void) strata::kernels::init_q6_k_tc_head();
+    // IQ4_XS (type 23) SM86 grouped MoE: one-time carveout setup outside CUDA Graph capture.
+    (void) strata::kernels::init_iq4_xs_tc_moe();
 #endif
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -5209,7 +5212,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return;
                     }
 #endif
-                    native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap, x, hit_scratch_, dst_buf, cs, gy);
+                    native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap, x, hit_scratch_, dst_buf, cs, gy, n);
                 };
 #if defined(STRATA_HAVE_Q4S)
                 const auto& f = lay.fmt[(size_t) l];

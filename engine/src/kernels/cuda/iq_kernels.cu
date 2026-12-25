@@ -5,6 +5,7 @@
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/iq4_xs_tc_moe.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
@@ -9485,7 +9486,7 @@ __global__ void __launch_bounds__(128) native_down_wmma_iq3s_r97_kernel(
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, int max_group_m) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -9896,7 +9897,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 else STRATA_GU_FUSED_IQ(21);
                 break;
             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+            case 23:
+                if (!(grid_groups <= 0 || grid_groups >= cap_groups) ||
+                    !strata::kernels::try_launch_iq4_xs_gu_sm86(
+                        L.gu_type, L.n_embd, L.n_ff, L.had_block, nib_layout(L), L.tail_off, L.up_off,
+                        grp_ptr, grp_start, n_groups, ent_tok, cap_groups, cap_entries, max_group_m,
+                        X, hq, s)) {
+                    STRATA_GU_FUSED_PDL(23);
+                }
+                break;
+#else
             case 23: STRATA_GU_FUSED_PDL(23); break;
+#endif
             case 29: STRATA_GU_FUSED_IQ(29); break;
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
@@ -10202,7 +10215,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 break;
             }
             case 22: STRATA_DOWN_LDS_IQ(22); break;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+            case 23:
+                if (em0d != 8 || !(grid_groups <= 0 || grid_groups >= cap_groups) ||
+                    !strata::kernels::try_launch_iq4_xs_down_sm86(
+                        L.d_type, L.n_embd, L.n_ff, L.had_block, nib_layout(L), L.tail_off, L.down_off,
+                        grp_ptr, grp_start, n_groups, ent_dst, cap_groups, cap_entries, max_group_m,
+                        hq, out, s)) {
+                    if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(23); else STRATA_DOWN_LDS_PDL(23);
+                }
+                break;
+#else
             case 23: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(23); else STRATA_DOWN_LDS_PDL(23); break;
+#endif
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
                 static const bool sub8 = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
