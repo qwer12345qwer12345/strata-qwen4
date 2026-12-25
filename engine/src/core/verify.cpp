@@ -72,6 +72,7 @@
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/q8_tc_decode.hpp"
+#include "strata/kernels/q6_k_tc_head.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -2123,6 +2124,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     if (layer_ar_env_on_) refresh_ar();
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+    // Q6_K x Q8_1 tensor-core LM head: one-time kernel shared-memory attribute + carveout setup,
+    // outside any CUDA Graph capture.  A no-op (returns false, kernels stay disabled) when
+    // STRATA_Q6_TC_HEAD=0 or the device is ineligible; the head then runs its original path.
+    (void) strata::kernels::init_q6_k_tc_head();
 #endif
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -5811,6 +5818,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
                                                                                nf_dst, strata::kernels::kNonfiniteBlocks)) {
                         rec_bitplane = true;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                    } else if (strata::kernels::try_launch_q6_k_tc_head(head_->type(), head_->weights(), xq_, hl,
+                                                                        (int) n_vocab_, (int) N, HT, cs)) {
+                        // The in-place Q6_K x Q8_1 tensor-core head wrote this chunk's full logits;
+                        // the interleaved and generic native_mmvq paths below are skipped for it.
+#endif
                     } else if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(head_->type(), (int) HT, (int) n_vocab_)) {
                         if (HT >= 2) strata::kernels::native_q8_1_interleave(xq_, xil_, (int) N, (int) HT, cs);
                         strata::kernels::native_mmvq_il(head_->type(), head_->weights(), xq_, xil_, hl, (int) N,
@@ -5831,7 +5844,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     rec_bitplane = true;
-                } else {
+                }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                else if (strata::kernels::try_launch_q6_k_tc_head(head_->type(), head_->weights(), xq_, head_logits_,
+                                                                  (int) n_vocab_, (int) N, T, cs)) {
+                    // The in-place Q6_K x Q8_1 tensor-core head wrote the full logits for all T rows.
+                }
+#endif
+                else {
                     native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                 }
             } catch (const std::exception& e) {
@@ -7656,6 +7676,12 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
     for (int h0 = 0; h0 < T; h0 += step) {
         const int HT = std::min(T - h0, step);
         strata::kernels::native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_, (int) N, HT, cs_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+        if (strata::kernels::try_launch_q6_k_tc_head(head_->type(), head_->weights(), xq_,
+                                                     head_logits_ + (size_t) h0 * (size_t) n_vocab_,
+                                                     (int) n_vocab_, (int) N, HT, cs_))
+            continue;   // the tensor-core head wrote this chunk's logits; native_mmvq would only repeat it
+#endif
         strata::kernels::native_mmvq(head_->type(), head_->weights(), xq_,
                                      head_logits_ + (size_t) h0 * (size_t) n_vocab_,
                                      (int) N, (int) n_vocab_, HT, cs_);
