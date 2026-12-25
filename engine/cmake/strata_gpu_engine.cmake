@@ -78,6 +78,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/q6_k_tc_head.cu
                           $<$<AND:$<BOOL:${STRATA_ENABLE_CUDA}>,$<NOT:$<BOOL:${STRATA_USE_HIP}>>>:src/kernels/cuda/iq4_xs_tc_moe.cu>
                           $<$<AND:$<BOOL:${STRATA_ENABLE_CUDA}>,$<NOT:$<BOOL:${STRATA_USE_HIP}>>>:src/kernels/cuda/q4_k_tc_moe.cu>
+                          $<$<AND:$<BOOL:${STRATA_ENABLE_CUDA}>,$<NOT:$<BOOL:${STRATA_USE_HIP}>>>:src/kernels/cuda/router_5in1_tc.cu>
                           src/kernels/cuda/native_bf16.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu

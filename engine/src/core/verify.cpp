@@ -75,6 +75,7 @@
 #include "strata/kernels/q6_k_tc_head.hpp"
 #include "strata/kernels/iq4_xs_tc_moe.hpp"
 #include "strata/kernels/q4_k_tc_moe.hpp"
+#include "strata/kernels/router_5in1_tc.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
@@ -2136,6 +2137,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     (void) strata::kernels::init_iq4_xs_tc_moe();
     // Q4_K (type 12) SM86 grouped MoE: one-time carveout setup outside CUDA Graph capture.
     (void) strata::kernels::init_q4_k_tc_moe();
+    // #14: Fused 4-in-1 router+gate+topk+doorbell (sm_86, DO_PLAN=false, +0 B VRAM).
+    if (strata::kernels::init_router_5in1_tc(device_) && plan_ != nullptr && plan_i32_ > 0) {
+        for (int g0 = 0; g0 < 2; ++g0) {
+            cudaMemset(plan_ + (size_t) g0 * (size_t) (plan_i32_ + 16) + plan_i32_, 0, 16 * sizeof(int32_t));
+        }
+    }
 #endif
     std::fprintf(stderr, "strata verify: window up to %d tokens, %.1f MiB of device buffers%s\n", max_t,
                  (double) count.used / 1048576.0,
@@ -4721,6 +4728,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         moe_ac_done_[grp] = false;
 #ifdef STRATA_Q4_OPT
         bool plan_fused = false;
+        bool router_5in1_done = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         if (ar_on() && dec_batch && !sh_fork && !rs_on_ && NE == 256 && K == 8 && N == 2048 && g.n_ff == 512 &&
             q8_ffn && hits_.d_res != nullptr && w_router != nullptr && w_router->kind == WeightKind::Bf16InF32 &&
@@ -4837,6 +4845,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     (void) ar_router_logged;
                 }
                 bool router_fused_done = false;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+                if (!layer_ar_here && !dev_hits && !dev_pcie && !device_plan_ && !remote_opt_ && !always_publish_ &&
+                    !peer_autonomous_ && !rs_on_ &&
+                    g_route_prior() <= 0.0f && route_resident_cfg().margin <= 0.0f &&
+                    !(tail_renorm_env && !batch_rec_ && hits_.d_res != nullptr && strata::core::tail_skip_rank() > 0) &&
+#ifdef STRATA_WITH_LOOP
+                    !loop_on &&
+#endif
+                    NE == 256 && K == 8 && N == 2048 && g.n_expert == 256 && n >= 1 && n <= 8 &&
+                    grp >= 0 && grp < 2 && plan_ != nullptr && plan_i32_ > 0 &&
+                    m_x_ != nullptr && m_ids_ != nullptr && m_seq_ != nullptr) {
+                    int32_t* pl_slot5 = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                    uint32_t* rf_ctr5 = reinterpret_cast<uint32_t*>(pl_slot5 + plan_i32_);
+                    if (strata::kernels::try_launch_router_5in1_sm86(
+                            mixed_ + tb * N, (const uint16_t*) w_router->data,
+                            logits_ + tb * NE, ids_ + tb * K, w_ + tb * K,
+                            rf_ctr5, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, n, cs)) {
+                        router_fused_done = true;
+                        router_5in1_done = true;
+                    }
+                }
+                if (!router_fused_done)
+#endif
                 if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
                     router_gemv_and_plan_256x8_enabled()) {
                     const bool want_plan = ar_want_fused_plan;
@@ -4992,7 +5023,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
-            else {
+            else if (!router_5in1_done) {
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);
             }
