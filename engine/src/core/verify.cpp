@@ -748,11 +748,27 @@ bool fuse_hits_on() {
 }
 
 bool zero_copy_combine_on() {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_ZERO_COPY_COMBINE");
-        return v != nullptr && std::atoi(v) != 0;
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
     }();
-    return on;
+    if (env >= 0) return env == 1;
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    static int per_dev[64];   // 0 unknown, 1 no, 2 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    if (!per_dev[dev]) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        per_dev[dev] = (ok && maj == 8 && mnr == 6) ? 2 : 1;
+    }
+    return per_dev[dev] == 2;
+#endif
 }
 
 bool one_token_self_commit() {
