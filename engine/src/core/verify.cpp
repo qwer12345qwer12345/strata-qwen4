@@ -771,6 +771,30 @@ bool zero_copy_combine_on() {
 #endif
 }
 
+// #28 tail: STRATA_ZERO_COPY_COMBINE_T1 - T=1 windows join the zero-copy combine: the decode loop's
+// combine_hits_ok `n > 1` relaxes to `n >= 1`, so a single-token window's CPU misses are read straight
+// from the mapped pool by combine_k10_vec4_hits (grid.y = 1, tk = 0) instead of crossing PCIe through
+// copy_rows_from_mapped and being added by a separate moe_hit_add launch.  Default: on exactly when
+// zero_copy_combine_on() (sm_86 CUDA); exactly "0" forces off.  The fuse-hits clause keeps its own
+// `n > 1`, so the fused path (HIP gfx12) is untouched at T=1; with the switch off every T=1 window
+// takes the legacy copy + add + per-token combine exactly as before.  No kernel changes: the hits
+// kernel is token-generic (blockIdx.y), and tests/cuda/zero_copy_combine_t1_test.cpp checks the T=1
+// output bitwise against the legacy sequence - copy_rows_from_mapped zero-fills the plan's hit rows
+// (+0.0), moe_hit_add then holds exactly 0.0 + hit, which is what the kernel's `0.0f + hit` reads.
+bool zero_copy_combine_t1_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_ZERO_COPY_COMBINE_T1");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    const bool on = env < 0 ? zero_copy_combine_on() : env == 1;
+    static std::once_flag tag_once;
+    std::call_once(tag_once, [&] {
+        if (on && zero_copy_combine_on()) std::fprintf(stderr, "[zero_copy_combine_t1] active\n");
+    });
+    return on;
+}
+
 bool one_token_self_commit() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
@@ -5363,12 +5387,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 cudaEventRecord(ev_join_, sh_cs_);
             }
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;
-            const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && (n > 1 || zero_copy_combine_t1_on()) &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
-                              (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
+                              (fuse_hits_on() && combine_hits_ok && n > 1 && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
             if (!fuse_rows) wait_flag_ge(m_flag_, ring, cs);
             stamp(l, 23, grp);
@@ -5495,13 +5519,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
             // 143-amdk: the add of the GPU's hit rows is done by the combine that follows (one launch fewer)
             const bool fuse_rows = fuse_rows_on() && !prof_on_ && !remote_opt_ && dec_batch && m_bal_ == nullptr;   // 143-amdk
-            const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && n > 1 &&
+            const bool combine_hits_ok = !prof_on_ && !remote_opt_ && !sg_gated_[grp] && dec_batch && (n > 1 || zero_copy_combine_t1_on()) &&
                                          native_moe_combine_enabled() && (((uintptr_t) hit_out) & 15u) == 0;
             const bool zc_here = zero_copy_combine_on() && combine_hits_ok && m_ymiss_ != nullptr &&
                                  !(use_skip && !peer_autonomous_) && !fuse_rows &&
                                  native_moe_combine_hits_supported(m_ymiss_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n);
             hits_in_combine = zc_here ||
-                              (fuse_hits_on() && combine_hits_ok && n <= lfuse_max_n &&
+                              (fuse_hits_on() && combine_hits_ok && n > 1 && n <= lfuse_max_n &&
                                native_moe_combine_hits_supported(parts_ + (size_t) tb * K * N, shared_ + tb * N, bo_ + tb * N, N, K, n));
             if (use_skip && !peer_autonomous_) {   // no CPU share when the device planned the group: its rows are zeros
                 wait_flag_ge_or(m_flag_, ring, skip_ + grp, cs);
