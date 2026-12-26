@@ -155,6 +155,11 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             t.push_back({"STRATA_MMVQ_IL_86Q", "1"});
             t.push_back({"STRATA_ATTN_PF", "1"});
             t.push_back({"STRATA_UC_SWZ", "1"});
+            // #28 tail-3 (validated separately): mode 2 folds the plan's wait into its i32 copy
+            // (wait_copy_i32_from_mapped) - one launch fewer per layer-group on the host-pool path.
+            // Turing measured +0.6..+1.4% decode (two runs each); the rows' version (mode 1) stays
+            // opt-in, it measured -1.5% there.  STRATA_FUSE_WAIT=0 keeps the pair apart.
+            t.push_back({"STRATA_FUSE_WAIT", "2"});
             if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
         }
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
